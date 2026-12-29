@@ -34,6 +34,18 @@ a host can run several independent sessions concurrently. Only one writer may ad
 3. **Switch or close.** End the instance, close its plugin resources and release ownership. Switching back means
    resuming with fresh live state, not reusing another session's callbacks, pending questions or MCP connection.
 
+### Calling Firmhand from mlld
+
+After both hosts pass the [handoff test](#first-acceptance-test-hand-off-a-session-after-a-lost-reply), let an
+mlld program call the same application for one bounded interaction. The caller supplies input, an authorized
+session or checkpoint reference if resuming or forking, and limits within the host's grant. It can cancel the
+interaction. Return the permitted result, stop reason, usage and references to the session and durable outcomes.
+The caller decides whether to continue. Cancellation leaves any uncertain effects for recovery, not retry.
+
+Try a script that runs two independent reviews from one checkpoint. Give each its own fork and usage accounting.
+Compare one review with the same submission through the terminal using a fake provider. The script composes
+ordinary calls; the model gets no delegation tool. Keep the internal loop private.
+
 ## Context revisions and rewind
 
 Distinguish three intents even if a client offers them together:
@@ -45,6 +57,18 @@ Distinguish three intents even if a client offers them together:
   [workspace history](plugins.md#workspace-history-acceptance-case). Neither revising nor forking changes files.
 
 None of these actions erases policy history or establishes that an earlier operation never happened.
+
+### Folding and recalling evidence
+
+Let the user explicitly fold completed work into a summary or expand it again as a context revision. Record the
+summary's author, revision and ordered references to immutable tape events. Keep tool calls paired with their
+results and outstanding work visible. Distinguish the original source, what a provider actually received when
+known, and what is in the current working context. Folding does not erase prior exposure.
+
+A reader can inspect one cited exchange without changing context, resuming the provider or rerunning a tool.
+Check access for that reader on each lookup. After a restart, verify that a reader can recover an exact quoted
+objection and its later correction offline. If the original body was pruned, report it unavailable rather than
+presenting the summary as a quotation. Local recall should not require a graph service.
 
 ## One governed execution path
 
@@ -90,6 +114,17 @@ asker and support both waiting for an answer and continuing unrelated work. The 
 on resume. A model question never grants authority; policy reviews remain separate. If a headless host cannot
 answer a blocking question, return it unresolved or stop safely. Never assume consent or replay the operation.
 
+### Activity within a tool call
+
+When the runtime reports nested work, link each activity to its parent call and show its last reported milestone
+separately from its running state and confirmed outcome. A live process is not evidence of progress. A start
+notification is not proof of an effect, and a missing finish is not permission to retry. Apply the reader's
+restrictions to the hierarchy itself, including child counts. Keep activity out of the model's context.
+
+Compare two concurrent child runs with no viewer, a slow viewer and a reconnecting viewer. Results and durable
+ordering must agree. A viewer that missed updates gets a permitted snapshot and a gap indication, not invented
+progress or a replay of the work.
+
 ### Input delivery
 
 Track each submission, including steering, by a stable identity rather than its text. **Accepted** means the
@@ -134,5 +169,6 @@ account refused before any request, and a conflicting writer. Repeat in both dir
 - Decide where to wrap [workspace.mld](../agent/workspace.mld), how a host binds continuations and how it records
   attempts across crashes. Compare traces before publishing the interface or retiring either working path.
 
-A full UI API, a TUI rewrite and removing all Python code are not prerequisites. See the
+Callable composition, folding and nested activity follow the first handoff test. A full UI API, a TUI rewrite
+and removing all Python code are not prerequisites. See the
 [two-host proposal](https://opgate.io/gh/mlld-lang/mlld/firmhand/native-firmhand) for the original experiment.

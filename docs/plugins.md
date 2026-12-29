@@ -56,6 +56,16 @@ can read run inputs. Do not claim isolation between plugins until the runtime bo
 - **Ask** using native mlld `ask`, with the same origin and answer routing as the application. A plugin can wait
   for a response or let unrelated work continue. It decides whether an unanswered question still matters on resume.
 
+### Scoped auxiliary inference
+
+A plugin can request one bounded, tool-free model call, for example to answer a user's side question (`/btw`)
+while the main interaction continues. The host binds the authorized account and spending limit without giving
+credentials to the plugin. Send only explicitly selected input permitted for that provider. Do not inherit the
+main provider conversation, steer the running turn or add the question or answer to working context.
+
+Report usage separately and let the requester cancel just this call. With a fake provider, verify that an
+account change before dispatch prevents the request and that a late answer cannot reach another session.
+
 ## Session lifetime and availability
 
 Initialize each plugin once per application instance with the session identity and reason for opening it.
@@ -132,6 +142,27 @@ scoped file operations. A passive notification after a write is too late to guar
    intervening edits for recovery. Record the restoration as a new effect, not a deletion of prior history.
 4. Lose the reply after a restore changes a file. Resume and verify the outcome is reported as unknown and the
    restore is not repeated.
+
+## Future plugin acceptance cases
+
+These opt-in examples come after Opgate and workspace history. Test both offline with local fakes.
+
+### Local task tracker with watches
+
+1. Use a named action to save a task, a note on where to resume and references to two external trackers.
+   Reopen the list in a new instance. Listing tasks must not run code from a tracker, poll it or call a model.
+2. Explicitly start a bounded watch using a trusted mlld function. Compare revisions, preserve the last good
+   reading on failure and flag a change for review. A changed tracker does not complete the task or wake a model.
+3. Switch sessions during a check. Stop the watch and verify a late result cannot update the new session.
+
+### Draft-only session observer
+
+1. Subscribe to selected, permitted checkpoints with redelivery enabled. Use a user-set budget for
+   [auxiliary inference](#scoped-auxiliary-inference) to draft a private decision note citing the source events.
+   The observer cannot publish, steer the main session or turn a recorded instruction into new work.
+2. Persist a cursor and drafts in plugin-owned storage. Redeliver the same checkpoint after restart and verify
+   there is no second call or duplicate draft. Leave an interrupted request with uncertain outcome for inspection.
+3. Disable the observer mid-turn. Its work stops without interrupting the main interaction.
 
 ## Dependencies and open decisions
 
