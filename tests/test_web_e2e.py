@@ -24,7 +24,7 @@ import pytest
 
 from browser_ui import review_screenshots
 from fakes import FakeResponses, call, say, shell_script
-from firmhand import server, session
+from firmhand import control, server, session
 from firmhand.runtime import providers, wsclient
 
 
@@ -672,6 +672,7 @@ def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_pa
             document.getElementById('composer').requestSubmit();
         })()""")
         chrome_page.wait_for("Boolean(document.querySelector('[data-kind=tool].running'))")
+        running = time.time()
         time.sleep(1.2)
         chrome_page.eval("document.getElementById('send').click()")
         chrome_page.wait_for("view.state && !view.state.busy && document.body.textContent.includes('Stopped')")
@@ -682,10 +683,15 @@ def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_pa
         chrome_page.wait_for("document.body.textContent.includes('Stopped')")
         again = chrome_page.wait_for(summary)
         assert "stopped" in again and "failed" not in again, again
-        took = chrome_page.eval("document.querySelector('.turn > summary').textContent")
-        assert took.startswith("Worked for 1s") or took.startswith("Worked for 2s"), took   # stopped, not 0s
-        # the session's address pasted into a tab showing another page opens it there
         sid = chrome_page.eval("view.session")
+        # The command runs for 1–2s, but the turn also includes startup and the first model request.
+        history = control.history(hub.controller(sid).dir)
+        asked = next(e["at"] for e in history if e["type"] == "user")
+        stopped = next(e["at"] for e in history if e["type"] == "interrupt")
+        assert 1 <= stopped - running < 2.5
+        took = chrome_page.eval("document.querySelector('.turn > summary > span').textContent")
+        assert took == f"Worked for {int(stopped - asked + 0.5)}s"
+        # the session's address pasted into a tab showing another page opens it there
         chrome_page.eval("document.getElementById('new').click()")
         chrome_page.wait_for("view.session === null && !location.hash")
         chrome_page.eval(f"location.hash = '{sid}'")
@@ -1178,13 +1184,13 @@ def test_web_transfer_cancel_keeps_draft_and_confirmation_sends_once(tmp_path, i
         chrome_page.wait_for(f"view.session === {ctl.dir.name!r} && Boolean(view.stream)")
         _type(chrome_page, "another request")
         chrome_page.eval("void send()")
-        chrome_page.wait_for("document.querySelector('#dialog')?.textContent.includes('Transfer and send')")
-        chrome_page.eval("document.querySelector('#dialog .row button').click()")
-        chrome_page.wait_for("!view.sending && input.value === 'another request'")
+        chrome_page.wait_for("document.querySelector('#dialog[open]')?.textContent.includes('Transfer and send')")
+        chrome_page.eval("document.querySelector('#dialog[open] .row button').click()")
+        chrome_page.wait_for("!dialog.open && !view.sending && input.value === 'another request'")
         assert not second.requests
         chrome_page.eval("void send()")
-        chrome_page.wait_for("document.querySelector('#dialog')?.textContent.includes('Transfer and send')")
-        chrome_page.eval("document.querySelector('#dialog .row button.ink').click()")
+        chrome_page.wait_for("document.querySelector('#dialog[open]')?.textContent.includes('Transfer and send')")
+        chrome_page.eval("document.querySelector('#dialog[open] .row button.ink').click()")
         chrome_page.wait_for("log.textContent.includes('Transferred reply')")
         assert len(second.requests) == 1
     finally:
