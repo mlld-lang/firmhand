@@ -226,6 +226,13 @@ The new connection uses its own model defaults unless overridden. A saved sessio
 
 ## Implementation
 
+- `app/launcher.mld` owns the interactive session loop above the prompt and agent loops. A single
+  `hosted-launcher.mld` request binds `open`, `drive` and `close` for the lifetime of `--tui` or `--chat`.
+  The launcher sees operation names, status codes and flags, never account details, session paths, input
+  or error bodies. Each driver releases its lock before reporting an outcome. A reconnect consumes an
+  already submitted message once; recovery requires new input. Only a failed first request without a
+  committed turn can reuse the initial context. A switch closes the old editor before opening or forking
+  another session and clears the initial account override. One-shot `-p` uses the same driver directly.
 - `app/application.mld` runs the TUI and `--chat` prompt loop. `hosted-application.mld` binds `receive`, `render`
   and `execute` to `@firmhand/terminal` for one live, untaped request per chat. It sees turn flags, entry
   kinds and recognized local command names, never draft text, shell results, replies or command arguments.

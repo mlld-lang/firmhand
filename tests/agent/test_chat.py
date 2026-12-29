@@ -13,6 +13,7 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
     server, store = launch
     executions = []
     applications = {}
+    launchers = {}
     callbacks = []
     openings = []
     closing = []
@@ -35,7 +36,13 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
         if method == "execute" and params.get("filepath", "").endswith("hosted-application.mld"):
             assert self not in applications and params["tape"] is False
             applications[self] = req
-        if method == "host:result" and self in applications:
+        if method == "execute" and params.get("filepath", "").endswith("hosted-launcher.mld"):
+            assert params["tape"] is False and params["payload"] == {"tui": False}
+            launchers[self] = req.id
+        if method == "host:result" and params["requestId"] == launchers.get(self):
+            assert params["labels"] == [".untrusted"]
+            assert params["value"] in ("new", "resume", "exit", {"kind": "end", "code": 0})
+        elif method == "host:result" and self in applications:
             assert params["requestId"] == applications[self].id and params["labels"] == [".untrusted"]
             value = params["value"]
             assert value is True or value in ({"shutdown": True}, {"busy": False, "answered": False},
@@ -91,7 +98,7 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
     (directory / "transcript.json").unlink()
     assert chat(monkeypatch, "Fourth?\n", "--resume", directory.name) == 0
     assert capsys.readouterr().out.strip() == "Resumed."
-    assert len(applications) == len(executions) == 2 and len(server.requests) == 6
+    assert len(launchers) == len(applications) == len(executions) == 2 and len(server.requests) == 6
     assert fakes.transcript(directory)[:len(before)] == before
     assert server.requests[-1]["input"][-1]["content"][0]["text"] == "Fourth?"
     meta = fakes.meta(directory)

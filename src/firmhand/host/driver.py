@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 
 from firmhand import hooks, session
@@ -23,7 +24,7 @@ from firmhand.runtime import agent, auth, imagefiles, mlldlive, providers
 from . import AGENT_DIR, pinned_project, project
 from .application import Application
 from .connection import Connection, SetupNeeded, Stop
-from .exchange import HOSTED, INCOMPATIBLE, Exchange, HostedBatch, display_event, expected_ask, retry_event
+from .exchange import HOSTED, INCOMPATIBLE, LAUNCHER, Exchange, HostedBatch, display_event, expected_ask, retry_event
 from .history import History, HistoryError
 from .sessions import SESSION_ID, conversation, has_history, native_context, pending_prefix, resume, status_facts
 from .transfer import base_tag
@@ -1032,55 +1033,97 @@ def run_command(args, binary):
         return Connection.select(store, args.provider, args.model, args.effort, binary=binary,
                                  resuming=args.resume is not None)
 
-    try:
-        link = configured()
-    except SetupNeeded:
-        if not args.tui:
-            raise
-        from .accounts import Dialog
-        if not Dialog(store).manage("/login"):
-            return 0
-        args.provider = None
-        link = configured()
     if args.check:
+        link = configured()
         check_mlld(binary)
         label = "ChatGPT subscription login found" if link.plan else f"{link.provider} configured"
         print(f"{label}; mlld available (offline check).")
         return 0
-    if args.tui:
-        try:
-            from .terminal import Terminal
-        except ImportError as exc:
-            raise Stop("The terminal client needs project dependencies. Run `uv sync` first.") from exc
-        try:
-            while True:
-                if args.resume is None and not project_ready(Path.cwd(), True, store):
-                    return 0
-                # A fresh editor prevents prompt recall or queued steering from crossing sessions.
-                with Terminal(lambda: list_sessions(binary), binary=binary, provider=link.label, store=store,
-                              resuming=args.resume is not None, config=link.cfg, first=args.first) as screen:
-                    args.first = None
-                    rc = run_session(args, link, binary, screen, screen.prompt)
-                if not screen.switch:
-                    return rc
-                action, target = screen.switch
+    if not args.chat:
+        drive = run_session(args, configured(), binary, None, None)
+        return drive("followup" if args.resume is not None else "create")["code"]
+    try:
+        with contextlib.closing(History(binary, project())) as controller, contextlib.ExitStack() as current:
+            return launch_sessions(args, binary, configured, store, controller, current)
+    except KeyboardInterrupt:
+        return 130
+
+
+def launch_sessions(args, binary, configured, store, controller, current):
+    # Never pass the user's selection, connection, or session contents through launcher callbacks.
+    selection = ("start", None)
+    screen = drive = status = None
+
+    def service(name, value):
+        nonlocal selection, screen, drive, status
+        if name == "open" and selection and value == selection[0]:
+            action, target = selection
+            selection = None
+            if action == "login":
+                from .accounts import Dialog
+                if not Dialog(store).manage("/login"):
+                    status = 0
+                    return "cancel"
+                args.provider = None
+            elif action != "start":
                 args.allow_account_change = False
                 if action == "fork":
-                    # The previous worker must release its lock before the tape can be branched.
+                    # The previous editor is closed and the driver has released its lock.
                     target = fork_session(binary, session_directory(screen.session_id), target).name
                 args.resume = target
+            try:
                 link = configured()
-        except KeyboardInterrupt:
-            return 130
-    if not args.chat:
-        return run_session(args, link, binary, None, None)
-    with contextlib.closing(History(binary, project())) as controller:
-        rules = controller.pure("app/inbox.mld", "inbox")
-        with contextlib.closing(Application(controller.live, rules)) as app:
-            return run_session(args, link, binary, None, lambda *values: app.line_prompt(read_prompt, *values))
+            except SetupNeeded:
+                if not args.tui or action != "start":
+                    raise
+                selection = ("login", None)
+                return "setup"
+            if args.tui:
+                try:
+                    from .terminal import Terminal
+                except ImportError as exc:
+                    raise Stop("The terminal client needs project dependencies. Run `uv sync` first.") from exc
+                if args.resume is None and not project_ready(Path.cwd(), True, store):
+                    status = 0
+                    return "cancel"
+                terminal = Terminal(lambda: list_sessions(binary), binary=binary, provider=link.label,
+                                    store=store, config=link.cfg, resuming=args.resume is not None, first=args.first)
+                screen = current.enter_context(terminal)
+                args.first = None
+                read = screen.prompt
+            else:
+                rules = controller.pure("app/inbox.mld", "inbox")
+                app = current.enter_context(contextlib.closing(Application(controller.live, rules)))
+                read = partial(app.line_prompt, read_prompt)
+            drive = run_session(args, link, binary, screen, read)
+            status = None
+            return "resume" if args.resume is not None else "new"
+        if name == "drive" and drive is not None and (status is None or value == "interrupt"):
+            outcome = drive(value)
+            status = outcome.get("code")
+            return outcome
+        if name == "close" and drive is not None and status is not None and value == status:
+            current.close()
+            drive = None
+            selection = screen.switch if screen else None
+            return selection[0] if selection else "exit"
+        raise Stop("Unexpected session launcher request.")
+
+    exchange = Exchange(controller.live, LAUNCHER, service, lambda *_: None, Stop)
+    frame = exchange.execute({"tui": args.tui})
+    if "error" in frame or drive is not None or selection or status is None:
+        raise Stop("Session launcher stopped unexpectedly.")
+    try:
+        result = json.loads(frame["result"]["output"])
+    except (KeyError, TypeError, ValueError):
+        raise Stop("Invalid session launcher result.") from None
+    if result != {"status": status}:
+        raise Stop("Inconsistent session launcher result.")
+    return status
 
 
 def run_session(args, link, binary, screen, read):
+    """Bind one session's private handles. Only the launcher decides whether to drive it again."""
     cwd = Path.cwd()
     worker = None
     authorized = args.allow_account_change
@@ -1146,33 +1189,68 @@ def run_session(args, link, binary, screen, read):
         directory = session_directory(args.resume)
         if screen:
             screen.session(directory)
-    initial = None
-    if args.resume is not None and screen:
-        # Delay the first prompt until the locked tape has passed the normal resume checks.
-        message = None
-    else:
-        message = prompt() if args.chat else Message(args.p.strip())
-        if message is None:
-            if link.sdk:
-                link.sdk.close()
-            return 0
-    if args.resume is None:
-        if not screen:
-            project_ready(cwd, False, link.store)
-        directory = session.create(cwd, interactive=False, overrides=link.overrides(binary), fit_reasoning=False)
-        text = message.text
-        context = native_context(binary, cwd, project=session.trust(cwd) is True)
-        initial = context, Message(text + "\n", message.images, context_before=message.context_before)
-        message = None
-        if screen:
-            screen.session(directory)
-    if not screen:
-        print(f"Session: {directory.name}", file=sys.stderr)
-    while True:
+    context = pending = failure = None
+    interrupted = False
+
+    def drive(mode):
+        nonlocal worker, authorized, directory, context, pending, failure, interrupted
+        initial = message = None
+        if worker is None:
+            if screen and args.resume is not None:
+                # The locked driver must verify the tape before revealing the editor.
+                if mode != "restore":
+                    raise Stop("Cannot bypass session verification.")
+            elif mode == ("followup" if args.resume is not None else "create"):
+                message = prompt() if args.chat else Message(args.p.strip())
+                if message is None:
+                    if link.sdk:
+                        link.sdk.close()
+                    return dict(kind="end", code=0)
+            else:
+                raise Stop("Unexpected session entry.")
+            if mode == "create":
+                if not screen:
+                    project_ready(cwd, False, link.store)
+                directory = session.create(cwd, interactive=False, overrides=link.overrides(binary),
+                                           fit_reasoning=False)
+                context = native_context(binary, cwd, project=session.trust(cwd) is True)
+                initial = context, Message(message.text + "\n", message.images, context_before=message.context_before)
+                message = None
+                if screen:
+                    screen.session(directory)
+            if not screen:
+                print(f"Session: {directory.name}", file=sys.stderr)
+        elif mode == "reconnect" and pending is not None:
+            message, pending = pending, None
+        elif mode == "interrupt" and interrupted:
+            interrupted = False
+            if screen:
+                screen.interrupted()
+            authorized = False
+            message = as_message(read())
+            if message is None:
+                return dict(kind="end", code=130)
+            if worker.target is link:
+                worker.check_login()
+        elif mode in ("recover", "restart") and failure is not None and screen:
+            if mode == "restart" and (context is None or worker.host.meta.get("turn") or worker.followup is not None):
+                raise Stop("Cannot restart an established session.")
+            authorized = False
+            screen.failed(failure)
+            failure = None
+            message = read()
+            if message is None:
+                return dict(kind="end", code=0)
+            if mode == "restart":
+                initial = context, message
+                message = None
+        else:
+            raise Stop("Unexpected session continuation.")
+
         worker = Driver(directory, link, followup=message, initial=initial,
-                       pins=link.overrides(binary), allow_account_change=authorized)
-        initial = None
-        if screen and args.resume and message is None:
+                        pins=link.overrides(binary), allow_account_change=authorized)
+        authorized = False
+        if mode == "restore":
             worker.resume_screen = screen.resume
             worker.resume_prompt = lambda restored: submission(screen.resume_prompt(restored))
         if args.chat:
@@ -1189,51 +1267,33 @@ def run_session(args, link, binary, screen, read):
         try:
             rc = worker.run()
             if not screen or not rc:
-                break
-            error = worker.host.meta["finish_summary"]
+                if rc or not args.chat:
+                    print(worker.host.meta["finish_summary"], file=sys.stderr if rc else sys.stdout)
+                return dict(kind="end", code=rc)
+            failure = worker.host.meta["finish_summary"]
         except (Stop, HistoryError, agent.SessionBusy) as exc:
             if screen and screen.resume:
                 if screen.resume.cancelled():
-                    return 0
+                    return dict(kind="end", code=0)
                 raise Stop(f"Could not resume {directory.name} ({screen.resume.stage}): {exc}") from None
-            # Don't enter a session that failed its initial workspace or account checks.
             if not screen or not screen.busy:
                 raise
-            error = str(exc)
+            failure = str(exc)
         except EndChat:
-            return 0
+            return dict(kind="end", code=0)
         except Reconnect as changed:
-            message, = changed.args
-            continue
+            pending, = changed.args
+            return dict(kind="reconnect")
         except KeyboardInterrupt:
             if screen and screen.resume:
-                return 130
+                return dict(kind="end", code=130)
             worker.notice("Interrupted. Check workspace files before continuing; scripts may have made changes.")
-            # Never interpret the next line of a pipe as a decision to continue after an interrupt.
-            if not (args.chat and sys.stdin.isatty() and worker.host.meta["turn"]):
-                return 130
-            if screen:
-                screen.interrupted()
-            authorized = False
-            message = as_message(read())
-            if message is None:
-                return 130
-            # Reopen from tape, not from a possibly incomplete driver.
-            if worker.target is link:
-                worker.check_login()
-            continue
-        # The failed driver has released both the lock and its credentials. Only new input can restart it.
-        authorized = False
-        screen.failed(error)
-        message = read()
-        if message is None:
-            return 0
-        if args.resume is None and worker.followup is None and not worker.host.meta.get("turn"):
-            initial = context, message
-            message = None
-    if rc or not args.chat:
-        print(worker.host.meta["finish_summary"], file=sys.stderr if rc else sys.stdout)
-    return rc
+            tty, committed = sys.stdin.isatty(), bool(worker.host.meta.get("turn"))
+            interrupted = args.chat and tty and committed
+            return dict(kind="interrupt", code=130, tty=tty, committed=committed)
+        return dict(kind="failure", committed=bool(worker.host.meta.get("turn")))
+
+    return drive
 
 
 def export_rows(binary, directory):

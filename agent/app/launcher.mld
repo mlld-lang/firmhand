@@ -1,0 +1,43 @@
+>> The launcher never sees a prompt, credential, session path, or error body. Each drive consumes
+>> either fresh input or a single already-submitted message from an acknowledged target change.
+exe @conversation(tui, resuming, drive) = [
+  let @first = match [
+    !@resuming => "create"
+    @tui => "restore"
+    * => "followup"
+  ]
+  let @code = loop(endless) [
+    let @mode = @input ?? @first
+    let @result = @drive(@mode)
+    let @kind = @result.kind
+    if @kind == "end" => done @result.code
+    if @kind == "reconnect" && @tui => continue "reconnect"
+    >> A pipe contains future prompts, not consent to continue an interrupted turn.
+    if @kind == "interrupt" && @result.tty && @result.committed => continue "interrupt"
+    if @kind == "interrupt" => done 130
+    let @firstRequest = @mode == "create" || @mode == "restart"
+    if @kind == "failure" && @tui && @firstRequest && !@resuming && !@result.committed => continue "restart"
+    if @kind == "failure" && @tui => continue "recover"
+    bail "Unexpected session outcome"
+  ]
+  => @code
+]
+
+exe @launch(tui, open, drive, close) = [
+  let @status = loop(endless) [
+    let @selection = @input ?? "start"
+    let @session = @open(@selection)
+    if @session == "setup" && @selection == "start" && @tui => continue "login"
+    if @session == "cancel" => done 0
+    if !["new", "resume"].includes(@session) => bail "Unexpected session entry"
+    let @code = @conversation(@tui, @session == "resume", @drive)
+    >> Close the old editor and release the worker before opening or forking another session.
+    let @next = @close(@code)
+    if @next == "exit" => done @code
+    if !@tui || !["new", "resume", "fork"].includes(@next) => bail "Unexpected session switch"
+    continue @next
+  ]
+  => @status
+]
+
+export { @launch }

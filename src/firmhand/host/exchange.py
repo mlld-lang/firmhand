@@ -24,6 +24,8 @@ class Interface:
         return key, name, args[self.functions[name][0]]
 
 
+LAUNCHER = Interface("hosted-launcher.mld", "@firmhand/launcher",
+                     {"open": ["selection"], "drive": ["mode"], "close": ["code"]})
 HOST_MODULE = "@firmhand/driver"
 HOST_FUNCTIONS = {
     "request": ["action"], "retry": ["action"],
