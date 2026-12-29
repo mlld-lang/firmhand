@@ -129,7 +129,14 @@ def terminal_client(*args, setup="", ready=None, exits=False):
                 yield tty.write, expect
                 if not exits:
                     tty.write(b"\x04")
-                assert proc.wait(timeout=5) == 0
+                # Closing a full-screen viewer can block the child on its last redraw if we stop reading here.
+                deadline = time.monotonic() + 5
+                while proc.poll() is None:
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0, "Terminal did not exit within 5 seconds"
+                    if select.select([master], [], [], min(0.05, remaining))[0]:
+                        tty.read(65536)
+                assert proc.returncode == 0
                 assert termios.tcgetattr(slave)[3] & modes == before
             finally:
                 if proc.poll() is None:

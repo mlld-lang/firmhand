@@ -376,7 +376,9 @@ def test_tui_theme_reports_cannot_echo_onto_shell_screen(launch, monkeypatch):
 
 def test_tui_exit_without_message(launch, tmp_path):
     server, store = launch
-    with terminal_client():
+    # A final repaint can exceed the PTY buffer after the driver has sent Ctrl-D.
+    setup = "import atexit; atexit.register(sys.stdout.write, ' ' * 131072)"
+    with terminal_client(setup=setup):
         pass
     assert not server.requests
     store.access_token.assert_not_called()
