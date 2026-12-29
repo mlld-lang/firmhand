@@ -18,7 +18,9 @@ do the same.
   Never post security reports or private data publicly. If access or permission is missing, tell the user what
   needs updating; don't silently skip tracking or claim an update succeeded.
 - Use an issue-numbered feature branch, reference the issue in commits and open a linked PR when authorized.
-  For dependent work, [stack PRs](CONTRIBUTING.md#stacking-pull-requests) against their immediate parent, not `main`.
+  For [dependent PRs](CONTRIBUTING.md#stacking-pull-requests), target each child at its immediate parent, not `main`.
+  Register a native GitHub stack with `gh stack link` (existing PR numbers, bottom to top). Chained bases alone
+  are not a stack. Verify the stack on GitHub and record its number and PR order on each issue before **In review**.
 - On the issue, record meaningful checkpoints, decisions, blockers and verification. Before a substantial context
   edit or handoff, leave the branch/PR, current state, tests and next step there. Preserve these instructions and
   the issue number across edits; after a reset or handoff, reload them from the repo and GitHub, not chat memory.
