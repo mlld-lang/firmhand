@@ -910,7 +910,8 @@ def test_standalone_context_without_git(standalone, tmp_path):
     actual = server.requests[0]["input"][0]["content"][0]["text"]
     assert "Only this folder" in actual and "Not a parent" not in actual and "git repository:" not in actual
     assert "firmhand mcp" in actual and "- visible" in actual and "- remote" in actual
-    assert "disabled" not in actual and "private" not in actual and not Path("unexpected").exists()
+    assert "disabled" not in actual and not Path("unexpected").exists()
+    assert servers["visible"]["command"] not in actual and servers["remote"]["url"] not in actual
 
 
 def test_direct_refresh(standalone, tmp_path):

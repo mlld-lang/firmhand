@@ -73,10 +73,9 @@ def stall_first(srv, head, beat):
     return stall
 
 
-def quick(mod):
-    """The runtime with the keep-alive limit at the silent one's (0.3 s here) and no wait before a retry."""
-    mod._providers.KEEPALIVE_GRACE = 1
-    return mod
+@pytest.fixture
+def short_grace(monkeypatch):
+    monkeypatch.setattr(providers, "KEEPALIVE_GRACE", 1)
 
 
 def anthropic(tmp_path, monkeypatch):
@@ -107,11 +106,12 @@ def responses(tmp_path, monkeypatch):
     (anthropic, PING), (anthropic, COMMENT), (chat, COMMENT), (responses, COMMENT),
     (responses, _event("keepalive", {"type": "keepalive", "sequence_number": 7})),
 ], ids=["anthropic-ping", "anthropic-comment", "chat-comment", "responses-comment", "responses-keepalive"])
-def test_a_stream_of_only_keepalives_times_out_and_is_retried(tmp_path, monkeypatch, capsys, service, beat):
+def test_a_stream_of_only_keepalives_times_out_and_is_retried(tmp_path, monkeypatch, capsys, service, beat,
+                                                              short_grace):
     srv, h, head = service(tmp_path, monkeypatch)
     stall = stall_first(srv, head, beat)
     try:
-        mod = quick(load_runtime(h))
+        mod = load_runtime(h)
         assert mod.Agent(h).run() == 0
         assert stall.client_gave_up(), "the client waited on keep-alives until the server stopped sending them"
     finally:
@@ -121,7 +121,7 @@ def test_a_stream_of_only_keepalives_times_out_and_is_retried(tmp_path, monkeypa
     assert "stream retry 1" in capsys.readouterr().err
 
 
-def test_a_websocket_that_only_pings_times_out_and_is_retried(tmp_path):
+def test_a_websocket_that_only_pings_times_out_and_is_retried(tmp_path, short_grace):
     srv = FakeResponsesWS([[say("done")]])
     handler = srv.httpd.RequestHandlerClass
     scripted = handler.do_GET
@@ -144,7 +144,7 @@ def test_a_websocket_that_only_pings_times_out_and_is_retried(tmp_path):
     handler.do_GET = do_GET
     try:
         h = make_session(tmp_path, srv.url, mid_turn_steering=True, stream_idle_timeout_ms=300)
-        agent = quick(load_runtime(h)).Agent(h)
+        agent = load_runtime(h).Agent(h)
         agent.start()
         agent.steerable = True
         assert agent.submit("hi") == ("replied", "done")
@@ -179,9 +179,8 @@ def test_a_slow_reply_between_keepalives_is_not_cut(tmp_path, monkeypatch):
 
     handler.do_POST = do_POST
     try:
-        mod = quick(load_runtime(h))
+        mod = load_runtime(h)
         # A twelfth of the limit between two parts: a loaded machine that stretches the sleeps does not reach it.
-        mod._providers.KEEPALIVE_GRACE = 4
         limit = mod._providers.stall_timeout(SimpleNamespace(cfg={"stream_idle_timeout_ms": 300}))
         assert mod.Agent(h).run() == 0
         # Native readers finish at message_stop, without waiting for trailing pings.
