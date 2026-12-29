@@ -4,8 +4,9 @@ Firmhand is an independent fork of Microsoft's Freehand. See the [code of conduc
 
 ## Before you write code
 
-Open an issue first for anything larger than a small fix, and say what you intend to change. It saves you from
-writing something that will not be merged.
+Start with [an issue](https://github.com/mlld-lang/firmhand/issues) for every development change, including small
+fixes and documentation. Say what should change and how to verify it. For security problems, use the
+[private reporting process](SECURITY.md) instead; never post sensitive material to a public issue or board.
 
 Firmhand has one design rule: **minimal for the model, complete for the human.**
 
@@ -15,6 +16,65 @@ Firmhand has one design rule: **minimal for the model, complete for the human.**
   compaction, per-command approval prompts, fixed poll intervals.
 - Changes to what the model sees (the system prompt in `src/firmhand/prompt.md`, the tool descriptions, the status
   line, harness notes) change benchmark behaviour. Such a pull request needs benchmark evidence that it helps.
+
+## Tracking work
+
+The **issue** is the durable record. The [project board](https://github.com/orgs/mlld-lang/projects/1) shows
+status, milestones group issues, and PRs carry the review. Track the issue, not a second card for its PR. If you
+can't assign yourself or edit the project, comment on the issue and ask a maintainer to update the board.
+
+1. **Backlog → Ready.** Add the issue to Firmhand. Give it a testable outcome and link dependencies. For
+   [native work](docs/native-application-roadmap.md), add `native-application` and the phase milestone when scheduled.
+   Move to Ready when someone can start. Use the `blocked` label separately: name the blocker and what will unblock
+   it on the issue. Remove the label when resolved.
+2. **In progress.** Check for another owner, claim the issue, and branch from current `main` (or the parent below).
+   Include the issue number in the branch and commits, e.g. `fix/123-session-lock` and `Release the lock (#123)`.
+   Post updates at meaningful checkpoints, not per command. Before handing off or shortening working context, record
+   what changed and why, branch/PR, verification so far, blockers and the next step. Resume from that issue.
+3. **In review.** Link the PR and record verification commands, results and any remaining gaps. Use `Closes #123`
+   only on a PR that completes the issue when merged into `main`. Use `Refs #123` for partial work and stacked PRs
+   targeting another branch. Keep draft work In progress.
+4. **Done.** After merge to `main`, check acceptance criteria, issue closure and board status. Update dependents.
+   If work is dropped, close as not planned with a reason. Close a milestone only after checking its exit criteria.
+
+With a recent GitHub CLI and project write access, for example:
+
+```sh
+url=$(gh issue view 123 --json url --jq .url)
+gh project item-add 1 --owner mlld-lang --url "$url"  # if not already on the board
+gh issue edit 123 --add-assignee @me
+gh project item-edit 1 --owner mlld-lang --url "$url" --field Status --value 'In progress'
+```
+
+## Stacking pull requests
+
+For dependent changes, keep each PR independently reviewable. Branch B from A and target A in B's PR. Branch C
+from B and target B. Independent changes target `main`. Keep the stack small (two or three open PRs).
+
+```text
+PR A: feature/101-base   → main
+PR B: feature/102-child  → feature/101-base
+PR C: feature/103-tests  → feature/102-child
+```
+
+- Link the parent and child PRs and state the landing order in each description. Review the diff against the
+  immediate parent. Keep changes to a lower layer in its own PR. Run tests at each layer.
+- Land **bottom up**: A, then B, then C. Never merge B into A to land the stack. Before merging A, save the exact
+  parent tip B is based on (`old_a=$(git rev-parse origin/feature/101-base)` after fetching and verifying that B
+  includes it). Keep A until B is retargeted. If A changed during review, update B first; likewise for C when B moves.
+- If A's commits are now ancestors of `origin/main`, just retarget B to `main`. After a squash or rebase merge,
+  replay **only B's commits** onto the new base. For example, on a clean, owned branch with permission to rewrite:
+
+  ```sh
+  git fetch origin
+  git switch feature/102-child
+  git rebase --onto origin/main "$old_a"  # old_a is the saved A tip
+  git push --force-with-lease origin HEAD:feature/102-child
+  ```
+
+- Retarget B on GitHub, update its issue link and stack notes, verify the diff contains only B and rerun checks.
+  If B was rewritten, restack C on the new B using the saved **old B** tip. Coordinate rewrites with collaborators;
+  never force-push someone else's branch. Delete parent branches only once no open PR targets them.
 
 ## Pull requests
 

@@ -1,6 +1,7 @@
 ## Linked issue
 
-<!-- Fixes #<number>, or note briefly why this small fix does not need a prior issue. -->
+<!-- Closes #123 when landing on main; Refs #123 for partial work or when targeting a parent branch. -->
+<!-- If stacked, link the parent and dependent PRs in landing order. See CONTRIBUTING.md. -->
 
 ## What changed (Before / After)
 
