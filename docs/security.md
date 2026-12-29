@@ -1,57 +1,63 @@
 # Security model
 
-Firmhand is a local tool that acts with your permissions. It has no sandbox and no approval prompt: you draw the
-boundary around Firmhand, and inside it every decision is the model's.
+**Firmhand can change files and run commands without asking for approval.** The model acts through mlld
+scripts. Stopping a turn does not undo a write, a network request or a Git push. After an interruption,
+inspect the workspace before retrying. Browser and desktop snapshots are not backups.
 
-- **Commands run as you.** Every command the model runs can read and write any file your account can, use the
-  network, and use your credentials (SSH keys, git, cloud CLIs). Nothing asks first, in the terminal, the browser or a
-  headless run or an ACP client. A `pre_bash` hook in `~/.firmhand/config.json` sees each command first and can
-  refuse it.
-- **For code you do not trust, use a container or a VM.** [container.md](container.md) has a Dockerfile
-  and the commands to run Firmhand in it on your project, signed in, without the rest of your home directory.
-- **Repository content is untrusted input.** The first time you start Firmhand in a folder it asks whether you trust
-  it. `AGENTS.md` (or `CLAUDE.md`) and project skills are loaded into the first message of a session **only** in a
-  folder you have trusted. The model still reads whatever files and command output it asks for, and a hostile file
-  or web page can try to steer it (prompt injection); without a sandbox, a steered model can do anything a command
-  can.
-- **Opening a folder runs nothing from it.** Firmhand reads a folder (git's file list for `@` mentions, the snapshots
-  `/undo` uses, the Git panel and header as they open and refresh) without running hooks, content filters, signature
-  checks or other commands a repository's own `.git/config` names. A file a filter would have to convert is shown
-  as "not checked" instead. Firmhand's own helper processes start from its installation and do not import code from
-  the folder they run in. Only Git actions you confirm (commit, push, pull, merge) run your hooks and signing.
-- **A push goes where you confirmed.** The header and the Git panel show the remote branch before you push, and the
-  push updates only that branch; if the repository's configuration changed in between, nothing is pushed. A
-  repository cannot choose the program run on the other side of a push.
-- **Cleanup and undo stay inside their folders.** `firmhand gc`, deleting a session and undo/rewind never follow a
-  symbolic link out of Firmhand's home or the working folder. An undo that would have to write through a link is
-  refused as a whole, with nothing changed.
-- **Your environment is passed on.** Commands inherit your environment variables, API keys among them, unless
-  `shell_environment_policy` in `config.json` leaves them out (`{"ignore_default_excludes": false}` drops every
-  `*KEY*`, `*SECRET*` and `*TOKEN*` variable).
-- **Undo is a convenience, not a backup.** `/undo` restores files in the working directory from per-turn snapshots.
-  Files your `.gitignore` excludes, files over 1 MB, dependency and cache folders (`node_modules`, `.venv`, ...),
-  anything outside the working directory and anything sent over the network are not covered.
-- **Local files.** `~/.firmhand` is private to you (mode 0700). Credentials (the sign-in and saved API keys) are
-  stored in `~/.firmhand/auth.json` (mode 0600). Commands run as you, so they can read it too. Sessions in `~/.firmhand/sessions/` are plain text and contain
-  everything the model saw, including any secret a command printed.
-- **The browser interface is local.** `firmhand web` listens on 127.0.0.1 and answers only requests that carry the
-  token in the address it prints. Whoever has that address while it runs can run commands as you.
-- **MCP servers are yours.** They come from your own `config.json` or, in ACP sessions, from the connected client,
-  never automatically from a repository. A call runs with your permissions like any other command. Client-supplied
-  MCP connection details remain session-local; tool results can still contain secrets and become part of history.
-- **ACP clients are trusted local applications.** `firmhand acp` accepts commands and session MCP servers from the
-  client that started it. It adds no sandbox and does not use ACP permission prompts or a client's filesystem and
-  terminal tools. Client-injected stdio MCP servers execute as you; an editor's approval UI is not a boundary around
-  Firmhand commands. See [acp.md](acp.md) for the supported capabilities and connection lifetime.
-- **No telemetry.** Firmhand sends no analytics or usage reports. Beyond the model service you configure and the MCP
-  servers you add, the only external requests are:
-  - in the web and desktop interfaces, public web links in replies load site favicons from Google's favicon service
-    (`https://www.google.com/s2/favicons`, sent with `no-referrer`; private/internal hosts, IP addresses and major code
-    hosts are never sent, and model brand icons are bundled locally);
-  - `firmhand models --sync`, when you run it, reads `model_catalog_url` (default `https://models.dev/api.json`; set it
-    to `null` in `config.json` to disable);
-  - installed desktop releases check GitHub Releases for updates (disabled in development builds).
-- **Safety refusals stop the turn.** When a provider's safety classifier stops a response, nothing from that response
-  is kept or run, and the request is not retried on another model.
+For an untrusted repository or unattended work, run the **whole application** in a container or VM. Mount only
+what the task needs, use separate credentials and restrict network access. Review changes, including Git hooks
+and configuration, before running anything on your host.
 
-To report a vulnerability, see [SECURITY.md](../SECURITY.md).
+## What runs where
+
+- **Terminal, `--chat` and `-p`:** the Python host runs model scripts in a separate mlld process with the
+  workspace box enabled and a [limited set of environment variables](../src/firmhand/runtime/shellenv.py).
+  The host keeps provider credentials out of that process. Environment filtering does not prevent file access.
+- **Browser, desktop and ACP:** model scripts run unboxed by default and can inherit your environment, including
+  API keys. `shell_environment_policy` can filter variables, but unboxed commands can still use files, network
+  access and credentials available to your OS account.
+- **[Standalone launcher](../agent/README.md#standalone-workspace-execution):** `agent/direct.sh` defaults to
+  `MLLD_BOX=on`. It refuses workspaces with `mlld-config.json` in the current directory or an ancestor. Use
+  `firmhand -p` there instead.
+
+The workspace box does not isolate Firmhand itself. Use a trusted installation and mlld executable. Local shell
+shortcuts (`!` and `!!`) run with your own permissions. `!` shares the command and output with the model;
+`!!` keeps them local. Git actions in the Workbench can use your credentials, hooks and signing configuration.
+
+## Project trust and policy
+
+Trusting a folder lets Firmhand include project instructions (`AGENTS.md` or `CLAUDE.md`) and skill metadata
+in a new session. Declining does **not** prevent scripts from reading or changing files. Files, web pages and
+tool results can contain misleading instructions that influence the model.
+
+In an mlld project, hosted clients normally check each proposed script against project policy history as a
+potential write, even for a read-only task. Only an allow verdict permits execution. Project policy also applies
+inside the script. A configured `pre_bash` hook can block the whole mlld script; it does not review each command
+inside it. Treat hooks as executable code running with your permissions.
+
+## Credentials and history
+
+Firmhand redacts output marked `.secret` and withholds protected tool results from the model. **It does not scan
+for credentials.** A key pasted into a prompt or script, or printed without a label, can reach logs, history or
+the provider. Use the login commands rather than putting credentials in messages.
+
+Keep `~/.firmhand` (or `$FIRMHAND_HOME`) private. It holds saved credentials, session tapes, logs and attachments.
+Project policy tapes under `.llm/tapes/firmhand/` can also contain commands and output. Editing `transcript.json`
+changes working context, not recorded history. Review exports before sharing them.
+
+Check the destination before authorizing an account or provider change. For a terminal resume,
+`--allow-account-change` permits sending existing context to the new destination for that invocation.
+
+## Connected clients and services
+
+- **Browser:** `firmhand web` listens on `127.0.0.1`. Its launch URL contains an access token. Anyone with that
+  URL can control the running service. Don't share it or expose the port through a proxy.
+- **ACP:** trust the client that starts `firmhand acp`. It can submit prompts and supply MCP servers.
+  `session/request_permission` confirms a context transfer, not individual script executions.
+- **MCP:** review servers in your configuration and those supplied by ACP clients. Local servers can run code
+  as you. Remote servers receive the arguments sent to them. Results can become part of the conversation.
+- **Other network requests:** browser and desktop clients can send public link hostnames to Google's favicon
+  service. `firmhand models --sync` contacts the configured catalog. Packaged desktop builds can check GitHub
+  for updates.
+
+Do not report vulnerabilities in public issues. See [SECURITY.md](../SECURITY.md).
