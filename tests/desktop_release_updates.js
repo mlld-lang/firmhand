@@ -39,7 +39,7 @@ function fixture(t) {
 test("merged manifests select the correct Mac zip and Linux package in the real updater", async (t) => {
   const f = fixture(t);
   await merge(f.input, f.output, options);
-  const base = new URL("https://github.com/microsoft/FreeHand/releases/download/v0.2.0/");
+  const base = new URL("https://github.com/mlld-lang/firmhand/releases/download/v0.2.0/");
   const info = parseUpdateInfo(fs.readFileSync(path.join(f.output, "latest-mac.yml"), "utf8"));
   assert.equal(info.firmhandMacSigned, false);
   assert.equal(info.firmhandUpdateChannel, "preview");
@@ -117,6 +117,7 @@ test("publishing creates exactly one preview draft for the selected commit", asy
   const gh = github();
   publish(f.output, options, gh.run);
   const args = gh.calls.at(-1);
+  assert.equal(args[args.indexOf("--repo") + 1], "mlld-lang/firmhand");
   assert.ok(args.includes("--draft")); assert.ok(args.includes("--prerelease"));
   assert.ok(args.includes(options.commit)); assert.ok(!args.includes("--clobber"));
   assert.equal(args.filter((arg) => arg.endsWith("latest-mac.yml")).length, 1);

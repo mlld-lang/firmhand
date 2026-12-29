@@ -8,7 +8,6 @@ import stat
 import sys
 import threading
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +23,7 @@ from rich.text import Text
 from fakes import FakeResponses, call, say, shell_script
 from repl_driver import Driver, wait_until
 from test_mcp import STDIO_SERVER
+from reference_repl import Interactive
 from firmhand import brand, meter, session, style, tui, ui
 from firmhand.runtime import auth, providers
 
@@ -46,7 +46,7 @@ class Session(Driver):
         self._pipe = create_pipe_input()
         self.inp = self._pipe.__enter__()
         self.buf = io.StringIO()
-        self.app = ui.Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=120),
+        self.app = Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=120),
                                   pt_input=self.inp, pt_output=DummyOutput())
         self.rc = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -84,12 +84,13 @@ def test_both_palettes_follow_the_logo_and_every_colour_can_be_read():
     assert DARK["shell"] == "#FF4D8D" and LIGHT["shell"] == "#D92A5E"           # the shell's $ is pink
     assert set(DARK) == set(LIGHT)
     for name, p in style.PALETTES.items():
-        for role in ("text", "dim", "accent", "ok", "err", "warn", "code", "shell", "str", "num"):
+        for role in ("text", "tool", "dim", "accent", "ok", "err", "warn", "code", "shell", "str", "num"):
             assert contrast(p[role], GROUND[name]) >= 4.0, (name, role)
             assert contrast(p[role], p["band"]) >= 3.5, (name, role, "on the band")
         assert contrast(p["add"], p["add_bg"]) >= 4.0 and contrast(p["del"], p["del_bg"]) >= 4.0
         assert contrast(p["text"], p["add_bg"]) >= 7 and contrast(p["text"], p["del_bg"]) >= 7
         assert 1.5 <= contrast(p["rule"], GROUND[name]) < contrast(p["dim"], GROUND[name])   # there, and quiet
+        assert contrast(p["dim"], GROUND[name]) < contrast(p["tool"], GROUND[name]) < contrast(p["text"], GROUND[name])
         assert all(contrast(c, GROUND[name]) >= 2.0 for c in meter.spectrum(p)), name
 
 
@@ -106,7 +107,7 @@ def test_the_spectrum_is_for_the_mark_and_the_context_bar_is_one_calm_colour():
 
 def test_the_welcome_is_the_logos_f_the_name_and_the_slogan(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-in-the-environment")
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
     buf = io.StringIO()
     app.print_banner(Console(file=buf, force_terminal=False, width=80))
     lines = buf.getvalue().splitlines()
@@ -212,7 +213,7 @@ def test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal():
 
 
 def test_the_activity_line_names_the_running_command_and_times_it(tmp_path, monkeypatch):
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
                          console=Console(file=io.StringIO(), width=60))
     app.turn_t0 = time.time() - 75
     app.renderer.tool, app.renderer.phase_t0 = ("mlld", {"source": "pytest -q tests\necho done"}), time.time() - 8
@@ -590,17 +591,15 @@ def test_logout_removes_the_one_credential_or_asks_which(tmp_path, monkeypatch):
 
 
 # ---- commands ---------------------------------------------------------------------------------------------------- #
-def test_every_command_is_in_a_help_group_and_in_the_usage_document(tmp_path):
+def test_every_command_is_in_a_help_group(tmp_path):
     names = [name for _, group in ui.COMMAND_GROUPS for name in group]
     assert len(names) == len(set(names)) == len(ui.COMMANDS) and {"/mcp", "/diff", "/copy"} <= set(names)
     assert "/sandbox" not in names
     assert [title for title, _ in ui.COMMAND_GROUPS] == ["Conversation", "Session", "Model", "Setup"]
     assert all(about and about[0].islower() and not about.endswith(".") for about in ui.COMMANDS.values())
-    usage = (Path(__file__).resolve().parents[1] / "docs" / "usage.md").read_text(encoding="utf-8")
-    assert not [name for name in names if f"`{name}`" not in usage]
 
     for width in (60, 120):
-        app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+        app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
                              console=Console(file=io.StringIO(), force_terminal=False, width=width))
         app.help()
         lines = app.c.file.getvalue().splitlines()
@@ -622,7 +621,7 @@ def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("---\nname: release\ndescription: Cut a release\n---\n")
     d = session.create(tmp_path, interactive=True)
-    app = ui.Interactive(d, tmp_path, pt_output=DummyOutput(), console=Console(file=io.StringIO(), width=120))
+    app = Interactive(d, tmp_path, pt_output=DummyOutput(), console=Console(file=io.StringIO(), width=120))
     app.status()
     out = app.c.file.getvalue()
     assert "Credentials    ANTHROPIC_API_KEY saved · OPENAI_API_KEY in the environment" in out

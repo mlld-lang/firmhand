@@ -1,0 +1,366 @@
+import { @warming, @settled } from "./warm.mld"
+import { @turnLimit } from "./usage.mld"
+import { @dispatch } from "./dispatch.mld"
+import { @images } from "./images.mld"
+import { @repairEdit } from "./session-edits.mld"
+import { @persist, @batchMeta, @beginBatch, @endBatch } from "./session.mld"
+import { @sdkBody, @sdkReply } from "./providers/copilot.mld"
+import { @complete, @digest, @failure } from "./providers/openai.mld"
+import { @apiComplete } from "./providers/completion.mld"
+import { @settings } from "./settings.mld"
+import { @retryPlan, @providerCode, @diagnose } from "./retry.mld"
+import { @received, @responsePlan } from "./response.mld"
+import { @openingPlan, @commitPlan } from "./turn.mld"
+import { @advance, @userItem, @recoveryNotes, @turnRoute } from "./transcript.mld"
+import { @prepareTool } from "./tools.mld"
+
+>> Keep the conversation here. The driver mirrors it to disk and runs scripts without provider credentials.
+>> Only real follow-up input needs an external ack: edits and images stay out of the chat answer.
+state external .untrusted @bridge = {
+  ack: object
+}
+
+>> Wait for the next message without polling external state while the user is thinking.
+exe @prompt() = match ask "Next message" [
+  "End chat" => null
+  * => @mx.answer.text
+]
+
+exe @copilot(cfg, items, services) = [
+  let @body = @sdkBody(@cfg, @items)
+  >> Invalid edited history follows the same repair path as a rejected SDK import, without opening a session.
+  if @body == null [ => @failure("Invalid Copilot transcript", 400, null) ]
+
+  let @startTime = @now.parseTime()
+  let @sdkResult = @services.sdk_request(@body)
+  let @end = @now.parseTime()
+  let @elapsed = @end.seconds - @startTime.seconds + (@end.nanos - @startTime.nanos) / 1000000000
+  let @reply = @sdkReply(@sdkResult)
+  => { ...@reply, _latency_s: @elapsed > 0 ? @elapsed : 0 }
+]
+
+>> The direct CLI has no host timer. Pace two local ticks, rounding up to whole milliseconds.
+>> Check elapsed time too: a runtime without pacing must stop rather than retry a rate-limited request early.
+exe @waitForRetry(seconds, services) = [
+  if @services != null [ => @services.pause(@seconds) ]
+  let @ms = @seconds * 1000
+  let @delay = @ms - (@ms % 1) + 1
+  let @pace = `${@delay}ms`
+  let @before = @now.parseTime()
+  let @ticks = for parallel(2, @pace) @tick in [1, 2] => @tick
+  let @after = @now.parseTime()
+  let @elapsed = (@after.seconds - @before.seconds) * 1000 + (@after.nanos - @before.nanos) / 1000000
+  => @ticks == [1, 2] && @elapsed >= @ms
+]
+
+>> Optional UI predictions are isolated: no tools, transcript, loop retries or workspace receipts.
+exe @auxiliary(reply) = [
+  if @reply.status != "completed" [ => { status: "failed" } ]
+  let @answer = @digest(@reply)
+  let @text = @answer.calls.length || @answer.refused ? "" : @answer.answer
+  => { status: "done", answer: @text }
+]
+
+>> The host restarts with its saved transcript and a new environment, never with a credential in SDK state.
+exe @renew(prior) = [
+  let @saved = {
+    turn: @prior.turn ?? 0, totals: @prior.totals, blanks: @prior.blanks,
+    retries: @prior.retries, turns: @prior.turns ?? 0, refreshed: true
+  }
+  => { status: "refresh", checkpoint: @saved }
+]
+
+>> A validation error can name several parts. Stop at the first repair that actually changed history.
+exe @recovery(failure, serial) = [
+  let @stop = { op: "recover", serial: @serial, repairs: [], status: "error" }
+  let @http = @failure.http
+  if @http == 400 && @failure.effort [ => @stop ]
+  if @failure.overflow [ => { ...@stop, status: "context_full" } ]
+  let @image = @failure.image || ((@http == 400 || @http == 422) && @failure.vision)
+  let @candidates = [
+    @failure.edit ? "edit" : null,
+    @http == 400 && @failure.unpaired ? "pairs" : null,
+    @image && [200, 400, 422].includes(@http) ? "images" : null,
+    @http == 400 && @failure.reasoning ? "reasoning" : null
+  ]
+  let @status = match [
+    @failure.usage => "stopped_usage_limit"
+    @failure.context => "context_full"
+    * => "error"
+  ]
+  let @repairs = @candidates.filter(@item != null)
+  => { ...@stop, repairs: @repairs, notes: @recoveryNotes(@http), status: @status }
+]
+
+exe @recover(failure, serial, repair) = [
+  let @action = @recovery(@failure, @serial)
+  let @ack = @repair(@action)
+  if @ack.serial != @serial => bail "Unexpected streaming recovery acknowledgement"
+  if !@ack.failed && !@action.repairs.includes(@ack.repaired) => bail "Unexpected streaming repair"
+  => @ack
+]
+
+>> Keep provider errors and editable history in the process that owns the connection.
+exe @failureFacts(result) = [
+  let @facts = @result.failure
+  let @category = @providerCode(@facts.code)
+  let @http = @facts.http == 200 ? null : @facts.http
+  let @bits = @facts.diagnostics ? @diagnose(@http, @facts.code ?? "", @facts.diagnostics) : {}
+  => {
+    ...@facts, ...@bits, edit: @facts.edited && (@bits.edit || @facts.repair.edit),
+    image: @bits.image || @facts.repair.images,
+    permanent: @category.permanent, capacity: @category.capacity, rate: @category.status == "rate_limit",
+    usage: @facts.usage || @category.status == "usage_limit",
+    overflow: @category.status == "context_full" ||
+      (!@facts.throttled && (@facts.http == 413 || @facts.overflow))
+  }
+]
+
+exe @recoverRequest(start, prior, items, turn, attempt, failure, services, harness) = [
+  if @attempt.serial != null [
+    let @ack = @recover(@failure, @attempt.serial, @services.repair)
+    if @ack.failed [ => null ]
+    => { ...@prior, action: { op: "resume", serial: @attempt.serial } }
+  ]
+  if !@failure.repair [ => null ]
+  if @harness != null [
+    let @fixed = @repairEdit(@items, @prior, @failure.repair)
+    if @fixed [ @persist(@start.save, { items: @fixed.items }) ]
+    => @fixed
+  ]
+  if @start.standalone [ => null ]
+  let @fix = @services.repair({ turn: @turn, ...@failure.repair })
+  if @fix && @fix.turn == @turn && @fix.changed == true [ => { ...@prior, items: @fix.items } ]
+  => null
+]
+
+>> Turn each transport's wire format into a planned response or a failed attempt. A serial belongs
+>> only to a private connection manager, never to a field supplied by the model or HTTP endpoint.
+exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
+  if @start.connection != null [
+    let @receipt = @services.request(@prior.action ?? { op: "stream" })
+    if @receipt.failed [ => { stop: { status: "unaccepted" } } ]
+    if @receipt.failure != null [
+      let @serial = @receipt.serial
+      if !@serial.isNumber() || @serial < 1 || @serial % 1 != 0 => bail "Invalid attempt receipt"
+      => { failure: @failureFacts(@receipt), serial: @serial, rejected: { status: "unaccepted" } }
+    ]
+    if @receipt.turn != @turn => bail "Unexpected response turn"
+    => @received(@cfg, @receipt, @prior)
+  ]
+  let @display = @cfg.interactive ? { turn: @turn } : null
+  let @options = { ...@cfg, no_options: @prior.no_options, display: @display }
+  let @reply = match [
+    @cfg.provider == "copilot" => @copilot(@cfg, @items, @services)
+    @harness != null => @apiComplete(@options, @images(@items, @start.image, true, null))
+    @cfg.provider => @apiComplete(@options, @items)
+    * => @complete(@options, @items)
+  ]
+  if @cfg.auxiliary [ => { stop: @auxiliary(@reply) } ]
+  if @reply.status == "unsupported_options" && !@prior.no_options [
+    => { retry: { ...@prior, no_options: true } }
+  ]
+  if !["completed", "incomplete"].includes(@reply.status) [ => { failure: @reply, rejected: @reply } ]
+  let @response = @responsePlan(@reply, @cfg, @prior.totals, @balance, @start.request, @prior.blanks)
+  let @selection = { model: @cfg.model, effort: @cfg.effort }
+  let @batch = { ...@response.batch, turn: @turn, selection: @selection }
+  let @cache = @warming(@cfg, @reply._prefix, @batch, @prior.keepalive_off)
+  => { ...@response, batch: @batch, items: @items, cache: @cache }
+]
+
+>> A retry timer can change transport or refresh credentials but must not invoke a provider. Only the
+>> next iteration may do that, after the host has acknowledged this exact failed attempt.
+exe @schedule(start, prior, turn, attempt, plan, services) = [
+  let @next = { ...@prior, retries: @plan.state }
+  if @start.standalone [
+    let @wait = @plan.event.wait_s
+    if @wait > 0 && !@waitForRetry(@wait, null) [ => { stop: @attempt.rejected } ]
+    => { retry: @next }
+  ]
+  let @action = { op: "retry", turn: @turn, serial: @attempt.serial, ...@plan.event, ...@plan.action }
+  let @ack = @services.retry(@action)
+  let @same = @ack.layer == @action.layer && @ack.attempt == @action.attempt
+  if @ack.turn != @turn || @ack.serial != @attempt.serial || !@same [
+    bail "Unexpected retry acknowledgement"
+  ]
+  let @resume = @attempt.serial != null ? { op: "resume", serial: @attempt.serial } : null
+  => { retry: { ...@next, action: @resume } }
+]
+
+>> Retry only this request. A repair or credential rotation must not reset the prompt's wait budget.
+exe @request(start, cfg, harness, services, prior, balance) = [
+  let @turn = (@prior.turn ?? 0) + 1
+  let @canRenew = !@cfg.provider && !@cfg.auxiliary && !@prior.refreshed
+  if @canRenew && @start.refresh_at != null [
+    let @clock = @now.parseTime()
+    if @clock.seconds >= @start.refresh_at [ => { stop: @renew(@prior) } ]
+  ]
+  let @items = @cfg.auxiliary ? [@userItem(@start.text, [])] : (@prior.items ?? @start.items)
+  let @attempted = @attempt(@start, @cfg, @harness, @services, @prior, @balance, @turn, @items)
+  let @problem = @attempted.failure
+  if !@problem [ => @attempted ]
+  let @expired = @problem.http == 401 || @problem.status == "login_rejected"
+  if @expired && @canRenew [ => { stop: @renew(@prior) } ]
+  let @rotate = @expired && @problem.refreshable && !@prior.refreshed && !@prior.retries.refreshed
+  let @plan = match [
+    @rotate => { state: { ...@prior.retries, request: null, refreshed: true }, action: { layer: "refresh" } }
+    * => @retryPlan(@cfg, @problem, @prior.retries ?? {}, @now.parseTime())
+  ]
+  if @plan [ => @schedule(@start, @prior, @turn, @attempted, @plan, @services) ]
+  let @fix = @recoverRequest(@start, @prior, @items, @turn, @attempted, @problem, @services, @harness)
+  if @fix [ => { retry: @fix } ]
+  => { stop: @attempted.rejected }
+]
+
+>> An opening may have durably charged a response. Never retry or dispatch on an ambiguous receipt.
+exe @openBatch(start, cfg, prior, response, durable, services) = [
+  let @batch = @response.batch
+  let @ack = match [
+    @start.standalone => [
+      if @durable && @batch.pending [
+        @beginBatch(@start, @batch, @response.items, @batchMeta(@prior, @batch), @prior.pending)
+      ]
+      => { opened: @batch.turn }
+    ]
+    * => @services.open_batch(@openingPlan(@cfg, @batch, @response.blanks))
+  ]
+  if @ack.opened != @batch.turn => bail "Unexpected batch acknowledgement"
+  >> Standalone persists its refusal in endBatch. Both hosts have already saved it.
+  if !@start.standalone && @batch.disposition == "refused" [ => { stop: { status: "refused" } } ]
+  => @ack
+]
+
+exe @hostCommit(batch, cfg, services) = [
+  let @turn = @batch.turn
+  >> Read edit flags only after every tool result is durable. The host retains the rollback buffer.
+  let @facts = @services.turn_facts(@turn)
+  if @facts.status.turn != @turn => bail "Unexpected checkpoint facts"
+  let @checkpointPlan = @commitPlan(@batch, @cfg.model, null, @facts.state, @facts.notices, @facts.status,
+                                    @cfg.chat, @facts.interrupted, null)
+  let @saved = @services.commit(@checkpointPlan)
+  let @route = @checkpointPlan.route
+  let @receipt = @checkpointPlan.update ? @saved : null
+  => { turn: @saved.turn, route: @route, cost: @saved.cost, receipt: @receipt, update: @checkpointPlan.update }
+]
+
+>> Do not read another prompt until the common commit gate has verified this turn. While the prompt
+>> is open the user can replace a previously appended prefix with an offline edit.
+exe @followUp(saved, response, results) = [
+  let @ask = @saved.route == "prompt"
+  let @message = @ask ? @prompt() : null
+  if @ask && @message == null [ => { route: "stop" } ]
+  let @ack = @ask ? @bridge.ack : @saved.receipt
+  if @ack.turn != @saved.turn => bail "Unexpected follow-up context"
+  let @replace = @ack.replace.isArray() && @ack.append == null
+  let @append = @ack.append.isArray() && @ack.replace == null
+  if !@replace && !@append => bail "Expected one transcript update"
+  if !@ask && @replace != (@saved.update == "replace") => bail "Wrong transcript update"
+  let @messages = @ask ? [@message] : (@ack.steer ?? [])
+  let @context = @advance(@response.items, @response.batch.reply.output, @results.items, @ack, @messages)
+  => { route: "continue", state: { items: @context }, newPrompt: @messages.length > 0 }
+]
+
+exe @directCommit(start, prior, batch, response, tools, durable) = [
+  let @answers = @prior.answers ?? []
+  let @final = @batch.disposition == "final"
+  let @accepted = @final ? [...@answers, @batch.entry.text] : @answers
+  let @empty = @batch.disposition == "empty"
+  let @more = @batch.more && (@durable || @empty)
+  let @route = @turnRoute(@more, @final, @empty, false)
+  let @next = @route == "prompt" ? @start.questions[@accepted.length] : null
+  let @items = @response.items
+  let @updated = @durable ? @batchMeta(@prior, @batch) : null
+  let @results = @tools.items
+  let @follow = @next != null ? [@next] : []
+  let @protected = @tools.withheld ?? @prior.withheld
+  let @history = match [
+    @durable => @endBatch(@start, @batch, @items, @results, @updated, @prior, @protected, @next)
+    * => { items: @advance(@items, @batch.reply.output ?? [], @results, { append: [] }, @follow) }
+  ]
+  if @route == "continue" || @next != null [
+    let @working = { ...@history, withheld: @protected, answers: @accepted }
+    => { turn: @history.meta.turn ?? @batch.turn, state: @working, newPrompt: @final, route: "continue" }
+  ]
+  let @status = match [
+    @final => "done"
+    @batch.disposition == "refused" => "refused"
+    @batch.disposition == "empty" => "empty"
+    @batch.pending => "requires_workspace"
+    * => "incomplete"
+  ]
+  >> Validate the same plan as the workspace would, but never expose script text or arguments in CLI output.
+  let @checks = for @tool in @response.calls [
+    let @action = @prepareTool(@tool, @start.options.bash_timeout_s)
+    => @action.error ? { valid: false } : { valid: true, timeout_s: @action.timeout }
+  ]
+  => { turn: @history.meta.turn ?? @batch.turn, stop: {
+    status: @status, answer: @batch.entry.text, usage: @batch.usage, balance: @batch.balance,
+    "answers"?: @start.series ? @accepted : null, "tools"?: @batch.pending ? @checks : null
+  } }
+]
+
+exe @commitBatch(start, cfg, prior, batch, response, results, durable, services) = [
+  let @saved = match [
+    @start.standalone => @directCommit(@start, @prior, @batch, @response, @results, @durable)
+    * => @hostCommit(@batch, @cfg, @services)
+  ]
+  if @saved.turn != @batch.turn => bail "Unexpected checkpoint acknowledgement"
+  if @saved.receipt != null && @saved.route != "stop" [ => @followUp(@saved, @response, @results) ]
+  => @saved
+]
+
+exe @turns(start, cfg, harness, services) = [
+  let @result = loop(endless) [
+    >> Turn and usage are session-wide. The turn limit and login retry belong to one user prompt.
+    let @prior = @input ?? @start.checkpoint ?? @start.previous
+    let @spent = @prior.turns ?? 0
+    let @balance = @prior.balance ?? @start.balance
+    let @limit = @turnLimit(@cfg, @spent, @balance.cost_usd)
+    if @limit => done { status: @limit }
+    let @response = @request(@start, @cfg, @harness, @services, @prior, @balance)
+    if @response.stop => done @response.stop
+    if @response.retry => continue @response.retry
+    let @batch = @response.batch
+    let @turn = @batch.turn
+    let @empty = @batch.disposition == "empty"
+    let @opened = @openBatch(@start, @cfg, @prior, @response, @harness != null, @services)
+    if @opened.stop => done @opened.stop
+    let @direct = @harness == null ? null : {
+      harness: @harness, save: @start.save, withheld: @prior.withheld, limit: @start.options.tool_output_max_chars
+    }
+    let @results = @dispatch(@turn, @response.calls, @cfg.timeout, @services, @direct, @response.cache)
+    let @paid = @settled(@batch, @results.cache)
+    let @saved = @commitBatch(@start, @cfg, @prior, @paid, @response, @results, @harness != null, @services)
+    if @saved.stop => done @saved.stop
+    let @route = @saved.route
+    if @route == "stop" && @empty => done { status: "empty" }
+    if @route == "stop" => done { status: "done", answer: @paid.entry.text }
+    let @pause = @empty && !@saved.newPrompt
+    let @delay = @pause ? @waitForRetry(0.2, @services) : true
+    if !@delay => done { status: "empty", usage: @paid.usage, balance: @paid.balance }
+    >> A committed response consumes a turn and clears request retries. Only a new prompt resets the limit.
+    let @next = @saved.cost != null ? { ...@paid.balance, cost_usd: @saved.cost } : @paid.balance
+    let @refreshed = !@saved.newPrompt && @prior.refreshed
+    continue {
+      ...@saved.state, turn: @turn, totals: @paid.usage.totals, balance: @next,
+      keepalive_off: @prior.keepalive_off || @results.cache.off,
+      no_options: @prior.no_options, blanks: @saved.newPrompt ? 0 : @response.blanks,
+      turns: @saved.newPrompt ? 0 : @spent + 1, refreshed: @refreshed
+    }
+  ]
+  => @result
+]
+
+exe @drive(start, harness, services) = [
+  let @cfg = match [
+    @start.connection != null => @start.connection
+    * => [
+      let @configured = @settings(@start.options, @start.prices, @start.host)
+      let @timeout = @start.standalone ? @start.options.bash_timeout_s : @start.host.timeout
+      => { ...@configured, timeout: @timeout }
+    ]
+  ]
+  => @turns(@start, @cfg, @harness, @services)
+]
+
+export { @drive }

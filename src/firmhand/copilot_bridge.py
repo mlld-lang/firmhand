@@ -73,9 +73,6 @@ class Turn:
         self.window: int | None = None
         self.context: int | None = None
         self.error: CopilotError | None = None
-        self.finish = ""
-        self.refusal = False
-        self.reasoning = False
         self.active = False
         self.complete = False
 
@@ -99,23 +96,15 @@ class Turn:
                 self.done.set()
         if not self.active and kind != "session.error":
             return
-        if kind == "assistant.message_delta":
-            self.emit({"event": "response.output_text.delta", "data": {"delta": data.get("deltaContent", "")}})
-        elif kind == "assistant.reasoning_delta":
-            if not self.reasoning:
-                self.emit({"event": "response.reasoning_summary_part.added", "data": {}})
-                self.reasoning = True
-            self.emit({"event": "response.reasoning_summary_text.delta",
-                       "data": {"delta": data.get("deltaContent", "")}})
+        if kind in ("assistant.message_delta", "assistant.reasoning_delta"):
+            # The final managed-policy check can still reject this turn. Never put provisional text on the pipe.
+            self.emit({"event": "progress"})
         elif kind == "assistant.message":
             self.messages.append(data)
         elif kind == "assistant.usage":
-            self.usage = {"input_tokens": data.get("inputTokens") or 0,
-                          "output_tokens": data.get("outputTokens") or 0,
-                          "input_tokens_details": {"cached_tokens": data.get("cacheReadTokens") or 0,
-                                                   "cache_write_tokens": data.get("cacheWriteTokens") or 0}}
-            self.finish = data.get("finishReason") or ""
-            self.refusal = bool(data.get("contentFilterTriggered")) or self.finish == "content_filter"
+            fields = ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+                      "finishReason", "contentFilterTriggered")
+            self.usage = {key: data[key] for key in fields if key in data}
         elif kind == "session.error":
             # The deliberate one-turn SDK limit is the handoff to Firmhand, not a failed model response.
             if data.get("errorType") == "max_tool_turns" and self.complete:
@@ -133,7 +122,7 @@ class Turn:
                 self.complete = True
                 self.done.set()
 
-    def result(self, model: str) -> dict:
+    def result(self, model: str, *, native: bool = False) -> dict:
         if self.error:
             raise self.error
         extra = {}
@@ -141,8 +130,21 @@ class Turn:
             extra["_provider_context_window"] = self.window
         if self.context is not None:
             extra["_provider_context_tokens"] = self.context
-        if self.refusal:
-            return {"output": {}, "usage": self.usage or {}, "status": "completed", "model": model,
+        sample = self.usage or {}
+        finish = sample.get("finishReason")
+        filtered = sample.get("contentFilterTriggered") or finish == "content_filter"
+        if native:
+            # Do not forward filtered output or private fields from SDK events, even to the trusted driver.
+            messages = [] if filtered else [message_fields(m) for m in self.messages]
+            return {"model": model, "messages": messages, "usage": sample, **extra}
+
+        # The legacy runtime still speaks Chat Completions on both sides of the bridge.
+        usage = {} if self.usage is None else {
+            "input_tokens": sample.get("inputTokens") or 0, "output_tokens": sample.get("outputTokens") or 0,
+            "input_tokens_details": {"cached_tokens": sample.get("cacheReadTokens") or 0,
+                                     "cache_write_tokens": sample.get("cacheWriteTokens") or 0}}
+        if filtered:
+            return {"output": {}, "usage": usage, "status": "completed", "model": model,
                     "refusal": {"type": "content_filter"}, **extra}
         if not self.messages:
             raise CopilotError("Copilot ended the request without an assistant response.")
@@ -156,14 +158,18 @@ class Turn:
         output = {"role": "assistant", "content": "".join(m.get("content") or "" for m in self.messages)}
         if calls:
             output["tool_calls"] = calls
-        if self.reasoning:
-            self.emit({"event": "response.reasoning_summary_part.done", "data": {}})
-        self.emit({"event": "response.output_item.done", "data": {}})
-        self.emit({"event": "response.completed", "data": {}})
-        return {"output": output, "usage": self.usage or {}, "model": model,
-                "status": "incomplete" if self.finish in ("length", "max_tokens") else "completed",
-                "incomplete_details": {"reason": "max_output_tokens"} if self.finish in ("length", "max_tokens")
-                else None, **extra}
+        cut = finish in ("length", "max_tokens")
+        return {"output": output, "usage": usage, "model": model, "status": "incomplete" if cut else "completed",
+                "incomplete_details": {"reason": "max_output_tokens"} if cut else None, **extra}
+
+
+def message_fields(message: dict) -> dict:
+    fields = {k: message[k] for k in ("content", "chunkIndex", "chunkCount") if k in message}
+    fields["toolRequests"] = [
+        {k: call[k] for k in ("toolCallId", "name", "arguments") if k in call}
+        for call in message.get("toolRequests") or []
+    ]
+    return fields
 
 
 def options() -> dict:
@@ -179,6 +185,7 @@ def options() -> dict:
 
 async def call(client: Any, sdk: Any, request: dict, emit: Callable[[dict], Any]) -> dict:
     from copilot.tools import Tool
+    native = "events" in request
     turn = Turn(emit)
     params = options()
     params.update(model=request["model"], system_message={"mode": "replace", "content": request["prompt"]},
@@ -195,7 +202,8 @@ async def call(client: Any, sdk: Any, request: dict, emit: Callable[[dict], Any]
     unsubscribe = session.on(turn.event)
     try:
         check_policy(await session.rpc.managed_settings.get())
-        imported = sdk.SessionHistoryImportConversationRequest.from_dict({"events": history(request["items"])})
+        events = request["events"] if native else history(request["items"])
+        imported = sdk.SessionHistoryImportConversationRequest.from_dict({"events": events})
         await session.rpc.history.import_conversation(imported)
         # Only the imported history reflects what Firmhand will send again. Usage after SDK compaction
         # describes a shorter, disposable conversation. This experimental RPC may not be available.
@@ -208,7 +216,7 @@ async def call(client: Any, sdk: Any, request: dict, emit: Callable[[dict], Any]
         await session.rpc.send_messages(sdk.SendMessagesRequest(messages=[], max_tool_turns=1))
         await turn.done.wait()
         check_policy(await session.rpc.managed_settings.get())
-        return turn.result(request["model"])
+        return turn.result(request["model"], native=native)
     finally:
         unsubscribe()
         # A declaration-only tool has no handler. Abort it rather than submitting a made-up tool result.
@@ -314,6 +322,8 @@ async def serve(emit: Callable[[dict], Any]) -> None:
                         result = {"status": info, "models": [{"slug": m.id, "name": m.name}
                                                              for m in await client.list_models()]}
                     elif operation == "call":
+                        if "expected_login" in request and request["expected_login"] != info["login"]:
+                            raise CopilotError("The active Copilot account changed.", 401)
                         result = await call(client, sdk, request, emit)
                     else:
                         raise CopilotError("Unknown Copilot adapter operation.")

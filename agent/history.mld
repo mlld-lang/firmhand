@@ -1,0 +1,226 @@
+import { @editMarker, @replayAssistant, @scriptEvent, @resultEvent } from "./events.mld"
+import { @userItem } from "./transcript.mld"
+import { @branchInfo } from "./titles.mld"
+import { @rounded } from "./usage.mld"
+>> Rebuild a committed working context. Never execute recorded tools or trust edits as host events.
+tape @history = { name: "history" }
+
+>> Only the event immediately following the user record can supply its image parts.
+exe @images(next) = [
+  => @next.type == "firmhand.images" ? @next.payload.data.parts : []
+]
+
+exe @items(event, replies, next) = [
+  let @entry = @event.payload
+  if @event.type == "message" [
+    => [@userItem(@entry.text, @images(@next))]
+  ]
+  if @event.type == "assistant_turn" [
+    let @message = @replies[@entry.turn_id].payload.message
+    => @message | @parse.strict
+  ]
+  if @event.type == "tool_result" || @event.type == "tool_failed" [
+    let @text = match [
+      @entry.result_withheld == "secret" => "[withheld: secret]"
+      @event.type == "tool_failed" => @entry.error
+      * => @entry.raw_value.data
+    ]
+    => [{ type: "function_call_output", call_id: @entry.tool_use_id, output: @text }]
+  ]
+  if @event.type == "firmhand.context" [ => @entry.data.notes ]
+  => []
+]
+
+>> A tape can supply usage counters, never a cache ID, policy lineage or arbitrary host metadata.
+exe @counters(usage) = [
+  let @names = [
+    "model_calls", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
+    "reasoning_tokens", "last_context_tokens"
+  ]
+  let @totals = @names.reduce({ ...@acc, [@item]: @usage.totals[@item] ?? 0 }, {})
+  if !@usage.totals.isObject() || !@names.every(@totals[@item].isNumber()) => bail "Invalid usage counters"
+  if !@usage.totals.cache_keepalives.isNumber() || !@usage.totals.cache_keepalive_cost_usd.isNumber() [ => @totals ]
+  => { ...@totals, cache_keepalives: @usage.totals.cache_keepalives,
+       cache_keepalive_cost_usd: @usage.totals.cache_keepalive_cost_usd }
+]
+
+>> Native forks preserve event addresses and assistant payloads. Only count work through the selected checkpoint.
+exe @branch(query, end, name, source, totals) = [
+  let @copy = @history.fork(@end, { ...@query, name: @name })
+  let @marks = @copy.select({ ...@query, type: "firmhand.context" })
+  let @costs = @marks.map(@item.payload.data.usage.cost)
+  let @tools = @copy.select({ ...@query, type: "tool_call" })
+  >> Keep images from earlier edits too, so a branch can itself be rewound.
+  let @snapshots = @marks.map(@item.payload.data.replace ?? []).flat()
+  let @fallbacks = @marks.map(@item.payload.data.rollback ?? []).flat()
+  let @parts = [...@snapshots, ...@fallbacks].filter(@item.role == "user").map(@item.content).flat()
+  let @attached = @copy.select({ ...@query, type: "firmhand.images" }).map(@item.payload.data.parts).flat()
+  let @urls = [...@parts, ...@attached].filter(@item.type == "input_image").map(@item.image_url)
+  let @turn = @end.payload.data.turn
+  let @info = @branchInfo(@query.session, @source, @turn)
+  let @totalCost = @costs.reduce(@acc + (@item ?? 0), 0)
+  let @meta = {
+    ...@totals, turn: @turn, status: "idle", tool_calls: @tools.length,
+    cost_known: @costs.every(@item != null), cost_usd: @rounded(@totalCost, 1000000)
+  }
+  => { images: @urls, info: @info, meta: @meta }
+]
+
+>> A tool_call records dispatch intent, not proof that a process finished or even started.
+exe @recover(query, batch, tail, restored) = [
+  let @calls = @tail.filter(@item.type == "tool_call").map(@item.payload.tool_use_id)
+  let @results = @tail.filter(@item.type == "tool_result" || @item.type == "tool_failed")
+  let @outputs = for @id in @batch.ids [
+    let @result = @results.find(@item.payload.tool_use_id == @id)
+    let @part = @result ? @items(@result, [], null) : []
+    let @text = match [
+      @calls.includes(@id) => "Agent stopped. Outcome unknown; the script may still be running or have changed files."
+      * => "Not started: the agent stopped before dispatch."
+    ]
+    => @result ? @part[0] : { type: "function_call_output", call_id: @id, output: @text }
+  ]
+  let @hidden = @results.filter(@item.payload.result_withheld == "secret").map(@item.payload.tool_use_id)
+  let @count = @history.select({ ...@query, type: "tool_call" }).length
+  => {
+    items: [...@restored.items, ...@outputs], withheld: [...@restored.withheld, ...@hidden],
+    tool_calls: @count, tail_count: @batch.output_count + @outputs.length
+  }
+]
+
+>> A pending batch counts for usage and context, but is not forkable until the host commits its repair.
+exe @resume(snapshot, data, totals, pending, latest, unfinished) = [
+  let @tail = @snapshot.tail_count ?? 0
+  if @tail < 0 || @tail > @snapshot.items.length => bail "Invalid recovered transcript boundary"
+  let @meta = {
+    ...@totals, turn: @data.turn, status: "running", finish_summary: null, "tool_calls"?: @snapshot.tool_calls
+  }
+  let @repair = @pending ? { turn: @data.turn, usage: @data.usage, selection: @data.selection } : null
+  => {
+    items: @snapshot.items, withheld: @snapshot.withheld, account_tag: @data.account_tag, selection: @data.selection,
+    turn: @data.turn, previous: { turn: @data.turn, totals: @totals }, meta: @meta,
+    "view_sha"?: @data.view_sha, recovery: @repair, "rollback"?: @data.rollback,
+    tail_count: @tail, saved_len: @snapshot.items.length - @tail,
+    fork_turn: @latest.payload.data.turn ?? 0, unfinished: @pending || @unfinished, replace_pending: @unfinished
+  }
+]
+
+exe @context(base, end, query, through, replies) = [
+  if @base && @base.session_id == @end.session_id && @base.id == @end.id [
+    => @end.payload.data.replace
+  ]
+  let @range = { ...@query, before: @through, "after"?: @base ? `${@base.session_id}/${@base.id}` : null }
+  let @events = @history.select(@range)
+  let @parts = for @event in @events => @items(@event, @replies, @events.at(@mx.for.index + 1))
+  let @prefix = @base.payload.data.replace ?? []
+  => [...@prefix, ...@parts.flat(), ...@end.payload.data.notes]
+]
+
+>> A branch seeded from a context-only snapshot has no native conversation until its first submission.
+exe @readConversation(query, through) = [
+  let @messages = @history.select({ ...@query, type: "message" })
+  if !@messages.length [ => { events: [] } ]
+  => @history.conversation({ ...@query, conversation: "main", "through"?: @through })
+]
+
+exe @restore(session, turn, branchName, recovering, source) = [
+  let @query = { host: "firmhand", session: @session }
+  let @marks = @history.select({ ...@query, type: "firmhand.context" })
+  let @latest = @marks.length > 0 ? @marks.at(-1) : null
+  let @batch = @recovering ? @history.select({ ...@query, type: "firmhand.batch" }).at(-1) : null
+  let @pending = @batch && @batch.payload.data.turn > (@latest.payload.data.turn ?? 0)
+  let @end = match [
+    @pending => @batch
+    @turn == null => @latest
+    * => @marks.filter(@item.payload.data.turn == @turn).at(-1)
+  ]
+  if !@end [ => { status: "missing" } ]
+  let @through = `${@end.session_id}/${@end.id}`
+  let @conversation = @readConversation(@query, @through)
+  let @replies = @conversation.events.filter(@item.type == "assistant_turn")
+  >> A replacement already includes its own turn and all the notes for it.
+  let @candidates = @pending ? [...@marks, @batch] : @marks
+  let @edits = @candidates.filter(@item.payload.data.turn <= @end.payload.data.turn)
+    .filter(@item.payload.data.replace != null)
+  let @base = @edits.length > 0 ? @edits.at(-1) : null
+  let @rebuilt = @context(@base, @end, @query, @through, @replies)
+  let @data = @end.payload.data
+  let @result = { turn: @data.turn, items: @rebuilt }
+  if @branchName [
+    let @fork = @branch(@query, @end, @branchName, @source, @counters(@data.usage))
+    => { ...@result, branch: @fork }
+  ]
+  if !@recovering [ => @result ]
+  >> An interruption can leave a new prompt or an assistant with unmatched calls after the checkpoint.
+  let @tail = @history.select({ ...@query, after: @through })
+  let @unfinished = @tail.some(@item.type == "message" || @item.type == "assistant_turn")
+  let @hidden = for @event in @conversation.events if @event.payload.result_withheld == "secret" [
+    => @event.payload.tool_use_id
+  ]
+  >> Adopted histories may have protected IDs older than the first native tool_result.
+  let @extra = @candidates.map(@item.payload.data.withheld ?? []).flat()
+  let @keys = [...@hidden, ...@extra]
+  let @baseState = { items: @rebuilt, withheld: @keys.unique() }
+  let @snapshot = @pending ? @recover(@query, @data, @tail, @baseState) : @baseState
+  => @resume(@snapshot, @data, @counters(@data.usage), @pending, @latest, @unfinished)
+]
+
+>> Scrollback follows recorded events, never the editable replacements used for the next model request.
+exe @display(event, replies, next) = [
+  let @entry = @event.payload
+  if @event.type == "message" [
+    let @attached = @images(@next)
+    let @refs = @attached.map(@item.image_url)
+    => {
+      kind: "user", text: @entry.text, "images"?: @refs.length ? @refs.length : null,
+      "snapshots"?: @refs.length ? @refs : null
+    }
+  ]
+  if @event.type == "assistant_turn" [
+    => @replayAssistant(@items(@event, @replies, null))
+  ]
+  if @event.type == "tool_call" [
+    => @scriptEvent(@entry.tool_use_id, @entry.args, @entry.args_withheld, false)
+  ]
+  if @event.type == "tool_result" || @event.type == "tool_failed" [
+    let @result = @items(@event, [], null)
+    => @resultEvent(@entry.tool_use_id, @event.type == "tool_failed", @result[0].output, null)
+  ]
+  if @event.type == "firmhand.context" [
+    => @editMarker(@entry.data)
+  ]
+  => null
+]
+
+exe @timeline(session) = [
+  let @query = { host: "firmhand", session: @session }
+  let @conversation = @readConversation(@query, null)
+  let @replies = @conversation.events.filter(@item.type == "assistant_turn")
+  let @events = @history.select(@query)
+  let @rows = for @event in @events => @display(@event, @replies, @events.at(@mx.for.index + 1))
+  => @rows.flat().filter(@item != null)
+]
+
+>> Only the verified checkpoint can authorize a cached editing view. A later unanswered submission
+>> disqualifies that view; keep its edited prefix, never the prompt or an older turn's draft.
+exe @resumeWindow(saved, file) = [
+  let @dirty = @saved.recovery != null || @saved.replace_pending || @saved.rollback != null
+  let @same = @file.current != null && @file.current == @file.transcript_sha
+  let @exact = @same && @file.provider && @file.provider == @file.transcript_view && @file.current == @saved.view_sha
+  let @draft = @saved.replace_pending && @saved.recovery == null && @file.draft_turn == @saved.turn
+  let @source = match [
+    @file.current != null && !@same => "edit"
+    @draft && @file.draft_prefix != null => "draft"
+    @exact && !@dirty && !@file.transcript_edit_pending => "view"
+    * => "tape"
+  ]
+  => { source: @source, draft: @source == "draft" ? @file.draft_prefix : null }
+]
+
+const @args = @input.sdk
+const @saved = @restore(@args.session, @args.turn, @args.branch, @args.recover, @args.source)
+const @opening = @args.working && @saved.turn ? @resumeWindow(@saved, @args.working) : null
+const @restored = @opening ? { ...@saved, window: @opening } : @saved
+if @args.timeline && @restored.status != "missing" [
+  => { ...@restored, timeline: @timeline(@args.session) }
+]
+=> @restored

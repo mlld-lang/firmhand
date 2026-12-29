@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import re
+import signal
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.document import Document
 
-from fakes import FakeResponses, say
+from fakes import FakeResponses, approve_transfer, say
 from firmhand import inputs, session
 from repl_driver import Driver, wait_until
 
@@ -239,6 +241,16 @@ def test_a_windows_image_path_reaches_the_model_as_an_image(tmp_path, wsl_image,
     assert "shot.png·40bytes" in re.sub(r"\s", "", drv.out)
 
 
+def test_interrupt_escalates_if_a_child_outlives_the_shell(monkeypatch):
+    signals = []
+    clock = iter([0, 1, 2])
+    monkeypatch.setattr(inputs, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    monkeypatch.setattr(inputs, "os", SimpleNamespace(killpg=lambda pid, sig: signals.append((pid, sig))))
+    shell = SimpleNamespace(pid=123, wait=lambda *args: -signal.SIGTERM)
+    inputs.stop_shell(shell)
+    assert signals == [(123, signal.SIGTERM), (123, 0), (123, signal.SIGKILL)]
+
+
 def test_bang_shares_output_and_double_bang_does_not(tmp_path):
     srv = FakeResponses([[say("Seen.")]])
     try:
@@ -248,10 +260,14 @@ def test_bang_shares_output_and_double_bang_does_not(tmp_path):
         wait_until(lambda: "The model will see this output" in drv.out, what="the shared command")
         drv.send("!!echo private-output\r")
         wait_until(lambda: "private-output" in drv.out, what="the private command")
+        # Sharing before the first turn creates an unbound transcript. The reference UI has no transfer dialog.
+        assert not srv.requests
+        approve_transfer(drv.app.agent)
         drv.turn("what did my command print?")
         drv.quit()
     finally:
         srv.close()
+    assert len(srv.requests) == 1
     texts = [c.get("text", "") for i in srv.requests[0]["input"] if i.get("role") == "user" for c in i["content"]]
     assert any("$ echo visible-output\nvisible-output\n[exit 0]" in t for t in texts)
     assert not any("private-output" in t for t in texts)

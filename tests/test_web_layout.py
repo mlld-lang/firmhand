@@ -85,6 +85,18 @@ def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chro
     assert not chrome_page.exceptions
 
 
+def test_model_picker_opens_when_discovery_redraws_the_pressed_label(client, chrome_page):
+    start(chrome_page, client, wb.create(client))
+    chrome_page.wait_for("!view.modelsLoading && document.querySelector('#model .name')?.checkVisibility()")
+    x, y = chrome_page.eval("(() => {const r = document.querySelector('#model .name').getBoundingClientRect(); "
+                            "return [r.x + r.width / 2, r.y + r.height / 2]})()")
+    pointer(chrome_page, x, y, "mousePressed")
+    chrome_page.eval("drawModel()")
+    pointer(chrome_page, x, y, "mouseReleased")
+    chrome_page.wait_for("document.activeElement.matches('.pop.models input')")
+    assert not chrome_page.exceptions
+
+
 def test_menu_focus_is_quiet_for_pointer_and_visible_for_keyboard(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)
@@ -396,7 +408,7 @@ def test_grouped_settings_mobile_picker_shortcuts_and_chinese_labels(client, chr
     chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .card select'))")
     assert chrome_page.eval("document.querySelectorAll('.settings-group').length") == 3
     assert chrome_page.eval("[...document.querySelectorAll('.settings-select option')].map(o => o.value)") == [
-        "defaults", "appearance", "shortcuts", "account", "context", "mcp", "skills", "usage",
+        "defaults", "appearance", "shortcuts", "account", "mcp", "skills", "usage",
         "workspaces", "trash", "about"]
     # the keys have a page of their own, each shortcut a row with its keys to press
     chrome_page.eval("document.querySelector('.settings nav button[data-tab=shortcuts]').click()")

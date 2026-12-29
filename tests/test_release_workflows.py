@@ -87,7 +87,7 @@ def test_desktop_build_node_requirement_matches_the_toolchain_and_docs():
     for name in ("docs/releasing.md", "desktop/README.md"):
         source = (ROOT / name).read_text()
         assert "Node 22.12" in source
-        assert "coming soon" in source and "Linux" in source
+        assert "Native Windows is not supported" in source and "Linux" in source
 
 
 def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actions():
@@ -105,6 +105,20 @@ def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actio
     assert "APPLE_API_KEY_PATH" not in desktop_release
     assert re.search(r"(?ms)allow_unsigned:.*?default:\s*false\b", desktop_release)
     assert "if: runner.os == 'macOS' && !inputs.allow_unsigned" in desktop_release
+
+
+@pytest.mark.parametrize("workflow,name", [
+    ("desktop-release.yml", "package"), ("desktop-release.yml", "publish"),
+    ("release.yml", "pypi"), ("nightly-live.yml", "smoke"),
+])
+def test_jobs_with_publish_access_or_secrets_do_not_restore_shared_dependency_caches(workflow, name):
+    section = job((WORKFLOWS / workflow).read_text(), name)
+    if "actions/setup-node@" in section:
+        # An explicit cache input takes precedence over disabling automatic npm caching.
+        assert "package-manager-cache: false" in section
+        assert not any(line.strip().startswith("cache:") for line in section.splitlines())
+    if "astral-sh/setup-uv@" in section:
+        assert "enable-cache: false" in section
 
 
 def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_credentials():
@@ -134,6 +148,24 @@ def test_desktop_main_ipc_handlers_validate_trusted_sender():
             assert "trusted(event)" in body or "assertTrusted(event)" in body, channel
 
 
+def test_core_and_browser_use_the_same_pinned_minimum_mlld():
+    source = (WORKFLOWS / "ci.yml").read_text()
+    build = job(source, "mlld")
+    assert "repository: mlld-lang/mlld" in build and "persist-credentials: false" in build
+    revision = re.search(r"ref: ([a-f0-9]{40})\b", build).group(1)
+    for doc in ("README.md", "agent/README.md"):
+        assert revision[:10] in (ROOT / doc).read_text()
+    assert "cargo build --locked --release -p mlld-cli" in build
+    assert "actions/upload-artifact@" in build
+    for name in ("core", "browser"):
+        section = job(source, name)
+        assert "actions/download-artifact@" in section
+        assert section.index("$GITHUB_PATH") < section.index(f"--suite={name}")
+        for part in (build, section):
+            assert "os: [ubuntu-latest, macos-latest]" in part
+            assert "name: mlld-${{ matrix.os }}" in part
+
+
 def test_one_required_result_checks_skips_and_failures_without_skipping_the_workflow():
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "paths-ignore:" not in source and "paths:" not in source.split("jobs:")[0]
@@ -147,7 +179,8 @@ def test_one_required_result_checks_skips_and_failures_without_skipping_the_work
     assert "toJSON(needs)" in result and "ci.py result" in result
     for name in set(needs) - {"scope", "quality"}:
         source_job = job(source, name)
-        assert "needs: [scope, quality]" in source_job
+        required = "scope, quality, mlld" if name in ("core", "browser") else "scope, quality"
+        assert f"needs: [{required}]" in source_job
         assert "if: needs.scope.outputs.full == 'true'" in source_job
     for name in ("core", "browser"):
         source_job = job(source, name)
@@ -185,6 +218,13 @@ def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload()
     assert "RELEASE_COMMIT: ${{ github.sha }}" in publishing
 
 
+@pytest.mark.parametrize("workflow,name", [("release.yml", "pypi"), ("desktop-release.yml", "publish")])
+def test_only_the_canonical_repository_can_publish(workflow, name):
+    source = job((WORKFLOWS / workflow).read_text(), name)
+    gate = 'test "$GITHUB_REPOSITORY" = mlld-lang/firmhand'
+    assert source.index(gate) < source.index("actions/checkout@")
+
+
 def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
     source = (ROOT / "desktop/main.js").read_text()
     assert 'metadata.firmhandUpdateChannel' in source
@@ -193,6 +233,11 @@ def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
     assert '"package-type"' in source and 'process.env.APPIMAGE' in source
     package = json.loads((ROOT / "desktop/package.json").read_text())
     assert package["firmhandUpdateChannel"] == "preview"
+    assert package["firmhandUpdatesEnabled"] is False
+    assert source.index("metadata.firmhandUpdatesEnabled !== true") < source.index("installedUpdates = createUpdates")
+    package_job = job((WORKFLOWS / "desktop-release.yml").read_text(), "package")
+    assert "inputs.publish && github.repository == 'mlld-lang/firmhand'" in package_job
+    assert 'extraMetadata.firmhandUpdatesEnabled="$UPDATES_ENABLED"' in package_job
     assert package["firmhandMacSigned"] is False
     assert package["build"]["publish"][0]["channel"] == "latest"
 
@@ -200,10 +245,10 @@ def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
 def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_formats():
     package = json.loads((ROOT / "desktop" / "package.json").read_text())
     assert package["build"]["linux"]["target"] == ["AppImage", "deb", "rpm"]
-    assert package["homepage"] == "https://github.com/microsoft/FreeHand"
-    assert package["build"]["linux"]["maintainer"] == "Microsoft Corporation"
+    assert package["homepage"] == "https://github.com/mlld-lang/firmhand"
+    assert package["build"]["linux"]["maintainer"] == package["author"] == "Firmhand contributors"
     assert package["build"]["publish"] == [{
-        "provider": "github", "owner": "microsoft", "repo": "Firmhand", "releaseType": "draft", "channel": "latest",
+        "provider": "github", "owner": "mlld-lang", "repo": "firmhand", "releaseType": "draft", "channel": "latest",
     }]
 
     source = (WORKFLOWS / "desktop-release.yml").read_text()

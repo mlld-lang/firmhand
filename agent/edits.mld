@@ -1,0 +1,209 @@
+import { @notice, @resultItem } from "./transcript.mld"
+
+const @imageTypes = ["input_image", "image", "image_url"]
+const @textTypes = [null, "text", "input_text", "output_text"]
+const @imageTokens = 1500
+const @maxLabel = 400
+
+>> JSON character counts and label limits are in Unicode code points, not UTF-16 units.
+exe @chars(text) = [ => @text.replaceAll(/[\u{10000}-\u{10ffff}]/u, "x").length ]
+
+>> Count images separately: a base64 string is much larger than its token cost.
+exe @strip(value) = [
+  if @value.isArray() [
+    let @parts = for @v in @value => @strip(@v)
+    => { cleaned: @parts.map(@item.cleaned), images: @parts.reduce(@acc + @item.images, 0) }
+  ]
+  if !@value.isObject() [ => { cleaned: @value, images: 0 } ]
+  if @imageTypes.includes(@value.type) [ => { cleaned: { type: @value.type }, images: 1 } ]
+  let @fields = for @k, @v in @value [
+    let @child = @strip(@v)
+    => { key: @k, ...@child }
+  ]
+  let @data = @fields.reduce({ ...@acc, [@item.key]: @item.cleaned }, {})
+  => { cleaned: @data, images: @fields.reduce(@acc + @item.images, 0) }
+]
+
+exe @size(items) = [
+  let @clean = @strip(@items)
+  let @jsonText = @clean.cleaned | @pretty
+  >> Match the working transcript's comma-space and colon-space separators, without pretty indentation.
+  let @text = @jsonText.replaceAll(/,\n +/, ", ").replaceAll(/\n */, "")
+  => { chars: @chars(@text), images: @clean.images }
+]
+
+exe @estimate(tokens, before, after) = [
+  if !@tokens || !@before.chars [ => null ]
+  let @text = @tokens - @before.images * @imageTokens
+  let @scaled = (@text > 0 ? @text : 0) * @after.chars / @before.chars + @after.images * @imageTokens
+  let @fraction = @scaled % 1
+  let @whole = @scaled - @fraction
+  >> The host's estimates round ties to even.
+  => @fraction > 0.5 || (@fraction == 0.5 && @whole % 2 == 1) ? @whole + 1 : @whole
+]
+
+exe @imagePayload(part) = [
+  if @part.type == "image" [ => @part.source.data || @part.source.url || "" ]
+  let @url = @part.image_url
+  => (@url.isObject() ? @url.url : @url) || ""
+]
+
+>> Plain strings and equivalent text blocks must compare equal. Keep other fields as structural data.
+exe @editParts(value) = [
+  if @value == null [ => [] ]
+  if @value.isArray() [
+    let @parts = for @v in @value => @editParts(@v)
+    => @parts.flat()
+  ]
+  if @value.isString() [ => [{ kind: "text", data: @value }] ]
+  if !@value.isObject() [ => [{ kind: "other", data: @value }] ]
+  if @imageTypes.includes(@value.type) [ => [{ kind: "image", data: @imagePayload(@value) }] ]
+  let @keys = @value.mx.keys
+  if @textTypes.includes(@value.type) && @value.text.isString() && !@keys.includes("content") [
+    => [{ kind: "text", data: @value.text }]
+  ]
+  let @own = @keys.filter(@item != "content").reduce({ ...@acc, [@item]: @value[@item] }, {})
+  let @user = @value.role == "user" && (@value.type == null || @value.type == "message")
+  let @content = @editParts(@value.content)
+  => [{ kind: @user ? "user" : "other", data: @own }, ...@content]
+]
+
+>> Viewing can add short labels and user wrappers, and replace existing screenshots, but never change prior text.
+exe @viewed(before, after) = [
+  let @a = @editParts(@before)
+  let @b = @editParts(@after)
+  let @had = @a.filter(@item.kind == "image").map(@item.data)
+  let @added = @b.filter(@item.kind == "image" && !@had.includes(@item.data)).map(@item.data)
+  if !@added.length [ => null ]
+  let @old = @a.filter(@item.kind != "image")
+  let @new = @b.filter(@item.kind != "image")
+  let @check = loop(endless) [
+    let @state = @input ?? { i: 0, j: 0, label: 0 }
+    if @state.label > @maxLabel => done false
+    if @state.j == @new.length => done @state.i == @old.length
+    let @part = @new[@state.j]
+    if @part == @old[@state.i] => continue { ...@state, i: @state.i + 1, j: @state.j + 1 }
+    if @part.kind == "user" => continue { ...@state, j: @state.j + 1 }
+    if @part.kind != "text" => done false
+    continue { ...@state, j: @state.j + 1, label: @state.label + @chars(@part.data) }
+  ]
+  => @check ? @added : null
+]
+
+>> An edit replaces only the last saved prefix. Never count the unsaved batch in the edit diagnostics.
+exe @mergeEdit(before, edited, tail, tokens, between, state, transfer) = [
+  let @a = @size(@before)
+  let @b = @size(@edited)
+  let @view = !@between && @b.images ? @viewed(@before, @edited) : null
+  => {
+    edit: @editTransition("merge", @state, { between: @between, transfer: @transfer }),
+    items: [...@edited, ...@tail], estimate: @estimate(@tokens, @a, @b),
+    images_before: @a.images, images_after: @b.images, viewed: @view
+  }
+]
+
+>> A provider may reuse an ID across batches. Look past consecutive sibling calls, but never count a result
+>> from a later batch with the same ID. Other output items may separate the calls from their results.
+exe @pairCalls(items, text) = [
+  let @rows = for @row in @items => { ...@row, at: @mx.for.index }
+  let @groups = for @row in @rows if @row.type == "function_call" [
+    let @prev = @row.at - 1
+    if @prev >= 0 && @rows[@prev].type == "function_call" [ => [] ]
+    let @after = @rows.slice(@row.at).find(@item.type != "function_call")
+    let @end = @after.at ?? @rows.length
+    let @calls = @rows.slice(@row.at, @end)
+    let @tail = @rows.slice(@end)
+    let @stop = @tail.find(@item.type != "function_call_output")
+    let @at = @stop.at ?? @rows.length
+    let @missing = for @call in @calls if @tail.find(@item.call_id == @call.call_id).type != "function_call_output" [
+      => { at: @at, item: @resultItem("openai-responses", @call.call_id, @text) }
+    ]
+    => @missing
+  ]
+  => @groups.flat()
+]
+
+exe @unanswered(tail, id) = [
+  let @next = @tail.find(@item.results.includes(@id) || @item.calls.includes(@id))
+  => !@next || !@next.results.includes(@id)
+]
+
+>> Message APIs need results immediately after their assistant, even before already answered siblings.
+>> Chat (including Copilot) needs one message per call; Messages groups all missing blocks into one.
+exe @pairMessages(items, text, anthropic) = [
+  let @groups = for @row in @items if @row.calls.length [
+    let @at = @mx.for.index + 1
+    let @tail = @items.slice(@at)
+    let @ids = @row.calls.filter(@unanswered(@tail, @item))
+    if !@ids.length [ => [] ]
+    if @anthropic [
+      let @blocks = @ids.map({ type: "tool_result", tool_use_id: @item, content: @text, is_error: true })
+      => [{ at: @at, count: @ids.length, item: { role: "user", content: @blocks } }]
+    ]
+    => @ids.map({ at: @at, item: @resultItem("openai-chat", @item, @text) })
+  ]
+  => @groups.flat()
+]
+
+>> A recorded boundary can precede the user's item by one or two harness notices. Edits can shift
+>> it differently in each copy. Only matching positions, never rollback text, enter this planner.
+exe @boundary(rows, recorded, occurrence) = [
+  if @occurrence == null [ => @rows.length ]
+  let @hits = @rows.matches
+  if !@hits.length [ => null ]
+  if @recorded != null && @hits.some(@item >= @recorded && @item <= @recorded + 2) [ => @recorded ]
+  let @last = @hits.length - 1
+  => @hits[@occurrence] ?? @hits[@last]
+]
+
+exe @cutContext(working, fallback, recorded, occurrence, offline) = [
+  let @cut = @boundary(@working, @recorded, @occurrence)
+  if @cut == null [ => null ]
+  if @fallback == null || (@cut == 0 && @occurrence != null) [ => { cut: @cut, rollback: null } ]
+  >> A repeated question removed in only one copy makes the ordinal unsafe to reuse.
+  if @working.matches.length != @fallback.matches.length [ => null ]
+  let @before = @boundary(@fallback, @recorded, @occurrence)
+  if @before == null [ => null ]
+  let @fact = { kind: "edit", before: @before, after: @cut, tail: 0 }
+  => { cut: @cut, rollback: @before, "notice"?: @offline ? @notice(@fact) : null }
+]
+
+>> The live request and the tape can be out of sync. Acceptance confirms an edit, but only a checkpoint
+>> consumes the pending replacement. The host owns the redacted fallback buffer, including an empty one.
+exe @editTransition(event, state, facts) = [
+  let @edited = @state.edited
+  let @pending = @state.pending
+  let @extend = @state.fallback ? "extend" : "keep"
+  if @event == "resume" [
+    let @snapshot = @facts.unfinished || @facts.saved || @facts.convert
+    let @restore = @facts.saved && !@facts.transfer
+    => { edited: @facts.saved, pending: @snapshot, rollback: @restore ? "restore" : "clear" }
+  ]
+  if @event == "merge" [
+    >> Consecutive edits must still revert to the first unedited prefix plus the completed batch.
+    let @action = match [ @facts.transfer => "clear"; @state.fallback => "keep"; * => "capture" ]
+    => { edited: true, pending: @pending || @facts.between, rollback: @action }
+  ]
+  if @event == "submit" [
+    if @facts.restart [ => { edited: false, pending: true, rollback: "clear", replace: false } ]
+    >> Steering follows a committed snapshot. A follow-up after an edit must replace the live prefix too.
+    let @replace = @facts.followup && @edited
+    => { edited: @edited, pending: @pending || @replace, rollback: @extend, replace: @replace }
+  ]
+  >> A live reply confirms the working prefix without consuming a host-local replacement still due on tape.
+  if @event == "accepted" [ => { edited: false, pending: "keep", rollback: "clear" } ]
+  if @event == "checkpoint" [ => { edited: @edited, pending: false, rollback: @extend } ]
+  if @event == "repair" [ => { edited: false, pending: true, rollback: "clear" } ]
+  bail "Unknown transcript edit transition"
+]
+
+>> A rejected prompt can occur more than once; a Chat note can itself be a user row. Identify
+>> only unaccepted suffix positions, relative to each prefix independently. No text leaves the host.
+exe @discardPlan(tail, edited, fallback) = [
+  let @slots = for @prompt in @tail if @prompt => @mx.for.index - @tail.length
+  let @current = { edited: @edited, fallback: @edited && @fallback, pending: false }
+  let @save = @editTransition("checkpoint", @current, {})
+  => { slots: @slots, both: @save.rollback == "extend" }
+]
+
+export { @discardPlan, @cutContext, @mergeEdit, @pairCalls, @pairMessages, @editTransition }

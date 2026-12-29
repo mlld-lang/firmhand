@@ -53,7 +53,7 @@ def test_print_mode_without_credentials_says_how_to_get_them_and_sends_nothing(t
     assert "firmhand login " in err and "firmhand login openai" in err and "firmhand login anthropic" in err
     assert cli.main(["--provider", "anthropic", "-p", "say hi"]) == 2
     assert "firmhand login anthropic" in capsys.readouterr().err
-    assert not list(session.sessions_dir().iterdir())                         # no session is left behind
+    assert not list(session.sessions_dir().glob("*"))  # Preflight need not create the parent directory.
 
 
 def test_a_gateway_or_a_local_server_needs_no_credentials():
@@ -233,7 +233,7 @@ def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkey
     assert users[0].endswith("first task\n") and users[1] == "and now this"
     assert srv.requests[1]["model"] == "other-model"
     found = session.for_cwd(tmp_path, interactive_only=False)
-    assert len(found) == 1 and found[0]["meta"]["status"] == "idle"
+    assert len(found) == 1 and found[0]["meta"]["status"] == "done"
 
     assert cli.main(["--resume", "no-such-session", "-p", "x"]) == 2
 
@@ -265,7 +265,7 @@ def test_print_mode_resume_gets_a_full_max_turns_budget(tmp_path, monkeypatch, c
     assert second[-1]["status"] == "replied" and second[-1]["summary"] == "second done"
     assert second[-1]["usage"]["model_calls"] == previous_calls + 2
     assert meta(d)["turn"] == len(srv.requests) == previous_calls + 2
-    assert meta(d)["status"] == "idle"
+    assert meta(d)["status"] == "done"
     users = [i["content"][0]["text"] for i in srv.requests[previous_calls]["input"] if i.get("role") == "user"]
     assert len(users) == 2 and users[0].endswith("first task\n") and users[1] == "second task"
     assert any(i.get("role") == "assistant" and i["content"][0]["text"] == "first done"

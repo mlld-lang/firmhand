@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 from prompt_toolkit.output import DummyOutput
 
+from reference_repl import Interactive
 from firmhand import meter, session, style, ui
 
 P = style.PALETTES["dark"]
@@ -66,7 +67,7 @@ def test_the_footer_gives_its_bar_up_while_the_stage_plays():
 
 
 def test_a_context_edit_plays_the_slam_and_the_bar_shows_the_estimate(tmp_path):
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
     app.agent.cfg["context_window"] = 10_000
     app.agent.meta["last_context_tokens"] = 7_800
     played = []
@@ -92,7 +93,7 @@ def test_a_context_edit_plays_the_slam_and_the_bar_shows_the_estimate(tmp_path):
 def test_a_context_edit_that_adds_images_moves_the_bar_by_tokens_not_bytes(tmp_path):
     # a session that put two screenshots into its own context: 13 KB -> 1.2 MB of transcript, but ~5K -> ~8K tokens;
     # the bar used to scale by bytes and jump from 0.5% to 49% of a 1M window
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
     app.agent.cfg["context_window"] = 1_000_000
     app.agent.meta["last_context_tokens"] = 5_232
     played = []
@@ -108,7 +109,7 @@ def test_a_context_edit_that_adds_images_moves_the_bar_by_tokens_not_bytes(tmp_p
 
 
 def test_a_model_viewing_images_shows_a_view_line_not_the_context_edit_stage(tmp_path):
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
     app.agent.cfg["context_window"] = 100_000
     app.agent.meta["last_context_tokens"] = 5_232
     played, printed = [], []

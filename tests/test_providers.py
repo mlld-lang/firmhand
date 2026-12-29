@@ -7,8 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, thinking, tool_use
-from fakes import expected_prompt, load_runtime, make_session, meta, transcript
+from fakes import convert_view, expected_prompt, load_runtime, make_session, meta, transcript
 from firmhand import session
+from firmhand.host.stream import StreamingClient
+from fakes import native_request, result_row
 from firmhand.runtime import providers
 
 
@@ -110,7 +112,6 @@ def test_overloaded_and_rate_limited_calls_are_retried(tmp_path, monkeypatch):
     try:
         h = anthropic_session(tmp_path, srv.url, monkeypatch)
         mod = load_runtime(h)
-        mod.RETRY_DELAY_S = 0.01
         agent = mod.Agent(h)
         assert agent.run() == 0
     finally:
@@ -127,8 +128,8 @@ def test_a_tool_call_cut_off_by_max_tokens_is_not_run(tmp_path, monkeypatch):
     finally:
         srv.close()
     assert not (tmp_path / "work" / "should-not-exist").exists()
-    result = srv.requests[1]["messages"][2]["content"][0]
-    assert "cut off" in result["content"] and "not run" in result["content"]
+    assert len(srv.requests) == 2 and meta(h)["bash_calls"] == 0
+    assert "should-not-exist" not in json.dumps(srv.requests[1]["messages"])
 
 
 def test_a_refusal_ends_the_interactive_turn_with_an_explanation(tmp_path, monkeypatch):
@@ -167,22 +168,24 @@ def test_anthropic_without_a_key_says_which_variable_to_set(tmp_path, monkeypatc
     assert "FH_ANTHROPIC_KEY" in meta(h)["finish_summary"]
 
 
-def test_anthropic_transcript_helpers():
+def test_anthropic_transcript_helpers(tmp_path):
     p = providers.Anthropic()
     msg = p.user([{"type": "input_text", "text": "look"}, {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}])
     assert msg == {"role": "user", "content": [{"type": "text", "text": "look"},
                                                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}]}
     calls = [tool_use("mlld", 1, source="run cmd { a }"), tool_use("mlld", 2, source="run cmd { b }")]
     items = [msg, {"role": "assistant", "content": [thinking("x", "s"), *calls]},
-             p.tool_result("toolu_mlld_1", "ok"),
+             result_row(p.name, "toolu_mlld_1", "ok"),
              {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": [msg["content"][1]]}]}]
-    assert p.open_calls(items) == ["toolu_mlld_2"]
-    assert p.strip_images(items) == 2 and '"type": "image"' not in json.dumps(items)
-    assert p.strip_reasoning(items) == 1 and all(b["type"] != "thinking" for b in items[1]["content"])
+    client = StreamingClient(tmp_path)
+    client.provider, client.items = p, items
+    assert client.strip_rejected("images") and str(client.items).count(providers.IMAGE_REMOVED) == 2
+    assert client.strip_rejected("reasoning") and all(b["type"] != "thinking" for b in client.items[1]["content"])
+
     def agent(model, items=()):
         return type("A", (), {"cfg": {"model": model, "reasoning_effort": "high"}, "prompt": "p", "items": list(items),
                               "tools": []})()
-    haiku = providers.Anthropic().params(agent("claude-haiku-4-5"))
+    haiku = native_request(providers.ANTHROPIC, agent("claude-haiku-4-5"))
     assert "thinking" not in haiku and "output_config" not in haiku and "betas" not in haiku and haiku["max_tokens"] == 64000
     # notes: a system message after a user message, merged into one that ends the list; user text where not taken
     a = agent("claude-opus-5-5", [{"role": "user", "content": "hi"}])
@@ -192,19 +195,21 @@ def test_anthropic_transcript_helpers():
     s5 = agent("claude-sonnet-5", [{"role": "user", "content": "hi"}, {"role": "system", "content": "old"}])
     p.add_note(s5, "three")
     assert s5.items[-1] == {"role": "user", "content": [{"type": "text", "text": "three"}]}
-    assert providers.Anthropic().params(s5)["messages"][1] == {"role": "user", "content": "old"}   # on the wire only
+    assert native_request(providers.ANTHROPIC, s5)["messages"][1] == {"role": "user", "content": "old"}
     # a system message must precede an assistant message or end the list: one followed by a user message goes as user
     o = agent("claude-opus-5-5", [{"role": "user", "content": "hi"}, {"role": "system", "content": "status"},
                                   {"role": "user", "content": "next"}, {"role": "system", "content": "last"}])
-    sent = providers.Anthropic().params(o)["messages"]
+    sent = native_request(providers.ANTHROPIC, o)["messages"]
     assert [m["role"] for m in sent] == ["user", "user", "user", "system"] and o.items[1]["role"] == "system"
     o.items.append({"role": "assistant", "content": [{"type": "text", "text": "ok"}]})
-    assert providers.Anthropic().params(o)["messages"][3]["role"] == "system"
+    assert native_request(providers.ANTHROPIC, o)["messages"][3]["role"] == "system"
     # a tool call left without a result gets an error result right after its assistant message
     calls = [{"role": "user", "content": "go"},
               {"role": "assistant", "content": [tool_use("mlld", 1, source="run cmd { a }")]},
              {"role": "system", "content": "status"}]
-    assert p.pair_calls(calls, "none") == 1 and p.pair_calls(calls, "none") == 0
+    with client.private_planner() as planner:
+        assert planner.pair_calls(calls, "none", p.name) == 1
+        assert planner.pair_calls(calls, "none", p.name) == 0
     assert calls[2] == {"role": "user",
                         "content": [{"type": "tool_result", "tool_use_id": "toolu_mlld_1", "content": "none",
                                      "is_error": True}]}
@@ -213,7 +218,9 @@ def test_anthropic_transcript_helpers():
             {"role": "assistant", "content": [thinking("t", "s")]},
             {"role": "user", "content": [{"type": "text", "text": "b"}]},
             {"role": "user", "content": [{"type": "text", "text": "c"}]}]
-    assert providers.Anthropic.cache_points([2, 3, 4], msgs) == [0, 2]
+    client.items, client.request_ends = msgs, [2, 3, 4]
+    client.cfg["model"] = "claude-opus-5-5"
+    assert client.provider_request("none")[1] == [0, 2]
 
 
 def strict_pairing(reply):
@@ -271,6 +278,7 @@ def test_anthropic_session_stuck_on_split_tool_results_continues(tmp_path, monke
         h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
         agent = load_runtime(h).Agent(h)
         agent.start()
+        agent.before_submit()
         agent.items.extend(stuck)
         agent.save_transcript()
         agent.save_meta()
@@ -290,6 +298,7 @@ def test_anthropic_result_added_after_a_crash_joins_the_ones_already_there(tmp_p
         h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
         agent = load_runtime(h).Agent(h)
         agent.start()
+        agent.before_submit()
         agent.items.extend(crashed)
         agent.save_transcript()
         agent.save_meta()
@@ -313,25 +322,28 @@ def test_anthropic_joins_only_messages_made_of_tool_results():
              {"role": "user", "content": [text("status")]}]
     before = json.dumps(items)
     agent = SimpleNamespace(items=items, cfg={"model": "claude-opus-5-5", "workdir": "/tmp"}, prompt="p", tools=[])
-    sent = providers.Anthropic().params(agent)["messages"]
+    sent = native_request(providers.ANTHROPIC, agent)["messages"]
     assert [len(m["content"]) for m in sent] == [1, 1, 3, 2, 2, 1]
     assert sent[3]["content"] == [result(1), result(2)] and sent[4] == items[5]
     assert json.dumps(items) == before                          # the transcript is not rewritten
 
 
-def test_responses_and_chat_repair_tool_calls_without_a_result():
-    r = providers.Responses()
+def test_responses_and_chat_repair_tool_calls_without_a_result(tmp_path):
+    client = StreamingClient(tmp_path)
     items = [{"type": "message", "role": "user", "content": []},
              {"type": "function_call", "call_id": "a"}, {"type": "function_call", "call_id": "b"},
              {"type": "function_call_output", "call_id": "a", "output": "ok"},
              {"type": "message", "role": "developer", "content": []}]
-    assert r.pair_calls(items, "none") == 1
-    assert items[4] == {"type": "function_call_output", "call_id": "b", "output": "none"} and r.open_calls(items) == []
-    c = providers.Chat()
+    with client.private_planner() as planner:
+        assert planner.pair_calls(items, "none") == 1
+        assert planner.pair_calls(items, "none") == 0
+    assert items[4] == {"type": "function_call_output", "call_id": "b", "output": "none"}
     msgs = [{"role": "assistant", "content": None, "tool_calls": [{"id": "a"}, {"id": "b"}]},
             {"role": "tool", "tool_call_id": "a", "content": "ok"}, {"role": "user", "content": "next"}]
-    assert c.pair_calls(msgs, "none") == 1 and msgs[1] == {"role": "tool", "tool_call_id": "b", "content": "none"}
-    assert c.open_calls(msgs) == []
+    with client.private_planner() as planner:
+        assert planner.pair_calls(msgs, "none", providers.CHAT) == 1
+        assert planner.pair_calls(msgs, "none", providers.CHAT) == 0
+    assert msgs[1] == {"role": "tool", "tool_call_id": "b", "content": "none"}
 
 
 # ---- OpenAI-compatible Chat Completions ------------------------------------------------------------------------- #
@@ -366,6 +378,17 @@ def test_chat_loop_streams_tool_calls_and_keeps_reasoning_out_of_requests(tmp_pa
     assert m["status"] == "done" and m["cached_tokens"] == 1600 and m["reasoning_tokens"] == 10
 
 
+@pytest.mark.parametrize("extra", [{"model": "other"}, {"tools": []}, {"messages": None}, [["model", "other"]]])
+def test_chat_rejects_reserved_fields_without_sending(tmp_path, extra):
+    srv = FakeChat([{"content": "unexpected"}])
+    try:
+        h = chat_session(tmp_path, srv.url, request_extra=extra)
+        assert load_runtime(h).Agent(h).run() == 1
+        assert not srv.requests and "request_extra" in (h / "log/result.md").read_text()
+    finally:
+        srv.close()
+
+
 def test_chat_service_that_ignores_stream_still_works(tmp_path):
     srv = FakeChat([("json", {"content": "json ok"})])
     try:
@@ -376,14 +399,18 @@ def test_chat_service_that_ignores_stream_still_works(tmp_path):
     assert meta(h)["finish_summary"] == "json ok" and srv.requests[0]["reasoning"] == {"effort": "low"}
 
 
-def test_chat_transcript_helpers():
+def test_chat_transcript_helpers(tmp_path):
     p = providers.Chat()
     assert p.user([{"type": "input_text", "text": "hi"}]) == {"role": "user", "content": "hi"}
     img = p.user([{"type": "input_text", "text": "see"}, {"type": "input_image", "image_url": "data:image/png;base64,QQ=="}])
     assert img["content"][1] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}}
     items = [{"role": "assistant", "content": None, "reasoning_content": "r",
-              "tool_calls": [{"id": "a", "function": {}}, {"id": "b", "function": {}}]}, p.tool_result("a", "ok"), img]
-    assert p.open_calls(items) == ["b"] and p.strip_images(items) == 1 and p.strip_reasoning(items) == 1
+              "tool_calls": [{"id": "a", "function": {}}, {"id": "b", "function": {}}]},
+             result_row(p.name, "a", "ok"), img]
+    client = StreamingClient(tmp_path)
+    client.provider, client.items = p, items
+    assert client.strip_rejected("images") and client.strip_rejected("reasoning")
+    assert "reasoning_content" not in client.items[0] and providers.IMAGE_REMOVED in str(client.items)
 
 
 # ---- sessions -------------------------------------------------------------------------------------------------- #
@@ -410,7 +437,7 @@ def test_transcripts_convert_between_responses_and_messages():
         {"type": "function_call_output", "call_id": "call_1", "output": "a.txt\n[exit 0, 0.0s]"},
         {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "[harness] turn 1"}]},
     ]
-    claude = providers.convert(responses, providers.RESPONSES, providers.ANTHROPIC)
+    claude = convert_view(responses, providers.RESPONSES, providers.ANTHROPIC)
     assert claude == [
         {"role": "user", "content": [
             {"type": "text", "text": "look"},
@@ -423,7 +450,7 @@ def test_transcripts_convert_between_responses_and_messages():
         {"role": "system", "content": "[harness] turn 1"},
     ]
     claude[1]["content"].insert(0, thinking("hmm", "sig"))
-    back = providers.convert(claude, providers.ANTHROPIC, providers.RESPONSES)
+    back = convert_view(claude, providers.ANTHROPIC, providers.RESPONSES)
     assert back == [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "look"},
                                                         {"type": "input_image", "image_url": img}]},
@@ -432,7 +459,7 @@ def test_transcripts_convert_between_responses_and_messages():
         {"type": "function_call_output", "call_id": "call_1", "output": "a.txt\n[exit 0, 0.0s]"},
         {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "[harness] turn 1"}]},
     ]
-    chat = providers.convert(back, providers.RESPONSES, providers.CHAT)
+    chat = convert_view(back, providers.RESPONSES, providers.CHAT)
     assert chat == [
         {"role": "user", "content": [{"type": "text", "text": "look"},
                                      {"type": "image_url", "image_url": {"url": img}}]},
@@ -441,7 +468,7 @@ def test_transcripts_convert_between_responses_and_messages():
         {"role": "tool", "tool_call_id": "call_1", "content": "a.txt\n[exit 0, 0.0s]"},
         {"role": "user", "content": "[harness] turn 1"},
     ]
-    assert providers.convert(chat, providers.CHAT, providers.ANTHROPIC) == [
+    assert convert_view(chat, providers.CHAT, providers.ANTHROPIC) == [
         {"role": "user", "content": [
             {"type": "text", "text": "look"},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}]},
@@ -452,16 +479,47 @@ def test_transcripts_convert_between_responses_and_messages():
             {"type": "tool_result", "tool_use_id": "call_1", "content": "a.txt\n[exit 0, 0.0s]"}]},
         {"role": "user", "content": [{"type": "text", "text": "[harness] turn 1"}]},
     ]
-    assert providers.convert(back, providers.RESPONSES, "unknown") is None
+    assert convert_view(back, providers.RESPONSES, "unknown") is None
+
+
+def test_switch_preserves_inline_result_images_but_not_remote_messages_images():
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+    result = {"type": "tool_result", "tool_use_id": "id", "content": [text("chart"), image]}
+    url = "https://example.invalid/no.png"
+    remote = {"type": "image", "source": {"type": "url", "url": url}}
+    claude = [{"role": "user", "content": [result, remote]}]
+    converted = convert_view(claude, providers.ANTHROPIC, providers.RESPONSES)
+    assert converted[0] == {"type": "function_call_output", "call_id": "id", "output": "chart"}
+    assert converted[1]["content"] == [{"type": "input_image", "image_url": "data:image/png;base64,QUJD"}]
+    assert url not in str(converted) and "not inline data" in converted[2]["content"][0]["text"]
+    chat = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+    back = convert_view(chat, providers.CHAT, providers.ANTHROPIC)
+    assert url not in str(back) and "not inline data" in back[0]["content"][0]["text"]
+
+
+def test_switch_drops_foreign_signatures_but_same_view_is_lossless():
+    calls = [{"id": key, "type": "function", "function": {"name": "mlld", "arguments": "{}"},
+              "extra_content": {"google": {"thought_signature": "vendor-only"}}} for key in ("a", "b")]
+    chat = [{"role": "assistant", "content": "", "tool_calls": calls, "reasoning_content": "vendor-only"},
+            {"role": "tool", "tool_call_id": "a", "content": "first"},
+            {"role": "tool", "tool_call_id": "b", "content": "second"}]
+    assert convert_view(chat, providers.CHAT, providers.CHAT) == chat
+    claude = convert_view(chat, providers.CHAT, providers.ANTHROPIC)
+    assert "vendor-only" not in str(claude)
+    assert [use["id"] for use in claude[0]["content"]] == ["a", "b"]
+    assert [result["content"] for result in claude[1]["content"]] == ["first", "second"]
 
 
 def test_to_anthropic_sanitizes_tool_call_ids_that_violate_messages_api_pattern():
     bad_id = "call_abc|item_xyz_" + "0" * 80
     items = [{"type": "function_call", "call_id": bad_id, "name": "bash", "arguments": '{"command": "pwd"}'},
              {"type": "function_call_output", "call_id": bad_id, "output": "/tmp"}]
-    claude = providers.convert(items, providers.RESPONSES, providers.ANTHROPIC)
-    tid = claude[0]["content"][0]["id"]
-    assert len(tid) <= 64 and "|" not in tid and claude[1]["content"][0]["tool_use_id"] == tid
+    claude = convert_view(items, providers.RESPONSES, providers.ANTHROPIC)
+    assert claude[0]["content"][0]["id"] == claude[1]["content"][0]["tool_use_id"] == bad_id
+    sample = SimpleNamespace(cfg={"model": "claude-opus-5-5"}, prompt="test", items=claude)
+    wire = native_request(providers.ANTHROPIC, sample)["messages"]
+    tid = wire[0]["content"][0]["id"]
+    assert len(tid) <= 64 and "|" not in tid and wire[1]["content"][0]["tool_use_id"] == tid
 
 
 def test_deepseek_interleaved_thinking_sends_reasoning_content_and_fills_missing_field(tmp_path):
@@ -559,8 +617,6 @@ def test_service_presets_configure_chat_sessions(tmp_path, monkeypatch, capsys):
 
 
 def test_vendor_request_fields_and_thinking_switches():
-    p = providers.Chat()
-
     class Stub:
         prompt = "sys"
         tools = []
@@ -572,41 +628,44 @@ def test_vendor_request_fields_and_thinking_switches():
         def __init__(self, api_base, model, effort="medium"):
             self.cfg = {"api_base": api_base, "model": model, "reasoning_effort": effort, "send_reasoning": "auto"}
 
-    ds = p.body(Stub("https://api.deepseek.com/v1", "deepseek-v4-pro", "medium"))
+    def request(sample):
+        return native_request(providers.CHAT, sample)
+
+    ds = request(Stub("https://api.deepseek.com/v1", "deepseek-v4-pro", "medium"))
     assert ds["thinking"] == {"type": "enabled"} and ds["reasoning_effort"] == "medium"
     assert ds["messages"][2]["reasoning_content"] == ""
 
-    k3 = p.body(Stub("https://api.moonshot.cn/v1", "kimi-k3.1-pro", "max"))
+    k3 = request(Stub("https://api.moonshot.cn/v1", "kimi-k3.1-pro", "max"))
     assert k3["reasoning_effort"] == "max" and "thinking" not in k3 and k3["messages"][2]["reasoning_content"] == ""
-    k27 = p.body(Stub("https://api.moonshot.ai/v1", "kimi-k2.7-code", "none"))
+    k27 = request(Stub("https://api.moonshot.ai/v1", "kimi-k2.7-code", "none"))
     assert k27["thinking"] == {"type": "enabled"}
-    k26 = p.body(Stub("https://api.moonshot.ai/v1", "kimi-k2.6", "none"))
+    k26 = request(Stub("https://api.moonshot.ai/v1", "kimi-k2.6", "none"))
     assert k26["thinking"] == {"type": "disabled"}
 
-    mm3 = p.body(Stub("https://api.minimax.cn/v1", "MiniMax-M3", "high"))
+    mm3 = request(Stub("https://api.minimax.cn/v1", "MiniMax-M3", "high"))
     assert mm3["thinking"] == {"type": "adaptive"}
-    mm3_off = p.body(Stub("https://api.minimax.io/v1", "MiniMax-M3", "none"))
+    mm3_off = request(Stub("https://api.minimax.io/v1", "MiniMax-M3", "none"))
     assert mm3_off["thinking"] == {"type": "disabled"}
-    mm31 = p.body(Stub("https://api.minimax.io/v1", "MiniMax-M3.1-Flash", "none"))
+    mm31 = request(Stub("https://api.minimax.io/v1", "MiniMax-M3.1-Flash", "none"))
     assert "thinking" not in mm31 and "reasoning_effort" not in mm31
 
-    qw = p.body(Stub("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", "high"))
+    qw = request(Stub("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", "high"))
     assert qw["enable_thinking"] is True and qw["reasoning_effort"] == "high"
-    qw_off = p.body(Stub("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", "none"))
+    qw_off = request(Stub("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", "none"))
     assert qw_off["enable_thinking"] is False and "reasoning_effort" not in qw_off
 
-    glm53 = p.body(Stub("https://open.bigmodel.cn/api/paas/v4", "glm-5.3", "low"))
+    glm53 = request(Stub("https://open.bigmodel.cn/api/paas/v4", "glm-5.3", "low"))
     assert glm53["thinking"] == {"type": "enabled"} and glm53["reasoning_effort"] == "low"
-    glm5 = p.body(Stub("https://api.z.ai/api/paas/v4", "glm-5", "none"))
+    glm5 = request(Stub("https://api.z.ai/api/paas/v4", "glm-5", "none"))
     assert glm5["thinking"] == {"type": "disabled"}
 
-    gem4 = p.body(Stub("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon", "xhigh"))
+    gem4 = request(Stub("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon", "xhigh"))
     assert gem4["reasoning_effort"] == "xhigh"
-    gem4c = p.body(Stub("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-carbon", "xhigh"))
+    gem4c = request(Stub("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-carbon", "xhigh"))
     assert gem4c["reasoning_effort"] == "xhigh"
-    mis4 = p.body(Stub("https://api.mistral.ai/v1", "mistral-large-4", "medium"))
+    mis4 = request(Stub("https://api.mistral.ai/v1", "mistral-large-4", "medium"))
     assert mis4["reasoning_effort"] == "medium"
-    groq_oss = p.body(Stub("https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "low"))
+    groq_oss = request(Stub("https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "low"))
     assert groq_oss["reasoning_effort"] == "low"
     assert providers.takes_system("claude-fable-5-2") is True
 
@@ -614,7 +673,7 @@ def test_vendor_request_fields_and_thinking_switches():
 def test_glm_5_2_and_later_receive_the_reasoning_effort():
     # Z.ai documents reasoning_effort from GLM-5.2; GLM-5.3 and later always think, GLM-5.2 can still turn it off.
     def body(model, effort, host="https://api.z.ai/api/paas/v4"):
-        return providers.Chat().body(_glm_stub(host, model, effort))
+        return native_request(providers.CHAT, _glm_stub(host, model, effort))
 
     for model in ("glm-5.4", "glm-5.3-flash", "glm-5.3", "glm-6"):
         on = body(model, "high", "https://open.bigmodel.cn/api/paas/v4")
@@ -662,6 +721,7 @@ def test_the_gateway_setting_picks_the_api_from_the_model_name(tmp_path):
 def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, monkeypatch):
     from fakes import FakeResponses, call, say
     from repl_driver import Driver, wait_until
+    from fakes import approve_transfer
     monkeypatch.setenv("GW_KEY", "k")
     gpt = FakeResponses([[call("mlld", 1, source="run cmd { echo hi }")], [say("GPT here.")], [say("GPT again.")]])
     claude = FakeAnthropic([[text("Claude here.")]])
@@ -674,9 +734,11 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
         drv.turn("run something")
         drv.send("/model claude-opus-5-5\r")
         wait_until(lambda: "Model: claude-opus-5-5" in drv.out, what="the switch")
+        approve_transfer(drv.app.agent)
         drv.turn("your turn, Claude")
         drv.send("/model gpt-6-astra\r")
         wait_until(lambda: "Model: gpt-6-astra" in drv.out, what="the switch back")
+        approve_transfer(drv.app.agent)
         drv.turn("and GPT again")
         drv.quit()
     finally:
@@ -698,7 +760,7 @@ def test_model_switches_a_live_session_from_gpt_to_claude_and_back(tmp_path, mon
     assert session.load_settings()["model"] == "gpt-6-astra" and "Claude here." in drv.out
 
 
-def test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive(tmp_path, monkeypatch):
+def test_cancel_cuts_chat_and_anthropic_before_headers_arrive(tmp_path, monkeypatch):
     """Clicking Stop while a model is still thinking (before HTTP response headers arrive) must abort at once."""
     import http.server
     import threading
@@ -730,7 +792,7 @@ def test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive(tmp_
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
 
     try:
-        # 1. urllib (_post / Chat Completions) blocked before response headers arrive
+        # Measure cancellation from Stop, not from interpreter startup.
         arrived.clear()
         chat_dir = tmp_path / "chat"
         chat_dir.mkdir()
@@ -739,19 +801,20 @@ def test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive(tmp_
         ag_chat = mod.Agent(h_chat)
         ag_chat.start()
 
+        stopped = []
+
         def cancel_when_arrived(agent):
             assert arrived.wait(5), "request never reached server"
+            stopped.append(time.monotonic())
             agent.cancel()
 
         t = threading.Thread(target=cancel_when_arrived, args=(ag_chat,), daemon=True)
         t.start()
-        t0 = time.monotonic()
         with pytest.raises(mod.Cancelled):
             ag_chat.submit("think for a long time")
-        assert time.monotonic() - t0 < 2.0
+        assert time.monotonic() - stopped.pop() < 2.0
         t.join(2)
 
-        # 2. Anthropic SDK blocked before response headers arrive
         arrived.clear()
         ant_dir = tmp_path / "ant"
         ant_dir.mkdir()
@@ -761,10 +824,9 @@ def test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive(tmp_
         ag_ant.start()
         t = threading.Thread(target=cancel_when_arrived, args=(ag_ant,), daemon=True)
         t.start()
-        t0 = time.monotonic()
         with pytest.raises(mod_ant.Cancelled):
             ag_ant.submit("think for a long time")
-        assert time.monotonic() - t0 < 2.0
+        assert time.monotonic() - stopped.pop() < 2.0
         t.join(2)
     finally:
         release.set()
@@ -829,7 +891,6 @@ def test_cancel_cuts_websocket_during_handshake(tmp_path, monkeypatch):
 
 def test_a_tool_result_written_as_content_parts_goes_out_as_a_string():
     # A model may keep a tool result as content parts; a gateway that wants a string refuses it with HTTP 422.
-    chat = providers.Chat()
     parts = [{"type": "input_text", "text": "README.md"}, {"type": "output_text", "text": " done"}]
     items = [
         {"role": "user", "content": [{"type": "input_text", "text": "list files"}]},
@@ -840,14 +901,13 @@ def test_a_tool_result_written_as_content_parts_goes_out_as_a_string():
     ]
     agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
                             prompt="sys", items=items, tools=[])
-    sent = [m for m in chat.body(agent)["messages"] if m["role"] == "tool"]
+    sent = [m for m in native_request(providers.CHAT, agent)["messages"] if m["role"] == "tool"]
     assert sent == [{"role": "tool", "tool_call_id": "call_1", "content": "README.md done"}]
     assert items[2]["content"] == parts                      # the transcript is not rewritten
 
 
 def test_a_tool_result_that_is_already_a_string_goes_out_unchanged():
-    chat = providers.Chat()
     items = [{"role": "tool", "tool_call_id": "call_1", "content": "README.md"}]
     agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
                             prompt="sys", items=items, tools=[])
-    assert [m for m in chat.body(agent)["messages"] if m["role"] == "tool"] == items
+    assert [m for m in native_request(providers.CHAT, agent)["messages"] if m["role"] == "tool"] == items

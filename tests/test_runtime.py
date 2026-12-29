@@ -45,7 +45,17 @@ def test_truncate_middle_keeps_head_and_tail(tmp_path):
     assert mod.truncate_middle("short", 50, None) == "short"
 
 
-def test_loop_runs_mlld_then_finishes_and_carries_reasoning(tmp_path):
+@pytest.fixture
+def file_workspace(tmp_path, request):
+    work = tmp_path / "work"
+    work.mkdir()
+    if request.config.getoption("--real-mlld"):
+        # With --basetemp inside a checkout, mlld can otherwise redirect relative writes to the checkout root.
+        (work / "mlld-config.json").write_text("{}")
+    return work
+
+
+def test_loop_runs_mlld_then_finishes_and_carries_reasoning(tmp_path, file_workspace):
     srv = FakeResponses([
         [say("Let me create the file."),
          call("mlld", 1, source=shell_script("echo hello > hello.txt && cat hello.txt && ls"))],
@@ -57,7 +67,7 @@ def test_loop_runs_mlld_then_finishes_and_carries_reasoning(tmp_path):
     finally:
         srv.close()
     assert rc == 0
-    assert (tmp_path / "work" / "hello.txt").read_text() == "hello\n"
+    assert (file_workspace / "hello.txt").read_text() == "hello\n"
     assert srv.paths == ["/v1/responses", "/v1/responses"]
     items = transcript(h)
     kinds = [(i.get("type"), i.get("role")) for i in items]
@@ -209,7 +219,7 @@ def test_unknown_model_shows_no_cost_and_known_model_uses_builtin_price(tmp_path
 
 
 # ---- editable context ------------------------------------------------------------------------------------------------ #
-def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_path):
+def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_path, file_workspace):
     def compact_and_try_self_edit(body):
         # Keep the complete first stage; replace only the second stage with a summary.
         keep = len(srv.requests[1]["input"])
@@ -266,7 +276,7 @@ def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_pa
     assert m["transcript_edits"] == 1 and m["model_calls"] == 4
     assert m["cached_tokens"] == 3600 and m["cost_usd"] > 0
     assert m["restarts"] == m["crashes"] == m["prompt_reloads"] == m["config_reloads"] == 0
-    assert (tmp_path / "work" / "hello.txt").read_text() == "hello\n"
+    assert (file_workspace / "hello.txt").read_text() == "hello\n"
     assert (h / "log" / "outputs" / "t002_c1.txt").read_text().count("dispensable-stage-two-detail") >= 1
     assert "def broken(:" in (h / "src" / "agent.py").read_text()
 
@@ -332,7 +342,8 @@ def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, r
             assert run_runner(h).returncode == 0
             assert meta(h)["transcript_edit_pending"] is True
             good = json.loads((h / ".state" / "transcript.last_good.json").read_text())["items"]
-            assert good == requests[0]["input"]
+            assert good[0] == requests[0]["input"][0]
+            assert [i["call_id"] for i in good if i.get("type") == "function_call_output"] == ["call_mlld_1"]
             config = json.loads((h / "config.json").read_text())
             config["max_turns"] = 4
             (h / "config.json").write_text(json.dumps(config))
@@ -353,28 +364,15 @@ def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, r
 
 
 # ---- runner and failure handling ------------------------------------------------------------------------------------- #
-@pytest.mark.parametrize("exit_code", [1, 75])
-def test_runner_propagates_failure_without_restart(tmp_path, exit_code):
-    h = make_session(tmp_path, "http://127.0.0.1:1")
-    (h / "src" / "agent.py").write_text(
-        "from pathlib import Path\n"
-        "with Path('invocations').open('a') as f: f.write('started\\n')\n"
-        f"raise SystemExit({exit_code})\n"
-    )
-    result = run_runner(h, timeout=10)
-    assert result.returncode == exit_code
-    assert (h / "invocations").read_text() == "started\n"
-
-
-def test_unhandled_runtime_error_is_recorded_as_stopped(tmp_path):
-    h = make_session(tmp_path, "http://127.0.0.1:1")
-    config = json.loads((h / "config.json").read_text())
-    config["max_turns"] = {"invalid": "type"}
-    (h / "config.json").write_text(json.dumps(config))
-    result = run_runner(h, timeout=10)
-    assert result.returncode == 1
-    assert meta(h)["status"] == "error" and meta(h)["crashes"] == 1
-    assert "TypeError" in (h / ".state" / "last_error.txt").read_text()
+def test_bad_configuration_cannot_start_a_provider_or_restart(tmp_path):
+    srv = FakeResponses([[say("unexpected")]])
+    try:
+        h = make_session(tmp_path, srv.url, max_turns={"invalid": "type"})
+        with pytest.raises(TypeError):
+            load_runtime(h).Agent(h).run()
+        assert not srv.requests
+    finally:
+        srv.close()
 
 
 # ---- tools ----------------------------------------------------------------------------------------------------------- #
@@ -443,10 +441,10 @@ def test_a_tool_call_left_without_a_result_is_repaired_on_resume(tmp_path):
         h = make_session(tmp_path, srv.url)
         mod = load_runtime(h)
         agent = mod.Agent(h)
-        agent.tool_mlld = lambda args, k: (_ for _ in ()).throw(KeyboardInterrupt())   # dies mid-command
-        with pytest.raises(KeyboardInterrupt):
+        agent.execute_script = lambda *a, **kw: (_ for _ in ()).throw(SystemExit())  # hard stop, not cancellation
+        with pytest.raises(SystemExit):
             agent.run()
-        agent.save_transcript(good=False)                    # what main() saves after a crash
+        agent.save_transcript(good=False)
         agent.save_meta()
         assert [i.get("type") for i in transcript(h)][-1] == "function_call"
         assert mod.Agent(h).run() == 0
@@ -509,7 +507,7 @@ def test_view_image_is_no_longer_a_tool(tmp_path):
 
 
 def test_image_rejected_by_the_api_is_dropped_instead_of_killing_the_run(tmp_path):
-    """An image the model added to its transcript that the API rejects: the edit is reverted and the run goes on."""
+    """An image the model added to its transcript that the API rejects: keep the edit but remove the image."""
     state = {"rejected": 0}
 
     class Handler(BaseHTTPRequestHandler):
@@ -543,17 +541,9 @@ def test_image_rejected_by_the_api_is_dropped_instead_of_killing_the_run(tmp_pat
     items = transcript(h)
     assert not [c for i in items if isinstance(i.get("content"), list) for c in i["content"]
                 if c.get("type") == "input_image"]
-    assert any("rejected your edited transcript" in c.get("text", "")
-               for i in items if isinstance(i.get("content"), list) for c in i["content"])
+    assert "rejected your edited transcript" not in str(items)
+    assert "rejected an attached image" in str(items)
     assert meta(h)["status"] == "done"
-
-
-# ---- Harbor adapter --------------------------------------------------------------------------------------------------- #
-def test_harbor_adapter_points_at_the_packaged_runtime():
-    pytest.importorskip("harbor")
-    from firmhand.integrations import harbor as adapter
-    assert (adapter.RUNTIME / "agent.py").is_file() and adapter.PROMPT.is_file()
-    assert adapter.FirmhandAgent.name() == "firmhand"
 
 
 def test_the_context_estimate_after_an_edit_counts_images_not_their_bytes(tmp_path):

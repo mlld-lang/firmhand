@@ -14,18 +14,12 @@ def anthropic_session(tmp_path, url, monkeypatch):
                         pricing_per_token=None)
 
 
-def fast(h):
-    mod = load_runtime(h)
-    mod.RETRY_DELAY_S = 0.01
-    return mod
-
-
 def test_a_claude_stream_cut_before_message_stop_is_retried_not_kept(tmp_path, monkeypatch):
     srv = FakeAnthropic([("cut", [thinking("I'm thinking through how to", "")]),
                          [text("Done."), text("ok")]])
     try:
         h = anthropic_session(tmp_path, srv.url, monkeypatch)
-        assert fast(h).Agent(h).run() == 0
+        assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     assert len(srv.requests) == 2 and meta(h)["status"] == "done"
@@ -53,7 +47,7 @@ def test_claude_requests_leave_out_what_the_api_rejects(tmp_path, monkeypatch):
         {"role": "user", "content": []},
         {"role": "user", "content": [text("continue")]},
     ]
-    sent = agent.provider.params(agent)["messages"]
+    sent = agent.provider_request("none")[0]["messages"]
     assert [m["role"] for m in sent] == ["user", "assistant", "user", "user", "user", "user", "user"]
     assert sent[3] == {"role": "user", "content": "[harness] turn 1"}     # no assistant follows it any more
     assert sent[5]["content"] == [text("continue")]
@@ -79,7 +73,7 @@ def test_responses_200_bodies_that_are_not_a_finished_response_are_retried(tmp_p
     srv = _Server(lambda handler, k, body: send_json(handler, 200, replies[k]))
     try:
         h = make_session(tmp_path, srv.url, stream=False)
-        assert fast(h).Agent(h).run() == 0
+        assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     assert len(srv.requests) == 4 and meta(h)["status"] == "done"
@@ -93,7 +87,7 @@ def test_responses_requests_leave_out_reasoning_that_cannot_verify(tmp_path):
                    {"type": "reasoning", "id": "rs1", "summary": [], "encrypted_content": "enc"},
                    {"type": "reasoning", "id": "rs2", "summary": []},
                    {"type": "reasoning", "summary": [], "encrypted_content": ""}]
-    sent = agent.provider.body(agent, False)["input"]
+    sent = agent.provider_request("none")[0]["input"]
     assert [i.get("encrypted_content") for i in sent if i.get("type") == "reasoning"] == ["enc"]
     assert len(agent.items) == 4
 
@@ -115,7 +109,7 @@ def test_chat_json_replies_that_are_not_finished_are_retried(tmp_path, monkeypat
     srv = _Server(lambda handler, k, body: send_json(handler, 200, replies[k]))
     try:
         h = chat_session(tmp_path, srv.url, monkeypatch)
-        assert fast(h).Agent(h).run() == 0
+        assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     assert len(srv.requests) == 4 and meta(h)["status"] == "done"
@@ -131,6 +125,6 @@ def test_chat_requests_leave_out_empty_assistant_messages(tmp_path, monkeypatch)
                    {"role": "assistant", "content": ""},
                    {"role": "assistant", "content": "ok"},
                    {"role": "user", "content": "continue"}]
-    sent = agent.provider.body(agent)["messages"]
+    sent = agent.provider_request("none")[0]["messages"]
     assert [m["role"] for m in sent] == ["system", "user", "assistant", "user"]
     assert sent[2]["content"] == "ok"

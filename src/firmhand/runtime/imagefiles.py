@@ -62,7 +62,7 @@ def local_data(raw: str, workdir: Path, home: Path | None = None, limit: int = M
     return _read(path, limit)
 
 
-def _store(home: Path, data: bytes) -> str:
+def store(home: Path, data: bytes) -> str:
     folder = home / DIRECTORY
     folder.mkdir(mode=0o700, exist_ok=True)
     if folder.is_symlink():
@@ -151,9 +151,23 @@ def capture(agent: Any) -> list[dict[str, Any]]:
         workdir = Path(agent.cfg.get("workdir") or "/app")
         cap = agent.cfg.get("image_max_bytes")
         limit = min(cap, MAX_BYTES) if type(cap) is int and cap > 0 else MAX_BYTES
-        return _store(agent.h, local_data(url, workdir, agent.h, limit))
+        return store(agent.h, local_data(url, workdir, agent.h, limit))
 
     return _replace(agent.items, agent.provider.name, freeze)
+
+
+def snapshot_url(home: Path, url: str) -> str:
+    """Resolve only verified snapshots, never a path or remote URL from a conversation."""
+    if not isinstance(url, str) or not url.startswith(PREFIX):
+        raise ValueError("invalid image snapshot.")
+    digest = url[len(PREFIX):]
+    folder = home / DIRECTORY
+    if not re.fullmatch("[0-9a-f]{64}", digest) or folder.is_symlink() or (folder / digest).is_symlink():
+        raise ValueError("invalid image snapshot.")
+    data = _read(folder / digest, MAX_BYTES)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("image snapshot has changed.")
+    return f"data:{image_mime(data)};base64,{base64.b64encode(data).decode('ascii')}"
 
 
 def outgoing(agent: Any, provider: str) -> list[dict[str, Any]]:
@@ -164,14 +178,7 @@ def outgoing(agent: Any, provider: str) -> list[dict[str, Any]]:
             return None
         if url in encoded:
             return encoded[url]
-        digest = url[len(PREFIX):]
-        folder = agent.h / DIRECTORY
-        if not re.fullmatch("[0-9a-f]{64}", digest) or folder.is_symlink() or (folder / digest).is_symlink():
-            raise ValueError("invalid image snapshot.")
-        data = _read(folder / digest, MAX_BYTES)
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError("image snapshot has changed.")
-        encoded[url] = f"data:{image_mime(data)};base64,{base64.b64encode(data).decode('ascii')}"
+        encoded[url] = snapshot_url(agent.h, url)
         return encoded[url]
 
     return _replace(agent.items, provider, expand)

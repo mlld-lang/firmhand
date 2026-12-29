@@ -1,79 +1,92 @@
 # Firmhand
 
-**A one-tool coding agent whose one tool is [mlld](https://github.com/mlld-lang/mlld).**
+**A coding agent written in [mlld](https://github.com/mlld-lang/mlld), with one tool: mlld.**
 
-Firmhand is an experimental fork of Microsoft's [Freehand](https://github.com/microsoft/FreeHand) (MIT). Freehand
-gives a frontier model a short runtime description, one `bash` tool and control over its own context. Firmhand keeps
-all of that and swaps the tool: every action the model takes is an mlld script, run by one long-running
-`mlld serve live --stdio` process per session. mlld tracks where data came from with labels, and a project's mlld
-policy can refuse flows of labeled data, so the model works with the same freedom inside rules it cannot talk its way
-past.
+The model writes mlld scripts to explore your project, edit files and run commands. It also controls its own
+working context. You can steer a running task, inspect the scripts and results, and resume or fork a session.
 
-Freehand's published benchmark results are Freehand's. Firmhand has not been benchmarked.
-
-## Status
-
-Experimental. What has been run: headless (`-p`) sessions on a small coding task with Claude Opus 5.5. Not yet
-exercised: the interactive terminal UI, the browser UI, the desktop app, resume, undo, and long-running scripts.
-
-- In mlld projects, Firmhand checks each script against project policy and the session’s previous output labels.
-  This tracks influence across calls, not the provenance of individual literals copied into a new script.
-- Commands run without mlld's workspace box by default (`"mlld_box": "off"` in the session config; `"on"` restores
-  it).
+Firmhand is an experimental fork of Microsoft's [Freehand](https://github.com/microsoft/FreeHand), under active
+development. Freehand's published benchmark results are its own. Firmhand has not been benchmarked.
 
 ## Running
 
-Firmhand needs [uv](https://docs.astral.sh/uv/) and an `mlld` that supports the `serve live --stdio` protocol and
-`howto` (tested with 2.2.0). By default it uses `mlld` on `PATH`. To select another installation, set `mlld_bin` to
-its executable path in `~/.firmhand/config.json` before starting a new session.
+Use macOS or Linux (including WSL2), Python 3.10+ and [uv](https://docs.astral.sh/uv/).
+
+**Install [mlld](https://github.com/mlld-lang/mlld) separately.** All clients require the build that merged
+[mlld #719](https://github.com/mlld-lang/mlld/pull/719) (`a7713618cf`) or later. Some earlier builds also report
+2.2.0 but lack required features. Put `mlld` on `PATH` or set `FIRMHAND_MLLD_BIN` to its absolute path.
+
+From a trusted checkout of this branch, run `sh install.sh` to install `firmhand` with `uv tool`.
+To try it without installing, run `uv run firmhand` in the checkout instead.
+
+### Choose a provider
+
+Run `firmhand` for interactive setup, or choose **one** of these commands to set the default for new sessions:
 
 ```sh
-cd your/project
-uv run --project /path/to/firmhand firmhand --provider anthropic --model claude-opus-5-5
+firmhand login chatgpt --default     # sign in through your browser
+firmhand login openai --default      # enter an OpenAI API key
+firmhand login anthropic --default   # enter an Anthropic API key
 ```
 
-`firmhand -p "TASK"` runs one task without the interactive UI. Sessions live under `~/.firmhand`, or under
-`$FIRMHAND_HOME` when it is set. `sh install.sh`, run from a checkout, installs the `firmhand` command with
-`uv tool`.
+The terminal won't silently switch from a ChatGPT subscription to API billing. See the
+[provider guide](agent/README.md#providers) for compatible endpoints, local servers and GitHub Copilot.
 
-## How the tool works
+**`firmhand --check`** checks local configuration and mlld without calling a model.
+**`firmhand check`** makes live requests to your provider and can incur charges.
 
-The model calls `mlld(source, description, timeout_s?)`. Firmhand sends `source` to the session's mlld server as a
-script located in the working directory, so relative paths resolve there, and returns its output, mlld's errors and
-the labels mlld reports on the output. The system prompt asks the model to read the installed introduction
-with `run cmd { "$FIRMHAND_MLLD_BIN" howto intro }` before its first task script and look up topics as needed.
-`FIRMHAND_MLLD_BIN` points to the executable running the session's server. Documentation is ordinary tool output,
-not a bundled manual or an extra tool. `src/firmhand/runtime/mlldlive.py` is the client for the mlld server.
+### Work on a project
 
-Firmhand replaces effects marked `.secret` with `[REDACTED]` before streaming them to the UI, saving them in
-output logs, or returning them to the model. This is label-based, not a credential scanner: it cannot protect
-unlabeled content, including literals in the script itself or errors that mlld reports without labels.
+Run Firmhand from the directory where you want it to work:
 
-Stopping a script cancels its request. If the server does not respond within five seconds, Firmhand kills the
-process group and starts a new server for the next request.
+```sh
+firmhand                              # interactive terminal; /help lists commands and keys
+firmhand -p "Explain this repository"  # one headless task
+firmhand -c                           # continue the latest session here
+firmhand --sessions                   # list sessions for this directory
+firmhand --resume SESSION_ID          # resume a specific session
+```
 
-### Policy across scripts
+## How it works
 
-With `mlld-config.json` in the workdir or an ancestor, Firmhand opens an mlld host tape under `.llm/tapes/firmhand/`.
-Set `mlld_host_session` to `true` or `false` in Firmhand's configuration to force it on or off. The tape records
-checks and result labels, not a second transcript. Resuming continues the tape; branches inherit parent influence.
-The project controls signing. Without configured signers the tape is unsealed.
+The terminal, headless CLI, browser, desktop and ACP clients share one mlld agent loop. Each script starts
+with fresh bindings. File changes persist. In the terminal, use `/tool` to inspect the latest script and its
+result, or `/context` to see the current working transcript.
 
-Every proposed `harness:firmhand/mlld` call is checked as `.op:tool:w` because any script can write. Only an `allow`
-verdict runs it; a denial, an unanswered ask or a failed check does not. The check applies to the entire tool call,
-not individual statements. Project policy still applies inside each script. For example, a project policy can set
-`* { llm: { influence_from: [.untrusted] } }` and `.influenced { deny: [.op:tool:w] }` to block **all** subsequent
-scripts, including read-only ones, after untrusted output. An empty policy does not impose that restriction.
+Editing `transcript.json` changes what the model sees next. It doesn't erase the session's recorded history.
+Resuming a session reconstructs the conversation from its mlld tape without rerunning scripts. Forking creates
+a separate conversation, not a copy of your workspace.
 
-The rest of the harness (providers, transcript editing, compaction, the meter, hooks, the UIs) is Freehand's, renamed;
-see `docs/`.
+## Security
 
-## Testing the mlld integration
+**Model scripts can change files without asking first.** The native terminal and headless CLI enable mlld's
+workspace box and restrict the environment passed to scripts. Other clients can run scripts unboxed. The box
+doesn't isolate the entire application. For untrusted projects, use a separate container or VM.
 
-The offline suite uses a stand-in for the live server and executes fixture commands in real subprocesses. With mlld
-on `PATH`, `uv run pytest -q --real-mlld tests/test_mlld_docs.py tests/test_runtime.py` exercises the installed
-server instead. Both modes use scripted model responses, not a model API.
+Trusting a folder lets Firmhand include project instructions and skills in the conversation. Declining doesn't
+prevent scripts from running. Project policy can separately restrict execution.
+
+Keep `~/.firmhand` (or `$FIRMHAND_HOME`) private. It holds settings, credentials and session history. In mlld
+projects, policy tapes under `.llm/tapes/firmhand/` can also contain commands and output.
+
+## Further reading
+
+- [Agent guide](agent/README.md) — current commands, providers, session recovery and execution boundaries.
+- [Standalone launcher](agent/README.md#standalone-workspace-execution) — experimental execution without Python.
+  Use `firmhand -p` instead if the working directory or an ancestor contains `mlld-config.json`.
+- [Security guide](docs/security.md) — browser access, local files and MCP servers.
+- [Native application](docs/native-application.md) and [plugins](docs/plugins.md) — design proposals, not current APIs.
+
+## Acknowledgments
+
+Firmhand began as a fork of [Freehand](https://github.com/microsoft/FreeHand), developed by Microsoft.
+Freehand's design gave us the starting point for Firmhand: a minimal harness, a single tool and a model that
+manages its own context. We're grateful to the Freehand authors and contributors for sharing their work under
+the MIT license.
+
+Firmhand is independently maintained and is not affiliated with or endorsed by Microsoft.
 
 ## License
 
-MIT, as Freehand is. See [LICENSE](LICENSE); the copyright notice there is Microsoft's.
+[MIT](LICENSE). The license preserves Microsoft's original copyright notice and credits Firmhand contributors
+for their changes.

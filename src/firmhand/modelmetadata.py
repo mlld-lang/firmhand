@@ -9,16 +9,9 @@ import urllib.parse
 
 LIMITS = ("context_window", "max_output_tokens")
 # Firmhand's reasoning effort levels, in order; "none" turns thinking off where a model allows that.
-LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
-DEFAULT_EFFORTS = ("low", "medium", "high", "xhigh", "max")      # what a model without published levels is offered
-# A service decides which levels a model takes, so they are kept per service: by the host of its API address, or by
-# the catalog's provider name where the catalog gives no address. Several names may serve one host, tried in order.
-HOST_PROVIDERS = (("api.openai.com", "openai"), ("chatgpt.com", "openai"), ("api.anthropic.com", "anthropic"),
-                  ("generativelanguage.googleapis.com", "google"), ("api.x.ai", "xai"), ("api.groq.com", "groq"),
-                  ("api.mistral.ai", "mistral"), ("amazonaws.com", "amazon-bedrock"), ("openai.azure.com", "azure"),
-                  ("services.ai.azure.com", "azure-cognitive-services"), ("services.ai.azure.com", "azure"),
-                  ("aiplatform.googleapis.com", "google-vertex"),
-                  ("aiplatform.googleapis.com", "google-vertex-anthropic"))
+_catalog = json.loads((Path(__file__).parent / "runtime/catalog.json").read_text(encoding="utf-8"))
+LEVELS = tuple(_catalog["levels"])
+DEFAULT_EFFORTS = LEVELS[1:]
 
 
 def clean(value: Any) -> dict[str, Any]:
@@ -129,32 +122,6 @@ def build_efforts(catalog: dict[str, Any]) -> dict[str, dict[str, str]]:
                     levels = " ".join(v for v in service[model].split() if v in levels.split())
                 service[model] = levels
     return {service: models for service, models in result.items() if models}
-
-
-def efforts(tables: list[dict[str, dict[str, str]]], api_base: Any, model: str) -> list[str] | None:
-    """The levels the service at *api_base* publishes for *model*: [] when they cannot be set, None when unknown."""
-    host = (urllib.parse.urlparse(str(api_base or "")).hostname or "").lower()
-    if not host or not model:
-        return None
-    services = [name for suffix, name in HOST_PROVIDERS if host == suffix or host.endswith("." + suffix)] + [host]
-    plain = model.split("@", 1)[0]
-    names = list(dict.fromkeys((model, plain, plain.rsplit("/", 1)[-1], plain + "@default")))
-    for table in tables:
-        for service in services:
-            found = table.get(service) or {}
-            for name in names:
-                if name in found:
-                    return found[name].split()
-    return None
-
-
-@lru_cache(maxsize=1)
-def bundled_efforts() -> dict[str, dict[str, str]]:
-    try:
-        data = json.loads(Path(__file__).with_name("model-metadata.json").read_text(encoding="utf-8"))
-        return clean_efforts(data.get("efforts") if isinstance(data, dict) else None)
-    except (OSError, ValueError):
-        return {}
 
 
 @lru_cache(maxsize=1)

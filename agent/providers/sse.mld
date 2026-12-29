@@ -1,0 +1,74 @@
+import { @transportFailure } from "../retry.mld"
+
+exe @event(block, index, invalid = null) = [
+  let @lines = @block.split("\n")
+  let @data = @lines.filter(@item.startsWith("data:")).map(@item.slice(5).trim()).join("\n")
+  if @data.trim() == "[DONE]" [ => { type: "[DONE]", index: @index } ]
+  if !@data [ => null ]
+  let @parsed = try @data | @parse.strict
+  if !@parsed.ok || @typeof(@parsed.value) != "object" [ => @invalid ]
+  let @name = @lines.reverse().find(@item.startsWith("event:"))
+  let @kind = @parsed.value.type ? @parsed.value.type : (@name ?? "").slice(6).trim()
+  => { ...@parsed.value, slot: @parsed.value.index, index: @index, type: @kind }
+]
+
+>> The live driver spans multiple requests. Tag every event so a late write cannot start the next preview.
+state external .untrusted @activity = { display: object? }
+
+exe @progress(live, phase, chars) = [
+  @activity.set({ display: { turn: @live.turn, event: "activity", phase: @phase, chars: @chars } })
+  => null
+]
+
+>> Only public text deltas cross this boundary. Arguments, signatures and unrequested summaries are counts only.
+exe @display(live, kind, delta = null) = [
+  let @summary = @kind == "response.reasoning_summary_text.delta"
+  let @ends = ["response.output_item.done", "response.completed", "response.reasoning_summary_part.done"]
+  if (@kind == "response.output_text.delta" || @summary) && @delta.isString() && @delta.length [
+    if @summary && !@live.summaries [ => @progress(@live, "thinking", @delta.length) ]
+    @activity.set({ display: { turn: @live.turn, event: @kind, delta: @delta } })
+  ]
+  if @ends.includes(@kind) [ @activity.set({ display: { turn: @live.turn, event: @kind } }) ]
+  => null
+]
+
+>> Line mode handles CRLF and split UTF-8. At EOF a final event need not have a trailing blank line.
+exe @readBlock(stream) = [
+  let @block = loop(endless) [
+    let @lines = @input ?? []
+    let @line = @stream.next()
+    if @line == null && !@lines.length => done null
+    if @line == null || @line == "" => done @lines.join("\n")
+    continue [...@lines, @line]
+  ]
+  => @block
+]
+
+exe @streamResult(opened, cfg, reader, buffered = false) = [
+  if !@opened.ok [
+    => { ok: true, reply: @transportFailure(@opened.error) }
+  ]
+  let @stream = @opened.value
+  let @type = (@stream.headers["content-type"] ?? "").toLowerCase()
+  let @asJson = @type.includes("application/json") || (@buffered && !@type.includes("event-stream"))
+  if !@stream.ok || @asJson [
+    let @raw = try @stream.text()
+    if !@raw.ok [ => { ok: true, reply: { status: "interrupted" } } ]
+    let @parsed = try @raw.value | @parse.strict
+    => { ok: @stream.ok, status: @stream.status, headers: @stream.headers,
+         body: @parsed.ok ? @parsed.value : @raw.value }
+  ]
+  if @cfg.display [ @progress(@cfg.display, "starting", 0) ]
+  let @events = try @reader(@stream, null, @cfg.diagnostic, @cfg.display)
+  >> A terminal event is not proof of a complete framed body. Check the remaining framing without
+  >> accepting any more events. A close-delimited provider may keep the connection open indefinitely.
+  if @events.ok && (@stream.headers["content-length"] || @stream.headers["transfer-encoding"]) [
+    let @tail = try @stream.text()
+    if !@tail.ok [ => { ok: true, reply: { status: "interrupted" } } ]
+  ]
+  let @closed = @stream.close()
+  => { ok: true, reply: @events.ok ? @events.value : { status: "interrupted" },
+       retryAfter: @stream.headers["retry-after"] }
+]
+
+export { @display, @event, @readBlock, @progress, @streamResult }

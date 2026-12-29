@@ -11,6 +11,7 @@ import pytest
 
 from fake_providers import FakeChat
 from fakes import load_runtime, make_session, meta, transcript, shell_script
+from fakes import native_request
 from firmhand.runtime import providers
 
 
@@ -41,7 +42,7 @@ def parts(items):
 
 def body(items, **config):
     agent = SimpleNamespace(items=items, cfg={"model": "deepseek-v4-pro", **config}, prompt="test", tools=[])
-    return providers.Chat().body(agent)["messages"][1:]
+    return native_request(providers.CHAT, agent)["messages"][1:]
 
 
 def edit_command(additions):
@@ -157,8 +158,9 @@ def test_strict_gateway_accepts_images_and_continue_after_restart(tmp_path, bloc
         h = make_session(tmp_path, srv.url, provider="openai-chat", model="deepseek-v4-pro", auth="none", max_turns=5)
         mod = load_runtime(h)
         agent = mod.Agent(h)
-        agent.start()
         if not edited:
+            agent.start()
+            agent.before_submit()
             agent.items.extend(copy.deepcopy(additions))
             agent.save_transcript()
             agent.save_meta()
@@ -188,6 +190,7 @@ def test_rejected_image_data_is_removed_even_when_transcript_uses_another_shape(
         h = make_session(tmp_path, srv.url, provider="openai-chat", model="fake", auth="none")
         agent = load_runtime(h).Agent(h)
         agent.start()
+        agent.before_submit()
         agent.items.extend(messages(copy.deepcopy(block)))
         agent.save_transcript()
         agent.save_meta()
@@ -283,6 +286,7 @@ def test_a_schema_error_naming_image_url_is_not_an_image_rejection(tmp_path):
         h = make_session(tmp_path, srv.url, provider="openai-chat", model="fake", auth="none", max_turns=5)
         agent = load_runtime(h).Agent(h)
         agent.start()
+        agent.before_submit()
         agent.items.extend(messages(NATIVE))
         agent.save_transcript()
         agent.save_meta()

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
+from types import SimpleNamespace
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+from tempfile import TemporaryDirectory
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,13 +24,44 @@ PROMPT = PKG / "prompt.md"
 TEST_PRICING = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
 
 
+def convert_view(items, src, dst):
+    from firmhand.host.stream import StreamingClient
+
+    with TemporaryDirectory() as root, StreamingClient(Path(root)).private_planner() as planner:
+        return planner.pure("session-view.mld", "convertView", items=items, src=src, dst=dst)
+
+
+def native_request(provider, sample, plan=False):
+    """Run the real no-effects request builder without creating credentials or a provider connection."""
+    from firmhand.host.stream import StreamingClient
+    from firmhand.runtime import providers
+
+    with TemporaryDirectory() as root:
+        client = StreamingClient(Path(root))
+        client.provider = providers.get(provider)
+        client.cfg.update({"api_base": "https://example.invalid", **sample.cfg, "provider": provider})
+        client.meta.update(getattr(sample, "meta", {}))
+        client.prompt, client.items = sample.prompt, sample.items
+        client.request_ends = getattr(sample, "request_ends", [])
+        return client.provider_request("chatgpt" if plan else "none")[0]
+
+
 def load_runtime(session: Path):
-    os.environ["FIRMHAND_SESSION"] = str(session)
-    spec = importlib.util.spec_from_file_location("firmhand_runtime_under_test", RUNTIME / "agent.py")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["firmhand_runtime_under_test"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    """Expose the live mlld client under the historical fixture name, without mutating the runtime module."""
+    from firmhand.host.stream import StreamingClient
+    from firmhand.runtime import agent
+
+    return SimpleNamespace(**vars(agent), Agent=StreamingClient)
+
+
+def approve_transfer(client):
+    from firmhand.host.transfer import Confirmation
+    try:
+        client.destination.authorize(client, None)
+    except Confirmation as exc:
+        client.destination.authorize(client, exc.challenge)
+    else:
+        raise AssertionError("No confirmation for provider switch")
 
 
 def send_json(handler, status, payload, headers=None):
@@ -122,13 +154,24 @@ def call(name, k, **args):
             "arguments": json.dumps(args)}
 
 
+def result_row(provider, key, content):
+    """Expected tool result in the provider's editable view."""
+    if provider == "openai-responses":
+        return {"type": "function_call_output", "call_id": key, "output": content}
+    if provider == "anthropic":
+        block = {"type": "tool_result", "tool_use_id": key, "content": content}
+        return {"role": "user", "content": [block]}
+    assert provider in ("openai-chat", "copilot")
+    return {"role": "tool", "tool_call_id": key, "content": content}
+
+
 def say(text):
     return {"type": "message", "id": "msg1", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": text, "annotations": []}]}
 
 
 def make_session(tmp_path: Path, url: str, **config) -> Path:
-    """A session dir as container mode lays it out: src/ (the runtime), prompt.md, task.md, config.json."""
+    """A pre-migration session including the old src/ snapshot and task.md."""
     h = tmp_path / "session"
     work = tmp_path / "work"
     work.mkdir(parents=True, exist_ok=True)
@@ -143,8 +186,9 @@ def make_session(tmp_path: Path, url: str, **config) -> Path:
 
 
 def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", str(h / "src" / "run.sh")], env={**os.environ, "FIRMHAND_SESSION": str(h)},
-                          capture_output=True, text=True, timeout=timeout)
+    entry = "from firmhand.host.stream import StreamingClient; raise SystemExit(StreamingClient().run())"
+    env = {**os.environ, "FIRMHAND_SESSION": str(h)}
+    return subprocess.run([sys.executable, "-c", entry], env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def expected_prompt(h: Path, image_part: str = "an input_image part") -> str:

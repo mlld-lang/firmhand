@@ -1,0 +1,176 @@
+import { @catalog } from "./catalog.mld"
+
+>> A gateway may echo private text even in a short code. Only fixed protocol names can leave the adapter.
+exe @providerCode(code) = [
+  let @codes = @catalog.provider_codes
+  let @permanent = @codes.permanent.includes(@code)
+  let @known = @permanent || @codes.other.includes(@code)
+  let @status = match @code [
+    "subscription_sharing_usage_limit_exceeded" => "usage_limit"
+    "context_length_exceeded" => "context_full"
+    "rate_limit_exceeded" => "rate_limit"
+    "rate_limit_error" => "rate_limit"
+    * => "failed"
+  ]
+  let @capacity = @code == "server_overloaded" || @code == "policy_capacity_unavailable"
+  => { code: @known ? @code : null, status: @status, permanent: @permanent, capacity: @capacity }
+]
+
+>> Native providers match here. SDKs and sockets apply the same patterns locally: diagnostics can echo
+>> credentials or prompt text. The live loop needs only these bits and an allowlisted code.
+exe @diagnostics(message) = [
+  let @hits = for @key, @pattern in @catalog.diagnostics => { key: @key, hit: @message.match(@pattern) ? true : false }
+  let @flags = @hits.reduce({ ...@acc, [@item.key]: @item.hit }, {})
+  => {
+    ...@flags, explicit: @catalog.edit_rejections.some(@message.match(@item)),
+    reasoning: @catalog.reasoning_rejections.some(@message.match(@item))
+  }
+]
+
+exe @diagnose(http, code, flags) = [
+  let @f = @flags
+  let @validation = @code == "validation_error" || @code == "invalid_request_error"
+  let @unpaired = @f.missing || @f.pairs || @f.counts
+  let @history = @unpaired || @f.orphan
+  >> Generic validation failures never authorize restoring a possibly redacted transcript.
+  let @edit = match @http [
+    400 => @f.explicit || @history
+    422 => @f.path && @f.schema
+    null => @validation && @history
+    * => false
+  ]
+  let @image = @f.image || @f.data || @code.match(/^invalid_image(_\w+)?$/)
+  let @reasoning = @http == 400 && (@code == "invalid_encrypted_content" || @f.reasoning)
+  => {
+    effort: @f.effort, unpaired: @unpaired, edit: @edit && !@f.effort, reasoning: @reasoning,
+    image: @image ? true : false, vision: @f.vision
+  }
+]
+
+>> HTTP dates use IMF-fixdate rather than the RFC 3339 format accepted by parseTime.
+exe @retryAfter(raw, clock) = [
+  if !@raw.isString() [ => null ]
+  let @text = @raw.trim()
+  if @text.match(/^-?[0-9]{1,12}(\.[0-9]+)?$/) [ => @text * 1 > 0 ? @text * 1 : 0 ]
+  if !@text.match(/^[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9:]{8} GMT$/) [ => null ]
+  let @parts = @text.split(" ")
+  let @months = { Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06",
+                  Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12" }
+  let @month = @months[@parts[2]]
+  let @date = `${@parts[3]}-${@month}-${@parts[1]}T${@parts[4]}Z`
+  let @target = @date.parseTime()
+  if !@target [ => null ]
+  let @delay = @target.seconds - @clock.seconds - @clock.nanos / 1000000000
+  => @delay > 0 ? @delay : 0
+]
+
+>> Only transport failures qualify. Policy denials, certificate errors and local configuration failures do not.
+exe @transportFailure(error) = [
+  let @message = @error.message.toLowerCase()
+  let @retryable = !@error.code && !@message.includes("certificate") && @message.includes("http request to ")
+  let @network = @message.match(/network error:|connection failed:|timed out|timeout|dns error:/)
+  let @closed = @message.includes("connection closed before http status line")
+  if @retryable && (@network || @closed) [
+    let @refused = @message.includes("connection refused")
+    => { status: "network", layer: "request", "refused"?: @refused }
+  ]
+  let @category = match [
+    @message.includes("certificate") => "certificate"
+    @message.includes("policy denied") => "policy"
+    * => "transport"
+  ]
+  => { status: "failed", category: @category }
+]
+
+>> Request retries reuse the open authentication batch. A reconnect, refresh or new stream starts a new one.
+exe @retryLayer(cfg, failure, counters) = [
+  if @failure.layer [ => @failure.layer ]
+  if !@failure.kind [ => null ]
+  let @kind = @failure.kind
+  let @http = @failure.http
+  let @advised = @failure.after != null
+  if @kind == "model" || @failure.permanent || @failure.overflow [ => null ]
+  let @requests = @counters.request.count ?? 0
+  let @available = @requests < @cfg.request_max_retries
+  if @kind == "http" [
+    if @http >= 500 && @available [ => "request" ]
+    if @http == 408 || @http == 409 || (@http == 429 && @failure.rate) [ => "stream" ]
+    if @advised && (@http == 429 || @http >= 500) [ => "stream" ]
+    => null
+  ]
+  if @kind == "network" [
+    if @failure.local && @requests >= 2 [ => null ]
+    if @available [ => "request" ]
+    if @failure.local [ => null ]
+    if @failure.disconnected && @cfg.reconnect [ => "connection" ]
+    => "stream"
+  ]
+  if @kind == "provider" && (@failure.image || @failure.edit || (@failure.capacity && !@advised)) [ => null ]
+  if @kind == "unreadable" && @counters.unreadable [ => null ]
+  => "stream"
+]
+
+exe @retryPlan(cfg, failure, previous, clock) = [
+  let @prior = @previous
+  let @layer = @retryLayer(@cfg, @failure, @prior)
+  if !@layer [ => null ]
+  let @newBatch = { ...@prior, request: null }
+  let @requestLimit = @failure.local && @cfg.request_max_retries > 2 ? 2 : @cfg.request_max_retries
+  let @limit = match @layer [
+    "connection" => null
+    "request" => @requestLimit
+    * => @cfg.stream_max_retries
+  ]
+  let @exhausted = @layer == "stream" && (@prior.stream.count ?? 0) >= @limit
+  let @fallback = @exhausted && @failure.websocket && @failure.kind != "auth"
+  if @exhausted && !@fallback [ => null ]
+  let @unreadable = @prior.unreadable || @failure.kind == "unreadable"
+  let @batch = @layer == "request" || !@failure.kind ? @prior : @newBatch
+  let @counters = { ...@batch, unreadable: @unreadable }
+  if @fallback && @failure.after == null [
+    => { state: { ...@counters, stream: null }, action: { layer: "fallback" } }
+  ]
+  >> A WebSocket retry with advice must wait before switching transports, even at the stream limit.
+  let @pauses = [5, 10, 20, 40]
+  let @index = @prior.connection.count ?? 0
+  let @reconnect = @pauses[@index] ?? 60
+  let @after = @layer == "connection" ? @reconnect : @failure.after
+  let @facts = { ...@failure, layer: @layer, after: @after }
+  let @count = @fallback ? @limit + 1 : @limit
+  >> An external connection manager owns its deadline. In-process sends have a one-hour ceiling.
+  let @deadline = @failure.kind ? null : 3600
+  let @plan = @delayPlan(@facts, @counters, @clock, @count, @cfg.retry_budget_s, @deadline)
+  if !@plan [ => null ]
+  let @action = {
+    layer: @layer, attempt: @plan.event.attempt, wait_s: @plan.event.wait_s, max_retries: @limit, fallback: @fallback
+  }
+  let @next = @fallback ? { ...@plan.state, stream: null } : @plan.state
+  => { action: @action, event: @plan.event, state: @next }
+]
+
+>> A streaming client can wait for connectivity indefinitely unless it configured an explicit budget.
+exe @delayPlan(failure, previous, clock, limit, budget, deadline) = [
+  let @layer = @failure.layer
+  let @prior = @previous[@layer]
+  let @count = (@prior.count ?? 0) + 1
+  if @limit != null && @count > @limit [ => null ]
+  let @base = @prior.delay ?? 0.2
+  let @jitter = 0.9 + (@clock.nanos % 1000000) / 5000000
+  let @wait = @failure.after ?? (@base * @jitter)
+  let @total = (@previous.waited ?? 0) + @wait
+  >> Never shorten server advice to squeeze in another try before the host deadline.
+  if (@deadline != null && @total >= @deadline) || (@budget != null && @total > @budget) [ => null ]
+  let @next = { count: @count, delay: @count > 32 ? @base : @base * 2 }
+  let @counters = { ...@previous, [@layer]: @next, waited: @total }
+  let @reason = match @failure.status [
+    "network" => "network error"
+    "rate_limit" => "rate limit"
+    * => "temporary provider failure"
+  ]
+  let @event = {
+    layer: @layer, attempt: @count, max_retries: @limit, wait_s: @wait, status: @failure.http, reason: @reason
+  }
+  => { state: @counters, event: @event }
+]
+
+export { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure, @retryPlan, @delayPlan }

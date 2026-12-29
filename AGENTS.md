@@ -8,9 +8,10 @@ do the same.
 ```bash
 uv sync --extra dev                                # set up
 uv run pyflakes src tests .github/scripts          # lint; must print nothing
-uv run pytest -q tests/test_runtime.py -k <name>   # targeted test (fast: run this while iterating)
+uv run pytest -q --real-mlld tests/agent -k <name>  # real mlld on PATH; local fake providers only
+uv run pytest -q tests/test_runtime.py -k <name>     # legacy runtime
 uv run pytest -q tests/test_web_e2e.py --require-browser  # targeted real-browser test file
-# Broad local core check (3 parallel shards, ~1.5-2 min); avoid single-threaded `pytest -q` (~15 min with Chrome):
+# Broad local core check (3 shards, mlld on PATH); avoid single-threaded `pytest -q` (~15 min with Chrome):
 uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core
 ```
 
@@ -29,20 +30,28 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 
 ## Layout
 
-- `src/firmhand/runtime/`: the agent loop and providers. Standard library only, and it must import on Python 3.9,
-  because it is copied into benchmark containers. Do not add a dependency or 3.10+ syntax here
+- `agent/`: the canonical mlld agent, including the loop, providers, tool orchestration, transcript and tape logic.
+  It ships in the Python wheel. See `agent/README.md` for the required interpreter and host protocol.
+- `src/firmhand/host/`: Python host for the terminal and headless CLI (`host.driver.console`), plus the
+  streaming adapter for web, desktop and ACP. All use the same mlld agent loop.
+- `src/firmhand/integrations/harbor.py`: stages the standalone mlld agent in benchmark containers.
+- `src/firmhand/runtime/`: shared helpers and legacy Python agent. Standard library only, with Python 3.9
+  import compatibility. Do not add a dependency or 3.10+ syntax here
   (`from __future__ import annotations` is what makes the type hints work).
 - `src/firmhand/`: the command line and the interactive interface (prompt_toolkit, rich), Python 3.10+.
 - `src/firmhand/control.py`, `server.py`, `web/`: the browser interface (`firmhand web`). Standard library and plain
   JavaScript, no build step and no dependency. `desktop/` is an Electron shell around it and holds no agent code.
-- `src/firmhand/mcp.py`: the MCP client behind `firmhand mcp`. Servers are reached from bash; they are never turned
-  into tools of the model.
-- `src/firmhand/prompt.md`: the system prompt.
+- `src/firmhand/mcp.py`: the MCP client behind `firmhand mcp`. The model uses the CLI from mlld scripts,
+  not a separate model tool.
+- `src/firmhand/prompt.md` and `agent/prompt.md`: hosted and standalone system prompt sources.
 - `tests/`: offline tests. `fakes.py` and `fake_providers.py` script the model APIs; `repl_driver.py` drives the
   interactive interface in a pseudo-terminal.
 
 ## Rules
 
+- Agent behavior belongs in mlld. Python provides host capabilities and user interfaces. If a missing mlld
+  capability forces new agent behavior into Python, document the limitation and link the upstream request.
+  Do not maintain a parallel implementation in the legacy Python agent.
 - What the model sees (`prompt.md`, the tool descriptions in `tool_specs`, the status line, harness notes, the
   first message's context block in `session.context_block`) is not changed as part of another task. Ask first.
 - Do not add a feature that decides something for the model: no plan mode, todo tool, sub-agent tool, automatic

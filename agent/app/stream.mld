@@ -1,0 +1,36 @@
+import { @lifecycle } from "./lifecycle.mld"
+import { @streamInbox } from "./inbox.mld"
+
+>> The browser and ACP accept events on multiple threads. Compile once, before the first event;
+>> a cancellation or queue claim never waits for a live request to finish.
+exe @streamLifecycle(client) = [
+  if !["web", "acp"].includes(@client) => bail "Unknown streaming client"
+  let @base = @lifecycle(false, false)
+  let @states = @base.states
+  let @inbox = @streamInbox(@client)
+  let @start = { steer: "start", queue: "start" }
+  let @none = { steer: "reject", queue: "reject" }
+  let @idle = {
+    ...@states.idle, accept: @start, configure: "apply", applyPending: true,
+    on: { ...@states.idle.on, apply: "applying" }
+  }
+  >> Stop wins even if a completed response beats the cancellation signal. Never start another prompt.
+  let @giveBack = { follow: [], receipt: "returned", discard: @states.recovery.discard }
+  let @after = { ready: @giveBack, failed: @giveBack, interrupted: { ...@giveBack, receipt: "interrupted" } }
+  let @running = { configure: "defer", accept: @none, after: @after }
+  let @reply = { follow: @inbox.follow, receipt: "idle", title: true }
+  let @busy = {
+    ...@states.busy, ...@running, accept: @inbox.accept, after: { ...@after, ready: @reply },
+    on: { ...@states.busy.on, apply: "applying" }
+  }
+  let @stopping = { ...@states.stopping, ...@running, on: { ...@states.stopping.on, apply: "applying" } }
+  >> Converting a transcript for a new provider may take time. Reserve the session, not the inbox lock.
+  let @applying = { busy: true, configure: "defer", applyPending: true, accept: @none, on: { ready: "idle" } }
+  => {
+    initial: @base.initial, states: { ...@states, idle: @idle, busy: @busy, stopping: @stopping, applying: @applying },
+    success: ["replied", "done"], withdraw: @inbox.withdraw, keepPartial: @states.interrupted.reportCut,
+    settings: ["model", "reasoning_effort", "progress_updates", "next_question"]
+  }
+]
+
+export { @streamLifecycle }

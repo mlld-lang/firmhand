@@ -1,0 +1,19 @@
+import { @direct, @keyName } from "./bootstrap.mld"
+
+const @args = @input.cli
+if @args.allowAccountChange && @args.session == null [ bail "--allow-account-change requires --resume" ]
+const @workspace = @input.env.MLLD_FIRMHAND_WORKSPACE
+const @prompts = @args.conversation == true ? @input.stdin.value : null
+const @start = @direct(@args, @workspace, @prompts, null)
+const @connection = @start.host.connection
+const @credential = @connection.directKey ? @keyName(@connection.provider) : "none"
+const @sid = @args.session ?? `${@input.env.MLLD_FIRMHAND_DATE}-${@start.host.id.slice(0, 6)}`
+if !@sid.isString() || !@sid.match(/^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$/) [ bail "Unknown session ID" ]
+const @data = { args: @args, workspace: @workspace, prompts: @prompts, credential: @credential,
+                provider: @connection.provider, model: @start.options.model, accounts: @start.options.accounts,
+                base: @connection.base, id: @sid }
+>> The isolated identity planner binds the same normalized endpoint as the live request.
+const @mode = @args.session != null ? "resume" : "new"
+const @header = [@credential, @mode, @sid, @connection.provider, @connection.base]
+show @header.join(" ")
+=> @data

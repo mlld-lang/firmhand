@@ -37,7 +37,6 @@ def run_against(tmp_path, handler, **config):
     try:
         h = make_session(tmp_path, url, **config)
         mod = load_runtime(h)
-        mod.RETRY_DELAY_S = 0.01
         agent = mod.Agent(h)
         agent._sleep = lambda seconds: None        # the waits still count against the budget; the test need not wait
         rc = agent.run()
@@ -75,7 +74,7 @@ def test_a_rejected_call_is_told_in_words_with_the_services_own_message(tmp_path
 def test_a_failing_service_is_reported_once_the_retry_budget_is_spent(tmp_path):
     hits = []
     page = b"<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>"
-    rc, summary = run_against(tmp_path, failing(502, page, hits), retry_budget_s=0.05)
+    rc, summary = run_against(tmp_path, failing(502, page, hits), retry_budget_s=1.0)
     assert rc == 1 and len(hits) == 3
     assert summary.startswith("127.0.0.1 is failing (HTTP 502), still after retrying for")
     assert summary.endswith(": 502 Bad Gateway.")
@@ -95,7 +94,7 @@ def test_new_sessions_use_retry_counts_and_preserve_explicit_wait_caps(tmp_path)
 
 
 def test_no_answer_at_all_says_so_without_a_python_repr(tmp_path):
-    rc, summary = run_against(tmp_path, failing(200, {}, []), api_base="http://127.0.0.1:9/v1", retry_budget_s=0.05)
+    rc, summary = run_against(tmp_path, failing(200, {}, []), api_base="http://127.0.0.1:9/v1", retry_budget_s=1.0)
     assert rc == 1
     assert summary.startswith("No answer from 127.0.0.1, still after retrying for")
     assert "connection was refused" in summary and "Error(" not in summary
@@ -116,7 +115,8 @@ def test_headless_errors_go_to_stderr_and_json_still_ends_with_a_result(tmp_path
         server.shutdown()
         server.server_close()
     out = capsys.readouterr()
-    assert out.out == "" and "did not accept the API key (HTTP 401): bad key. Check" in out.err
+    assert out.out == "" and "openai-responses request failed (HTTP 401)" in out.err
+    assert "bad key" not in out.err  # Native failures never echo raw provider text.
 
 
 def test_a_reply_cut_off_and_retried_is_on_the_screen_once(tmp_path):
@@ -148,7 +148,6 @@ def test_a_reply_cut_off_and_retried_is_on_the_screen_once(tmp_path):
     try:
         h = make_session(tmp_path, url)
         mod = load_runtime(h)
-        mod.RETRY_DELAY_S = 0.01
         agent = mod.Agent(h)
         agent.observer = renderer
         assert agent.run() == 0

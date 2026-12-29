@@ -6,10 +6,11 @@ server. stdout is reserved for the protocol; diagnostics go to stderr.
 
 ## Start here
 
-Install Firmhand and sign in from a terminal first:
+Install [mlld separately](../README.md#running). Make sure your editor can find `mlld` on its `PATH`, or set
+`FIRMHAND_MLLD_BIN` to its absolute path in the ACP process environment. Then install Firmhand and sign in:
 
 ```bash
-firmhand login                     # or any provider login described in usage.md
+firmhand login                     # see firmhand login --help for other providers
 command -v firmhand                # use this absolute path in your client's configuration
 ```
 
@@ -99,8 +100,8 @@ Different sessions can run concurrently in one process. A second prompt in an al
 silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
-There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
-permission-request mechanism. Commands run locally via Firmhand's existing bash tool. A client must retain the
+There is no session-list/fork API, remote transport, v2 preview or client filesystem/terminal delegation.
+Firmhand runs model-authored mlld scripts locally. A client must retain the
 returned ID to load a session; `firmhand sessions --all` also lists the locally saved IDs.
 
 ## Session MCP
@@ -113,8 +114,8 @@ URLs are allowed, so a host can expose local tools without publishing a server o
 - Client servers belong only to that session, alongside configured global servers. Duplicate names and collisions
   with global server names are rejected. Names use letters, digits, underscore, dot or hyphen, begin with a letter or
   digit and are at most 128 characters.
-- The model sees the server names and uses the existing `firmhand mcp tools/call` commands through bash. No MCP schemas
-  become model tools. On load, the next prompt refreshes the model-visible list without altering the system prompt.
+- The model sees server names and can run `firmhand mcp tools` and `firmhand mcp call` from mlld scripts.
+  No MCP schemas become model tools. On load, the next prompt refreshes the list without changing the system prompt.
 - Client-provided environment values and HTTP headers are literal, not expanded from `${VARIABLE}` on the agent host.
 - Live MCP connections and stdio processes are reused within the session, never shared across sessions. Calls to the
   same server are serialized by rejecting overlapping calls as busy, rather than queueing work after cancellation.
@@ -131,10 +132,13 @@ rather than allowed to hold the agent indefinitely. Command output uses the exis
 
 ## Trust and permissions
 
-**ACP is an integration, not a sandbox or approval layer.** Firmhand still executes commands with the user's file,
-network and credential access, without asking for ACP permission. Do not assume an editor's approval UI protects
-these commands. Client-supplied stdio MCP servers execute code as the same user; use only trusted clients and servers.
+**ACP does not ask permission to execute scripts.** Scripts run unboxed by default. Do not rely on the editor's
+approval UI to restrict file, network or credential access. Client-supplied stdio MCP servers run as the same user.
 Session isolation prevents accidental configuration crossover, not access by another process running as you.
+
+If a submission would transfer existing context to a changed account or endpoint, Firmhand sends
+`session/request_permission`. Choose **Transfer and send** to authorize this submission only. A rejection or
+unsupported request cancels the submission. A transfer does not authorize later account changes or tool calls.
 
 Opening an ACP session does not automatically trust its project. Existing Firmhand project-trust decisions determine
 whether project instructions and skills are included, exactly as with other session entry points. Run Firmhand

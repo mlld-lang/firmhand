@@ -1,34 +1,15 @@
-#!/usr/bin/env python3
-"""Firmhand runtime: one ReAct loop; the model decides everything else, including what stays in its context.
-
-A run lives in a session directory, $FIRMHAND_SESSION (default /firmhand). Only transcript edits are adopted at run
-time:
-
-  prompt.md         system prompt; loaded once at startup
-  config.json       runtime settings; loaded once at startup (each key documented in the file)
-  task.md           the task statement (first user message)
-  transcript.json   the input items sent to the model, rewritten after every turn; an edited file replaces the in-memory
-                    transcript before the next call (reverted, with the error shown, if the API rejects it)
-  src/              this code when the runtime is copied into a container; edits are not reloaded
-  log/              journal.jsonl (every call/tool/note), harness.log, outputs/ (full tool outputs), result.md
-
-The call trace (every request as sent, every outcome, every context edit: calltrace.py) is kept outside this tree, in
-calltrace.trace_dir(root), where the model does not look for the context it removed.
-  .state/           meta.json (counters, hashes), transcript.last_good.json, last_error.txt
-
-Standard library only, Python 3.9+: the runtime is copied into task containers that only have a system python3.
-"""
+"""Standard-library session and transport primitives for the hosted mlld agent."""
 from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import errno
 import getpass
 import hashlib
 import http.client
 import json
 import os
-import random
 import re
 import shutil
 import socket
@@ -36,12 +17,11 @@ import ssl
 import sys
 import threading
 import time
-import traceback
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 try:
     import fcntl
@@ -50,116 +30,40 @@ except ImportError:
 
 try:                                   # imported as firmhand.runtime.agent
     from . import auth as _auth
-    from . import providers as _providers
-    from . import compaction as _compaction
     from . import progress as _progress
+    from . import providers as _providers
     from . import shellenv as _shellenv
     from . import calltrace as _trace
     from . import imagefiles as _images
     from . import mlldlive as _mlldlive
-except ImportError:                    # run as a script (container mode): its own directory holds the siblings
+except ImportError:                    # stdlib-only imports with the runtime directory on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
+    import progress as _progress
     import providers as _providers  # noqa: E402
-    import compaction as _compaction  # noqa: E402
-    import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import imagefiles as _images  # noqa: E402
     import mlldlive as _mlldlive  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
-iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
 VERSION = "0.1.5"
 H = Path(os.environ.get("FIRMHAND_SESSION", "/firmhand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
-CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
-# Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
-NON_RETRYABLE_CODES = {
-    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
-    "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
-    "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
-    "chatpass_v2_invalid_authorization_context", "insufficient_quota",
-    "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
-    "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation",
-}
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
-
-def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
-    return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
-
 
 # USD per token, the prices the model sees in its status line; unknown models show no cost rather than a wrong one.
 # Official standard rates (developers.openai.com/api/docs/pricing, read 2026-10-11): input, cached input, cache write,
 # output. A request with more than LONG_CONTEXT_ABOVE input tokens is billed entirely at its "long" rates.
 # Benchmark runs pin flat gpt-6-astra rates instead (integrations/harbor.py). Prices change: pricing_per_token
 # in a session's config.json overrides this table.
-LONG_CONTEXT_ABOVE = 272_000
-PRICING: dict[str, dict[str, Any]] = {
-    "gpt-6.2-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
-    "gpt-6.2-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
-    "gpt-6.1-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
-    "gpt-6.1-terra": {**_per_million(1, 0.05, 1.25, 5), "long": _per_million(2, 0.10, 2.50, 7.50)},
-    "gpt-6-astra": {**_per_million(10, 1, 12.50, 50), "long": _per_million(20, 2, 25, 75)},
-    "gpt-6-sol": {**_per_million(2, 0.20, 2.50, 10), "long": _per_million(4, 0.40, 5, 15)},
-    "gpt-6-luna": {**_per_million(0.10, 0.01, 0.125, 0.50), "long": _per_million(0.20, 0.02, 0.25, 0.75)},
-    "gpt-5.6-sol": {**_per_million(4, 0.40, 5, 20), "long": _per_million(8, 0.80, 10, 30)},   # promotional price
-    "gpt-5.6-terra": {**_per_million(2, 0.20, 2.50, 12), "long": _per_million(4, 0.40, 5, 18)},
-    "gpt-5.6-luna": {**_per_million(0.20, 0.02, 0.25, 1.20), "long": _per_million(0.40, 0.04, 0.50, 1.80)},
-    # Anthropic list prices (read 2026-10-06): input, cache read, 5-minute cache write, output.
-    "claude-fable-5-2": _per_million(8, 0.20, 10, 40),
-    "claude-fable-5-1": _per_million(10, 0.25, 12.50, 50),
-    "claude-fable-5": _per_million(10, 1, 12.50, 50),
-    "claude-opus-5-5": _per_million(4, 0.20, 5, 20),
-    "claude-opus-5": _per_million(5, 0.50, 6.25, 25),
-    "claude-opus-4-8": _per_million(5, 0.50, 6.25, 25),
-    "claude-opus-4-7": _per_million(5, 0.50, 6.25, 25),
-    "claude-opus-4-6": _per_million(5, 0.50, 6.25, 25),
-    "claude-sonnet-4-6": _per_million(3, 0.30, 3.75, 15),
-    "claude-sonnet-5-5": _per_million(2, 0.20, 2.50, 10),
-    "claude-sonnet-5": _per_million(2, 0.20, 2.50, 10),
-    "claude-haiku-5-5": {**_per_million(0.10, 0.01, 0.125, 0.50), "long": _per_million(0.50, 0.05, 0.625, 2.50),
-                         "long_above": 100_000},
-    "claude-haiku-4-5": _per_million(1, 0.10, 1.25, 5),
-    "claude-sonnet-4-5": _per_million(3, 0.30, 3.75, 15),
-    "claude-opus-4-5": _per_million(5, 0.50, 6.25, 25),
-    # Google Gemini, DeepSeek, Moonshot/Kimi, Z.ai/GLM, MiniMax, xAI: input, cache read, cache write, output.
-    "gemini-4-neon": _per_million(3.00, 0.15, 3.00, 15.00),
-    "gemini-4-hydrogen": _per_million(1.50, 0.075, 1.50, 7.50),
-    "gemini-4-carbon": _per_million(2.00, 0.10, 2.00, 10.00),
-    "gemini-4-argon": _per_million(2.00, 0.10, 2.00, 10.00),
-    "gemini-2.5-pro": {**_per_million(1.25, 0.125, 1.25, 10), "long": _per_million(2.50, 0.25, 2.50, 15),
-                       "long_above": 200_000},
-    "gemini-2.5-flash": _per_million(0.30, 0.03, 0.30, 2.50),
-    "gemini-2.5-flash-lite": _per_million(0.10, 0.01, 0.10, 0.40),
-    "deepseek-v4-pro": _per_million(0.66, 0.022, 0.66, 1.98),
-    "deepseek-v4.1-flash": _per_million(0.15, 0.003, 0.15, 0.60),
-    "deepseek-v4-flash": _per_million(0.15, 0.003, 0.15, 0.60),
-    "deepseek-chat": _per_million(0.28, 0.028, 0.28, 0.42),
-    "deepseek-reasoner": _per_million(0.28, 0.028, 0.28, 0.42),
-    "kimi-k3.1-pro": _per_million(2.00, 0.20, 2.00, 10.00),
-    "kimi-k3": _per_million(2.00, 0.20, 3.00, 10.00),
-    "kimi-k2.7-code": _per_million(0.60, 0.10, 0.60, 3.50),
-    "kimi-k2.6": _per_million(0.60, 0.10, 0.60, 3.00),
-    "qwen3.8-max": _per_million(2.00, 0.25, 2.50, 6.00),
-    "qwen3.8-flash": _per_million(0.15, 0.016, 0.20, 0.47),
-    "glm-5.3": _per_million(1.40, 0.26, 1.40, 4.40),
-    "glm-5": _per_million(1.00, 0.20, 1.00, 3.20),
-    "glm-4.7": _per_million(0.60, 0.11, 0.60, 2.20),
-    "minimax-m3": {**_per_million(0.30, 0.06, 0.30, 1.20), "long": _per_million(0.60, 0.12, 0.60, 2.40),
-                   "long_above": 512_000},
-    "minimax-m3.1-flash": _per_million(0.15, 0.015, 0.15, 0.60),
-    "mistral-large-4": _per_million(0.70, 0.07, 0.70, 2.10),
-    "gpt-oss-120b": _per_million(0.15, 0.075, 0.15, 0.60),
-    "grok-4.7": {**_per_million(2.00, 0.50, 2.00, 6.00), "long": _per_million(4.00, 1.00, 4.00, 12.00),
-                 "long_above": 200_000},
-    "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
-}
+CATALOG = _providers.CATALOG
+LONG_CONTEXT_ABOVE = CATALOG["long_above"]
+PRICING: dict[str, dict[str, Any]] = CATALOG["pricing"]
 
 
 def cached_pricing(model: str) -> dict[str, Any] | None:
@@ -194,44 +98,7 @@ def base_model(model: Any) -> str:
     return max((k for k in PRICING if low.endswith("-" + k)), key=len, default=slug)
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "model": "gpt-6-astra",
-    "api_base": "https://api.openai.com/v1",
-    "provider": "openai-responses",
-    "api_key_env": "OPENAI_API_KEY",
-    "auth": "auto",
-    "stream": True,
-    "prompt_cache_key": True,
-    "reasoning_effort": "high",
-    "reasoning_summary": None,
-    "service_tier": None,
-    "progress_updates": False,
-    "max_output_tokens": None,
-    "parallel_tool_calls": True,
-    "keep_reasoning_items": True,
-    "compaction": dict(_compaction.DEFAULTS),
-    "workdir": "/app",
-    "bash_timeout_s": 120,
-    "mlld_bin": None,
-    "mlld_box": "off",
-    "mlld_host_session": None,
-    "cache_keepalive_s": 240,
-    "cache_keepalive_max": None,
-    "tool_output_max_chars": 40000,
-    "image_max_bytes": 4000000,
-    "status_line": True,
-    "max_turns": 1000,
-    "max_cost_usd": None,
-    "pricing_per_token": None,
-    "context_window": None,
-    "shell_environment_policy": None,
-    "send_reasoning": "auto",
-    "request_extra": None,
-    "accounts": None,
-    "retry_budget_s": None,
-    "request_max_retries": 4,
-    "stream_max_retries": 5,
-    "unbounded_connection_retries": True,
-    "stream_idle_timeout_ms": 300000,
+    **CATALOG["defaults"],
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
@@ -273,7 +140,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shell_environment_policy": "Subprocess env filter: inherit (all|core|none), "
                                     "ignore_default_excludes, exclude, include_only, set",
         "send_reasoning": "openai-chat: auto | true | false: send earlier reasoning back where the model expects it",
-        "request_extra": "openai-chat: extra request fields for the service, e.g. {\"reasoning\": {\"effort\": \"high\"}}",
+        "request_extra": "openai-chat: extra fields like temperature; model, messages and tools are reserved",
         "retry_budget_s": "optional cap on accumulated retry waits per model call, excluding request time; "
                           "null = use retry counts and keep waiting for a lost network",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
@@ -376,25 +243,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {TOOL: ("source",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
-# The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
-UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
-                      r"must be followed by tool messages responding to each|number of function response parts|"
-                      r"not the same number of function calls and responses", re.I)
-
-
-def invalid_arguments(name: str | None, args: Any) -> str | None:
-    """Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped."""
-    if not isinstance(args, dict):
-        return f"{name}: arguments must be a JSON object; nothing was run"
-    missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
-    if missing:
-        return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
-    t = args.get("timeout_s") if name == TOOL else None
-    if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
-        return f"{TOOL}: timeout_s must be a number of seconds; nothing was run"
-    return None
 
 
 IMAGE_TOKENS_EST = 1500                # a rough per-image figure for the display's estimate (not billed, not sent)
@@ -515,33 +364,6 @@ def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] |
     return [image_size(d) for d in added]
 
 
-def strip_image_parts(items: list[dict[str, Any]]) -> int:
-    """Replace every input_image part in *items* with a short text stand-in. Returns how many were removed."""
-    removed = 0
-    for it in items:
-        content = it.get("content")
-        if not isinstance(content, list):
-            continue
-        kept: list[dict[str, Any]] = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "input_image":
-                removed += 1
-                kept.append({"type": "input_text", "text": "[harness] an attached image was removed because the API "
-                                                           "rejected it as invalid image data]"})
-            else:
-                kept.append(part)
-        it["content"] = kept
-    return removed
-
-
-def strip_reasoning_items(items: list[dict[str, Any]]) -> int:
-    """Remove every reasoning item from *items* in place. Returns how many were removed."""
-    kept = [it for it in items if it.get("type") != "reasoning"]
-    removed = len(items) - len(kept)
-    items[:] = kept
-    return removed
-
-
 def dev_message(text: str) -> dict[str, Any]:
     return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
 
@@ -560,6 +382,21 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
 
 
+def estimate_context(value: Any) -> int:
+    def chars(v: Any) -> int:
+        if isinstance(v, str):
+            return len(v)
+        if isinstance(v, list):
+            return sum(chars(x) for x in v)
+        if isinstance(v, dict):
+            if v.get("type") in ("image", "input_image", "image_url"):
+                return 4800
+            return sum(chars(x) for k, x in v.items()
+                       if k not in ("id", "signature", "encrypted_content", "thought_signature"))
+        return 0
+    return (chars(value) + 3) // 4
+
+
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
@@ -569,28 +406,6 @@ class ModelError(Exception):
         self.body = body
         self.code = _auth.error_code(body)
         self.retried_s = 0.0
-
-    def rejects_transcript_edit(self) -> bool:
-        if self.status == 400:
-            return True
-        if self.status == 422:
-            # Only content-schema diagnostics identify the edited history, not tool definitions or model settings.
-            message = error_detail(self.body)
-            return bool(re.search(r"\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?(?=\s|:|$)", message, re.I)
-                        and re.search(r"\b(?:missing field|invalid type|unknown variant|unknown field)\b",
-                                      message, re.I))
-        # A gateway can accept the HTTP request and reject its tool history inside the stream.
-        if self.status != 200 or self.code not in ("validation_error", "invalid_request_error"):
-            return False
-        message = error_detail(self.body)
-        return ("no tool call found for function call output" in message.lower()
-                or bool(UNPAIRED.search(message)))
-
-
-def image_input_error(body: str) -> bool:
-    """Some gateways report image validation as an HTTP 200 stream with an unknown error code."""
-    return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
-                          r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
 
 
 def _connection_problem(exc: BaseException | None) -> str:
@@ -614,8 +429,6 @@ def _connection_problem(exc: BaseException | None) -> str:
         return f"the connection failed ({type(exc).__name__}: {exc})" if str(exc) else "the connection failed"
     return str(exc) if exc else "no answer"
 
-
-LOCAL_REFUSED_TRIES = 3          # attempts at an address on this machine that refuses, before the turn says so
 
 
 def refused_here(exc: BaseException, api_base: Any) -> bool:
@@ -672,10 +485,6 @@ def _innermost(message: str) -> str:
     return re.sub(r"\s+", " ", message).strip()[:400]
 
 
-def retry_delay(attempt: int) -> float:
-    return RETRY_DELAY_S * 2 ** min(attempt, 32) * random.uniform(0.9, 1.1)
-
-
 def connection_failure(exc: BaseException) -> bool:
     cause = getattr(exc, "reason", exc)
     return isinstance(cause, (ConnectionError, socket.gaierror)) or getattr(cause, "errno", None) in (
@@ -714,9 +523,8 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store().has_login()
 
 
-class Agent:
-    # Session metadata can retain an older version after an upgrade.
-    user_agent = f"firmhand/{VERSION}"
+class SessionHost:
+    """Local session I/O shared by independent drivers. No provider requests or model loop."""
 
     def __init__(self, root: Path = H) -> None:
         self.h = root
@@ -733,7 +541,10 @@ class Agent:
         self.saved_bytes: int = 0           # its size
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
-        self.notes: list[str] = []          # harness notes queued for the next turn
+        self.structured_notes = False
+        self.prompt_facts: dict | None = None
+        self.pending_turn: int | None = None
+        self.notes: list[Any] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
@@ -745,45 +556,23 @@ class Agent:
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
             "session_id": uuid.uuid4().hex, "auth": None,
         }
-        self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
-        self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _request / _abort registration
         self._request: _mlldlive.Request | None = None
         self._live: Any = None                         # the long-running mlld server, started on the first script
         self._live_key: tuple[str, ...] | None = None
-        self._resp: Any = None                         # the open model response, so cancel() can cut it
-        self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
-        self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
-        self.steerable = False                         # set by an interface someone types into (see Responses)
-        self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
-        self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
-        self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
-        self._summary = ""                              # the reasoning summary part being streamed
-        self._compacting = False
-        self._summary_request: Any = None
-        self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
-        self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
-        self._cache_t0 = 0.0
-        self._last_cache_tokens = 0
-        self._keepalive_off = False
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.log_to_stderr = True
-        self.login_hint = "`firmhand login`"          # how the person signs in again where they are (ui: /login)
         try:
             self.user = getpass.getuser()
         except Exception:  # noqa: BLE001
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
-
-    @property
-    def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -800,6 +589,433 @@ class Agent:
                 self.observer(kind, data)
             except Exception:  # noqa: BLE001  (a display problem must never stop the agent)
                 pass
+
+    def _check_cancel(self) -> None:
+        if self._cancel.is_set():
+            raise Cancelled()
+
+    def journal(self, kind: str, **fields: Any) -> None:
+        rec = {"ts": round(now(), 3), "turn": self.pending_turn or self.meta["turn"], "kind": kind, **fields}
+        with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def load_config(self) -> None:
+        p = self.h / "config.json"
+        try:
+            raw = p.read_bytes()
+        except FileNotFoundError:
+            raw = write_json(p, DEFAULT_CONFIG)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("config.json must be a JSON object")
+            if "progress_updates" in data and type(data["progress_updates"]) is not bool:
+                raise ValueError("progress_updates must be true or false")
+        except Exception as exc:  # noqa: BLE001
+            if self.structured_notes:
+                self.notes.append(dict(kind="config", detail=str(exc)))
+            else:
+                self.notes.append(f"[harness] config.json is not valid JSON ({exc}); "
+                                  "the previous settings stay in effect.")
+            return
+        cfg = dict(DEFAULT_CONFIG)
+        cfg.update(data)
+        if not data.get("api_key_env"):
+            # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
+            cfg["api_key_env"] = None
+        self.cfg = cfg
+
+    def load_prompt(self) -> None:
+        p = self.h / "prompt.md"
+        try:
+            raw = p.read_bytes()
+        except FileNotFoundError:
+            raw = b"You are a coding agent.\n"
+            p.write_bytes(raw)
+        if self.structured_notes:
+            self.prompt_facts = dict(text=raw.decode("utf-8"), path=str(self.h / "transcript.json"),
+                                     image=self.provider.image_part, enabled=self.cfg.get("progress_updates") is True)
+            return
+        # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
+        # the API whose format transcript.json is in.
+        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
+                       .replace("{image_part}", self.provider.image_part))
+        if self.cfg.get("progress_updates") is True:
+            self.prompt += _progress.PROMPT
+
+    def repair_tool_pairs(self, pair_calls: Callable) -> int:
+        """Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid."""
+        added = pair_calls(self.items, NO_RESULT)
+        if added:
+            if self.structured_notes:
+                self.notes.append(dict(kind="missing", count=added))
+            else:
+                self.notes.append(f"[harness] {added} tool call(s) had no result because the agent process stopped "
+                                  "before they returned; each got an error result. Re-run them if still needed.")
+            self.journal("tool_result_repair", added=added)
+            self.save_transcript()
+            self.save_meta()
+        return added
+
+    # ---- classifier refusals ------------------------------------------------------------------------------------- #
+    @staticmethod
+    def refusal_details(resp: dict[str, Any]) -> Any:
+        details = resp.get("refusal")
+        output = resp.get("output")
+        if details is None and isinstance(output, list):
+            for item in output:
+                if item.get("type") == "message" and any(
+                        isinstance(part, dict) and part.get("type") == "refusal" for part in item.get("content") or []):
+                    details = {"type": "refusal"}
+                    break
+        return details
+
+    def handle_refusal(self, resp: dict[str, Any]) -> str | None:
+        """A response that a safety classifier stopped ends the turn: none of it is
+        kept in the transcript or run, and the request is not retried or sent to another model. Returns what the
+        person is told, or None when the response is not a refusal."""
+        details = self.refusal_details(resp)
+        if details is None:
+            return None
+        category = details.get("category") if isinstance(details, dict) else None
+        self.journal("refusal", details=details, discarded_blocks=len(resp.get("output") or []))
+        self.trace.note(self._req, "refusal", category=category, discarded_blocks=len(resp.get("output") or []))
+        self.log(f"classifier refusal [{category or 'unknown'}] on {self.cfg['model']}: stopped")
+        return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
+                + "; nothing from that response was kept or run")
+
+    def save_transcript(self, good: bool = True) -> None:
+        if hasattr(self, "provider"):
+            self.items = _images.capture(self)
+        self.meta["transcript_edit_pending"] = self.edited_pending
+        raw = write_json(self.h / "transcript.json", {"items": self.items})
+        self.saved_bytes = len(raw)
+        self.transcript_sha = sha(raw)
+        self.saved_len = len(self.items)
+        self.meta["transcript_sha"] = self.transcript_sha
+        # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
+        if good and not self.edited_pending:
+            shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
+
+    def load_transcript_if_edited(self, when: str = "before the call", *, merge: Callable | None = None,
+                                  raw: bytes | None = None) -> None:
+        """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
+        results, when the edit happened mid-turn through bash) are kept after the edited items."""
+        if raw is None:
+            try:
+                raw = (self.h / "transcript.json").read_bytes()
+            except FileNotFoundError:
+                return
+        if sha(raw) == self.transcript_sha:
+            return
+        tail = self.items[self.saved_len:]
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            items = data["items"] if isinstance(data, dict) else data
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+                raise ValueError("expected {\"items\": [ {...}, ... ]}")
+        except Exception as exc:  # noqa: BLE001
+            if self.structured_notes:
+                self.notes.append(dict(kind="invalid", detail=str(exc)))
+            else:
+                self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); "
+                                  "the previous transcript is used.")
+            self.transcript_sha = sha(raw)
+            return
+        before = self.saved_len
+        old = self.items[:before]
+        # Consecutive edits use the previous estimate until the next provider request.
+        t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
+        if merge:
+            items, plan = merge(old, items, tail, t0, when)
+            merged = plan["items"]
+            t1, i0, i1 = plan["estimate"], plan["images_before"], plan["images_after"]
+            viewed = [image_size(data) for data in plan["viewed"]] if plan["viewed"] else None
+        else:
+            merged = items + tail
+            t1, i0, i1 = estimate_tokens(t0, old, items)
+            viewed = viewed_images(old, items) if when != "between turns" else None
+        self.trace.edit(self.meta["turn"], when, old, items)
+        self.items = merged
+        self.transcript_sha = sha(raw)
+        self.edited_pending = True
+        self.meta["transcript_edits"] += 1
+        if self.structured_notes:
+            self.notes.append(dict(kind="edit", before=before, after=len(items), tail=len(tail)))
+        else:
+            kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
+            self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
+        self.context_est = t1
+        self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
+                     bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
+                     images_before=i0, images_after=i1, viewed=viewed)
+        self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
+                     bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
+                     images_after=i1, viewed=viewed)
+
+    def save_meta(self) -> None:
+        self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
+        write_json(self.state_dir / "meta.json", self.meta)
+
+    def load_state(self) -> bool:
+        """Resume after a restart. Returns True when a previous state existed."""
+        meta = read_json(self.state_dir / "meta.json", None)
+        if not meta:
+            return False
+        self.meta.update(meta)
+        self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        p = self.h / "transcript.json"
+        self.restore_transcript(p.read_bytes() if p.exists() else None)
+        return True
+
+    def restore_transcript(self, raw: bytes | None) -> None:
+        if raw is not None:
+            try:
+                self.items = json.loads(raw.decode("utf-8"))["items"]
+                self.transcript_sha = sha(raw)
+            except Exception:  # noqa: BLE001
+                good = self.state_dir / "transcript.last_good.json"
+                self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
+                self.transcript_sha = ""
+            self.saved_len = len(self.items)
+
+    def out_path(self, k: int) -> Path:
+        return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
+
+    def execute_script(self, args: dict[str, Any], k: int, dispatch: Callable,
+                       render: Callable | None = None, *, seconds: int | None = None,
+                       blocked: Callable | None = None) -> str | dict[str, Any]:
+        gate = self.tools_gate
+        while gate is not None and not gate.wait(0.2):   # no script before the snapshot it could be undone to
+            self._check_cancel()
+        cmd = str(args.get("source") or "")
+        if seconds is not None:
+            if type(seconds) is not int or not 1 <= seconds <= 86400:
+                raise ValueError("Invalid workspace timeout")
+            timeout = seconds
+        else:
+            raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
+                self.cfg.get("bash_timeout_s") or 120)
+            try:
+                timeout = int(float(raw_timeout))
+            except (TypeError, ValueError):
+                return (f"{TOOL}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
+                        "the script was not run")
+            if timeout < 1 or timeout > 86400:
+                return (f"{TOOL}: timeout_s must be between 1 and 86400 seconds, got {timeout}; "
+                        "the script was not run")
+        cwd = self.cfg.get("workdir") or "/app"
+        Path(cwd).mkdir(parents=True, exist_ok=True)
+        outfile = self.out_path(k)
+        srcfile = outfile.with_suffix(".mld")
+        srcfile.write_text(cmd, encoding="utf-8")
+        env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
+        env["FIRMHAND_SESSION"] = str(self.h)
+        if self.pre_bash_hook:
+            reason = self.pre_bash_hook(cmd)
+            if reason:
+                return blocked(reason) if blocked else f"{TOOL}: blocked by hook: {reason}"
+        t1 = now()
+        live = self._live_server(cwd, env)
+        with open(outfile, "wb") as f:
+            f.write(f"$ {cmd}\n".encode())
+            f.flush()
+
+            def write(text: str) -> None:
+                f.write(text.encode("utf-8"))
+                f.flush()
+
+            res = dispatch(live, args, cmd, timeout, write)
+            killed = res["status"] == "timeout"
+            rc = 0 if res["status"] == "ok" else 1
+            if res["status"] == "error" and res.get("error"):
+                err = res["error"]
+                write(f"mlld: {err.get('code')}: {err.get('message')}\n")
+            elif res["status"] == "gone" and not self._cancel.is_set():
+                write(f"mlld: server exited during this script; check that {live.argv[0]} supports "
+                      f"'serve live --stdio'. See {live.stderr_path}. The next script starts a new server.\n")
+            security = res.get("security") or {}
+        self._check_cancel()                   # a stopped turn does not show its output to the model
+        dur = now() - t1
+        if self.post_bash_hook and res["status"] != "denied":
+            try:
+                self.post_bash_hook(cmd, rc, dur)
+            except Exception:  # noqa: BLE001
+                pass
+        size = outfile.stat().st_size
+        with open(outfile, "rb") as f:
+            if size <= 4_000_000:
+                raw = f.read()
+            else:
+                omitted = f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n"
+                raw = f.read(2_000_000) + omitted.encode()
+                f.seek(size - 2_000_000)
+                raw += f.read()
+        text = raw.decode("utf-8", errors="replace")
+        prefix = f"$ {cmd}\n"
+        text = text[len(prefix):] if text.startswith(prefix) else text
+        self.meta["bash_calls"] += 1
+        self._command_failures = res.get("command_failures", [])
+        self.journal("tool_result", tool=TOOL, exit_code=rc, killed=killed, duration_s=round(dur, 1),
+                     command_failures=self._command_failures,
+                     chars=len(text), output=str(outfile), security=security, denials=res["denials"])
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        if render:
+            return render(text, limit, str(outfile), rc, f"{dur:.1f}", timeout if killed else None, security)
+        shown = truncate_middle(text, limit, str(outfile))
+        flags = [name for name in ("untrusted", "influenced", "secret") if security.get(name)]
+        labels = f", labels {' '.join(security.get('labels') or [])}" if security.get("labels") else ""
+        marks = f", {' '.join(flags)}" if flags else ""
+        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s{marks}{labels}]"
+        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+
+    def _cache_keepalive(self) -> Callable[[threading.Event, float], None] | None:
+        return None
+
+    def process_script(self, live: _mlldlive.LiveMlld, cmd: str, timeout: int, write: Callable[[str], None],
+                       **options: Any) -> dict[str, Any]:
+        on_wait = self._cache_keepalive()
+        with self._cancel_lock:
+            self._check_cancel()
+            # The virtual path anchors relative loads in the workdir, not the session log directory.
+            path = str(Path(live.cwd) / "firmhand-script.mld")
+            self._request = live.request("process", script=cmd, filePath=path, **options)
+        try:
+            return self._request.run(timeout, write, on_wait=on_wait)
+        finally:
+            with self._cancel_lock:
+                self._request = None
+
+    def close(self) -> None:
+        if self._live is not None:
+            self._live.close()
+
+    def _live_server(self, cwd: str, env: dict[str, str]) -> Any:
+        """The mlld server for this workdir and settings, started again when either changed."""
+        binary = self.cfg.get("mlld_bin") or "mlld"
+        if os.path.dirname(binary):
+            mlld = os.path.abspath(os.path.join(cwd, binary))
+        else:
+            found = shutil.which(binary)
+            if not found:
+                raise FileNotFoundError(f"{binary} not found on PATH; install mlld or set mlld_bin")
+            mlld = os.path.abspath(found)
+        box = str(self.cfg.get("mlld_box") or "off")
+        env = dict(env, MLLD_BOX=box, FIRMHAND_MLLD_BIN=mlld)
+        key = (mlld, cwd, box)
+        if self._live is not None and (self._live_key != key or self._live.env != env):
+            self._live.close()
+            self._live = None
+        if self._live is None:
+            # A script's PATH can differ from ours. Keep howto on the server's installation.
+            self._live = _mlldlive.LiveMlld([mlld, "serve", "live", "--stdio"], cwd, env,
+                                            str(self.out_dir / "mlld-server.stderr.log"))
+            self._live_key = key
+        return self._live
+
+    @contextlib.contextmanager
+    def _session_lock(self) -> Iterator[None]:
+        """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
+        if fcntl is None:
+            try:
+                yield
+            finally:
+                if self._live is not None:
+                    self._live.end_turn()
+            return
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.state_dir / "session.lock", "a+") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SessionBusy(f"session {self.h.name} is already running in another Firmhand process") from None
+            try:
+                yield
+            finally:
+                if self._live is not None:
+                    self._live.end_turn()
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    def status_line(self) -> str:
+        m = self.meta
+        cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
+        window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+        used = m["last_context_tokens"]
+        if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:
+            used = self.context_est
+        return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
+                f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
+                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+
+    def finish(self, status: str, summary: str) -> None:
+        self.meta["status"] = status
+        self.meta["finish_summary"] = summary
+        (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
+        self.journal("finish", status=status, summary=summary[:2000])
+        self.save_transcript()
+        self.save_meta()
+        cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
+        self.log(f"finished: {status} after {self.meta['turn']} turns, {cost}")
+
+    def prepare(self) -> None:
+        self.state_loaded = True
+        previous = getattr(self, "provider", None)
+        if hasattr(previous, "close"):
+            previous.close()
+        self.provider = _providers.get(self.cfg.get("provider"))
+        self.load_prompt()
+        self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
+
+    def run_task(self, start: Callable[[], bool], turn: Callable[[], tuple[str, str]],
+                 *, seed_task: bool = True) -> int:
+        with contextlib.closing(self), self._session_lock():
+            resumed = start()
+            if not resumed:
+                if seed_task:
+                    tf = self.h / "task.md"
+                    task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
+                    self.items = [self.provider.user([{"type": "input_text", "text": task}])]
+                    self.save_transcript()
+                self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
+                         f"api={self.cfg['api_base']}")
+            else:
+                self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
+            status, summary = turn()
+            self.finish(status, summary)
+            return 1 if status in ("error", "stopped_usage_limit") else 0
+
+
+class PendingMessage(NamedTuple):
+    text: str
+    images: list[dict[str, Any]]
+    queue_id: str | None
+
+
+class StreamHost(SessionHost):
+    # Session metadata can retain an older version after an upgrade.
+    user_agent = f"firmhand/{VERSION}"
+
+    def __init__(self, root: Path = H) -> None:
+        super().__init__(root)
+        self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
+        self._pending_summaries: list[str] = []
+        self._resp: Any = None                         # the open model response, so cancel() can cut it
+        self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
+        self._steer: Any = None                        # while a steerable call runs: sends a message into it
+        self.steerable = False                         # set by an interface someone types into (see Responses)
+        self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
+        self._inbox: list[PendingMessage] = []
+        self._inbox_lock = threading.Lock()
+        self._summary = ""                              # the reasoning summary part being streamed
+        self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
+        self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
+        self._cache_t0 = 0.0
+        self._keepalive_off = False
+        self.login_hint = "`firmhand login`"          # how the person signs in again where they are (ui: /login)
+
+    @property
+    def tools(self) -> list[dict[str, Any]]:
+        return tool_specs(self.user)
 
     # ---- control from another thread (interactive UI) ------------------------------------------------------------ #
     def reset_cancel(self) -> None:
@@ -837,51 +1053,53 @@ class Agent:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _check_cancel(self) -> None:
-        if self._cancel.is_set():
-            raise Cancelled()
-
     def _sleep(self, seconds: float) -> None:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
-    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
-        """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
+    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None, *,
+                      queue_id: str | None = None) -> None:
+        """Keep each attachment and its local receipt together, including across WebSocket acknowledgements."""
+        message = PendingMessage(text, list(images or []), queue_id)
         with self._inbox_lock:
-            self._inbox.append((text, list(images or [])))
-            # Do not let a later text steer overtake an image waiting for the next call.
-            steer = self._steer if not any(parts for _, parts in self._inbox) else None
+            kind = "images" if message.images else "behind" if any(row.images for row in self._inbox) else "text"
+            self._inbox.append(message)
+            steer = self._steer if self.steering_rules["live"][kind] else None
         if steer is not None:
-            steer(text)
+            steer(message)
 
-    def steered(self, texts: list[str]) -> None:
-        """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
+    def steered(self, accepted: list[PendingMessage]) -> None:
+        # The service can decline one steer and accept an identical one. Preserve the exact local receipt.
         with self._inbox_lock:
-            for text in texts:
-                if (text, []) in self._inbox:
-                    self._inbox.remove((text, []))
-        for text in texts:
-            self.journal("user", text=text, queued=True, steered=True)
-            self.observe("delivered", text=text, steered=True)
+            for message in accepted:
+                for i, row in enumerate(self._inbox):
+                    if row is message:
+                        del self._inbox[i]
+                        break
+        for message in accepted:
+            self.journal("user", text=message.text, queued=True, steered=True)
+            self.observe("delivered", text=message.text, steered=True, queue_id=message.queue_id)
 
-    def unqueue(self, text: str) -> bool:
-        """Take back the latest matching message, unless the live transport may already have it."""
+    def unqueue(self, text: str, queue_id: str | None = None) -> bool:
+        """Do not withdraw a message the live transport may already have."""
         with self._inbox_lock:
             for i in range(len(self._inbox) - 1, -1, -1):
-                queued, images = self._inbox[i]
-                if queued == text:
-                    if self._steer is not None and not images:
+                row = self._inbox[i]
+                if row.text == text and (queue_id is None or row.queue_id == queue_id):
+                    if self._steer is not None and not row.images:
                         return False
                     del self._inbox[i]
                     return True
             return False
 
-    def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
-        """Take queued messages with their image parts, in delivery order."""
+    def take_queued(self, limit: int | None = None) -> list[PendingMessage]:
         with self._inbox_lock:
             taken = self._inbox[:limit]
             del self._inbox[:limit]
             return taken
+
+    def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
+        return [(row.text, row.images) for row in self.take_queued(limit)]
 
     def take_inbox(self) -> list[str]:
         """The terminal interface's text-only inbox."""
@@ -889,8 +1107,6 @@ class Agent:
 
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         self._check_cancel()
-        if self._compacting:
-            return
         if kind == "response.reasoning_summary_text.delta":
             self._summary += str(data.get("delta") or "")
         elif kind == "response.reasoning_summary_part.done" and self._summary:
@@ -902,77 +1118,6 @@ class Agent:
             self.stream_listener(kind, data)
         self.observe("stream", event=kind, data=data)
 
-    def journal(self, kind: str, **fields: Any) -> None:
-        rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
-        with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-    def load_config(self) -> None:
-        p = self.h / "config.json"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
-            raw = write_json(p, DEFAULT_CONFIG)
-        try:
-            data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("config.json must be a JSON object")
-            _compaction.validate(data.get("compaction"))
-            if "progress_updates" in data and type(data["progress_updates"]) is not bool:
-                raise ValueError("progress_updates must be true or false")
-        except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
-            return
-        cfg = dict(DEFAULT_CONFIG)
-        cfg.update(data)
-        if not data.get("api_key_env"):
-            # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
-            cfg["api_key_env"] = None
-        self.cfg = cfg
-
-    def load_prompt(self) -> None:
-        p = self.h / "prompt.md"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
-            raw = b"You are a coding agent.\n"
-            p.write_bytes(raw)
-        # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
-        # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
-                       .replace("{image_part}", self.provider.image_part))
-        if self.cfg.get("progress_updates") is True:
-            self.prompt += _progress.PROMPT
-
-    def switch_api(self, model: str, provider: str, **settings: Any) -> None:
-        """Interactive, between turns: move the session to another API (a /model pick of a model that another API
-        serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
-        reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
-        self.load_transcript_if_edited(when="between turns")
-        old = self.provider.name
-        items = _providers.convert(_images.capture(self), old, provider)
-        if items is None:
-            raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
-        before, previous = len(self.items), self.cfg.get("model")
-        self.items = items
-        self.cfg.update(model=model, provider=provider, **settings)
-        if hasattr(self.provider, "close"):
-            self.provider.close()
-        self.provider = _providers.get(provider)
-        self.load_prompt()                               # the image note names the new format
-        self.request_ends = []
-        self._last_wire, self._keepalive_off = None, False
-        self.edited_pending = False
-        if before:
-            self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
-                              f"{self.h / 'transcript.json'} was converted to the "
-                              f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
-                              f"not be carried over.")
-            self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
-                         items_after=len(items))
-            self.save_transcript()
-            self.save_meta()
-
     def append_note(self, text: str) -> None:
         """A harness note to the model: a developer message, on Claude a mid-conversation system message where the
         model takes one (else user text), on Chat Completions user text."""
@@ -982,95 +1127,6 @@ class Agent:
         if self.notes:
             self.append_note("\n".join(self.notes))
             self.notes = []
-
-    def repair_tool_pairs(self) -> int:
-        """Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid."""
-        added = self.provider.pair_calls(self.items, NO_RESULT)
-        if added:
-            self.notes.append(f"[harness] {added} tool call(s) had no result because the agent process stopped "
-                              "before they returned; each got an error result. Re-run them if still needed.")
-            self.journal("tool_result_repair", added=added)
-            self.save_transcript()
-            self.save_meta()
-        return added
-
-    # ---- classifier refusals ------------------------------------------------------------------------------------- #
-    def handle_refusal(self, resp: dict[str, Any]) -> str | None:
-        """A response that a safety classifier stopped ends the turn: none of it is
-        kept in the transcript or run, and the request is not retried or sent to another model. Returns what the
-        person is told, or None when the response is not a refusal."""
-        details = resp.get("refusal")
-        output = resp.get("output")
-        if details is None and isinstance(output, list):
-            for item in output:
-                if item.get("type") == "message" and any(
-                        part.get("type") == "refusal" for part in item.get("content") or []):
-                    details = {"type": "refusal"}
-                    break
-        if details is None:
-            return None
-        category = details.get("category") if isinstance(details, dict) else None
-        self.journal("refusal", details=details, discarded_blocks=len(resp.get("output") or []))
-        self.trace.note(self._req, "refusal", category=category, discarded_blocks=len(resp.get("output") or []))
-        self.log(f"classifier refusal [{category or 'unknown'}] on {self.cfg['model']}: stopped")
-        return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
-                + "; nothing from that response was kept or run")
-
-    def save_transcript(self, good: bool = True) -> None:
-        if hasattr(self, "provider"):
-            self.items = _images.capture(self)
-        self.meta["transcript_edit_pending"] = self.edited_pending
-        raw = write_json(self.h / "transcript.json", {"items": self.items})
-        self.saved_bytes = len(raw)
-        self.transcript_sha = sha(raw)
-        self.saved_len = len(self.items)
-        self.meta["transcript_sha"] = self.transcript_sha
-        # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
-        if good and not self.edited_pending:
-            shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
-
-    def load_transcript_if_edited(self, when: str = "before the call") -> None:
-        """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
-        results, when the edit happened mid-turn through bash) are kept after the edited items."""
-        p = self.h / "transcript.json"
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
-            return
-        if sha(raw) == self.transcript_sha:
-            return
-        tail = self.items[self.saved_len:]
-        try:
-            data = json.loads(raw.decode("utf-8"))
-            items = data["items"] if isinstance(data, dict) else data
-            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
-                raise ValueError("expected {\"items\": [ {...}, ... ]}")
-        except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
-            self.transcript_sha = sha(raw)
-            return
-        before = self.saved_len
-        old = self.items[:before]
-        self.trace.edit(self.meta["turn"], when, old, items)
-        self.items = items + tail
-        self.transcript_sha = sha(raw)
-        self.edited_pending = True
-        self.meta["transcript_edits"] += 1
-        kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
-        self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
-        # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
-        # two edits come before the next request), and an estimate of the edited context until the next request
-        t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
-        t1, i0, i1 = estimate_tokens(t0, old, items)
-        self.context_est = t1
-        # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
-        viewed = viewed_images(old, items) if when != "between turns" else None
-        self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
-                     bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
-                     images_before=i0, images_after=i1, viewed=viewed)
-        self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
-                     bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
-                     images_after=i1, viewed=viewed)
 
     def sync(self) -> bool:
         """Between turns: take up what another Firmhand process did with this session since this one last saved it
@@ -1087,30 +1143,6 @@ class Agent:
             return False
         self.load_state()
         self.context_est = None
-        return True
-
-    def save_meta(self) -> None:
-        self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-        write_json(self.state_dir / "meta.json", self.meta)
-
-    def load_state(self) -> bool:
-        """Resume after a restart. Returns True when a previous state existed."""
-        meta = read_json(self.state_dir / "meta.json", None)
-        if not meta:
-            return False
-        self.meta.update(meta)
-        self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
-        p = self.h / "transcript.json"
-        if p.exists():
-            raw = p.read_bytes()
-            try:
-                self.items = json.loads(raw.decode("utf-8"))["items"]
-                self.transcript_sha = sha(raw)
-            except Exception:  # noqa: BLE001
-                good = self.state_dir / "transcript.last_good.json"
-                self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
-                self.transcript_sha = ""
-            self.saved_len = len(self.items)
         return True
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
@@ -1134,12 +1166,7 @@ class Agent:
         default = DEFAULT_CONFIG[key]
         return min(100, max(0, int(default if value is None else value)))
 
-    def _backoff(self, wait: float, reason: str, attempt: int, status: int | None = None, detail: str = "",
-                 *, layer: str = "stream", max_retries: int | None = None) -> bool:
-        # An explicitly configured legacy budget remains an additional cap on waits, not a request deadline.
-        budget = self.cfg.get("retry_budget_s")
-        if budget is not None and self._retry_waited + wait > float(budget):
-            return False
+    def wait_retry(self, wait, reason, attempt, status, detail, *, layer, max_retries):
         self.log(f"model call failed ({reason}); retrying in {wait:g}s ({layer} retry {attempt + 1})")
         self.observe("retry", reason=reason, status=status, wait_s=wait, attempt=attempt + 1,
                      detail=detail[:2000], layer=layer, max_retries=max_retries,
@@ -1149,7 +1176,6 @@ class Agent:
         if status == 429 or (status is not None and status >= 500):
             self.meta["throttle_waits"] += 1
             self.meta["throttle_wait_s"] += wait
-        return True
 
     def fallback_http(self, detail: str) -> None:
         self._ws_off = True
@@ -1158,13 +1184,19 @@ class Agent:
         self.observe("transport_fallback", message=message, detail=detail[:2000])
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
-        t1 = now()
-        self._req, self._summary = None, ""
-        self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
         try:
-            out = self.provider.send(self._summary_request or self, token, kind)
+            return self._receive_once(lambda: self.provider.send(self, token, kind))
+        except _providers.RequestConfigError as exc:
+            raise ModelError(0, str(exc)) from None
+
+    def _receive_once(self, receive: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        t1 = now()
+        self._req, self._summary = None, ""
+        self._pending_summaries = []
+        try:
+            out = receive()
         except BaseException as exc:
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
@@ -1178,40 +1210,6 @@ class Agent:
             self.journal("reasoning", text=summary)
         self._pending_summaries = []
         return out
-
-    def _send_request(self, token: str | None, kind: str) -> dict[str, Any]:
-        limit = self._retry_limit("request_max_retries")
-        for attempt in range(limit + 1):
-            self._check_cancel()
-            try:
-                return self._send_once(token, kind)
-            except _providers.HTTPStatusError as exc:
-                err = ModelError(exc.status, exc.body)
-                # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
-                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or _compaction.overflow(err) or attempt == limit:
-                    raise
-                wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
-                if not self._backoff(wait, f"HTTP {exc.status}", attempt, exc.status, error_detail(exc.body),
-                                     layer="request", max_retries=limit):
-                    raise self._gave_up(err) from None
-            except NETWORK_ERRORS as exc:
-                self._check_cancel()
-                if not network_error(exc):
-                    raise
-                cause = getattr(exc, "reason", exc)
-                if isinstance(cause, ssl.SSLCertVerificationError):
-                    raise ModelError(0, _connection_problem(exc)) from None
-                if self._response_started:
-                    raise StreamInterrupted(_connection_problem(exc)) from None
-                local = refused_here(exc, self.cfg.get("api_base"))
-                if local and attempt >= LOCAL_REFUSED_TRIES - 1:
-                    raise self._gave_up(exc, local=True) from None
-                if attempt == limit:
-                    raise
-                if not self._backoff(retry_delay(attempt), _connection_problem(exc), attempt,
-                                     layer="request", max_retries=min(limit, 2) if local else limit):
-                    raise self._gave_up(exc) from None
-        raise AssertionError("request retry loop exhausted")
 
     def _gave_up(self, last: Exception | None, local: bool = False) -> ModelError:
         waited = f"after retrying for {self._retry_waited:.0f}s"
@@ -1271,555 +1269,66 @@ class Agent:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
 
-    def call_model(self) -> dict[str, Any]:
-        force_refresh = refreshed = False
-        unreadable = retries = connection_retries = 0
-        limit = self._retry_limit("stream_max_retries")
-        self._retry_waited = 0.0
-        last: Exception | None = None
-        while True:
-            self._check_cancel()
-            retry_after, status, detail = None, None, ""
-            try:
-                token, kind = self.credentials(force_refresh)
-            except _auth.NeedLogin:
-                raise
-            except _auth.AuthError as exc:
-                self._check_cancel()
-                if retries >= limit or not self._backoff(retry_delay(retries), f"sign-in refresh: {exc}", retries,
-                                                         max_retries=limit):
-                    raise self._gave_up(exc) from None
-                retries += 1
-                continue
-            force_refresh = False
-            self.meta["auth"] = kind
-            try:
-                return self._send_request(token, kind)
-            except json.JSONDecodeError as exc:
-                self._check_cancel()
-                unreadable += 1
-                last = ModelError(200, f"the API returned a response that could not be parsed ({exc})")
-                if unreadable > 1:
-                    raise last from None
-                reason, status = "the response could not be read", 200
-            except _providers.HTTPStatusError as exc:
-                self._check_cancel()
-                last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
-                    refreshed = force_refresh = True
-                    continue
-                if last.code in NON_RETRYABLE_CODES:
-                    raise last from None
-                # HTTP 5xx has already used its request retries. Only server advice permits another batch.
-                rate_limit = last.code in ("rate_limit_exceeded", "rate_limit_error")
-                if not (exc.status in (408, 409) or (exc.status == 429 and rate_limit)
-                        or (exc.status == 429 or exc.status >= 500) and exc.retry_after is not None):
-                    raise self._gave_up(last) from None
-                retry_after, status = exc.retry_after, exc.status
-                reason, detail = f"HTTP {status}", error_detail(exc.body)
-            except StreamFailure as exc:
-                self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
-                        or (self.edited_pending and last.rejects_transcript_edit())):
-                    raise last from None
-                retry_after = exc.retry_after
-                if exc.code in ("server_overloaded", "policy_capacity_unavailable") and retry_after is None:
-                    raise last from None
-                status, reason, detail = last.status, f"the stream failed ({exc.code})", error_detail(exc.body)
-            except StreamInterrupted as exc:
-                self._check_cancel()
-                last, reason = exc, _connection_problem(exc)
-                detail = str(exc)
-            except Cancelled:
-                raise
-            except NETWORK_ERRORS as exc:
-                self._check_cancel()
-                last, reason = exc, _connection_problem(exc)
-                if refused_here(exc, self.cfg.get("api_base")):
-                    raise self._gave_up(exc, local=True) from None
-                if not network_error(exc):
-                    raise
-                # Timeouts have a bounded stream budget; a lost network can recover without a new user turn.
-                if connection_failure(exc) and self.cfg.get("unbounded_connection_retries", True):
-                    wait = min(CONNECTION_RETRY_DELAY_S * 2 ** min(connection_retries, 4), 60.0)
-                    if not self._backoff(wait, reason, connection_retries, detail=reason, layer="connection"):
-                        break
-                    connection_retries += 1
-                    continue
-            except Exception:
-                self._check_cancel()
-                raise
-            self._check_cancel()
-            if retries >= limit:
-                if getattr(self, "_last_transport", None) == "websocket" and not getattr(self, "_ws_off", False):
-                    if retry_after is not None:
-                        if not self._backoff(retry_after, reason, retries, status, detail, max_retries=limit):
-                            break
-                    self.fallback_http(detail or reason)
-                    retries = 0
-                    continue
-                break
-            wait = retry_after if retry_after is not None else retry_delay(retries)
-            if not self._backoff(wait, reason, retries, status, detail, max_retries=limit):
-                break
-            retries += 1
-        raise self._gave_up(last)
-
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
-        self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
+        self._req = self.trace.request(body, key, self.pending_turn or self.meta["turn"], cache_points)
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
 
-    def _rates(self, inp: int) -> dict[str, Any]:
+    def pricing(self) -> dict[str, Any]:
         model = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {}
-        return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+        return self.cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {}
 
-    def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
-        u = resp.get("usage") or {}
+    @staticmethod
+    def token_counts(u: dict[str, Any]) -> dict[str, int]:
         inp = int(u.get("input_tokens") or 0)
         cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
         written = int(((u.get("input_tokens_details") or {}).get("cache_write_tokens")) or 0)
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
-        priced = str(self.cfg.get("model"))
-        rate = self._rates(inp)
-        m = self.meta
-        reported_cost = u.get("cost_usd")
-        if rate:
-            plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
-            cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
-                    + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
-            has_cost = True
-        elif isinstance(reported_cost, (int, float)):
-            cost = float(reported_cost)
-            has_cost = True
-        else:
-            cost = 0.0
-            has_cost = False
-            m["cost_known"] = False
-        m["input_tokens"] += inp
-        m["cached_tokens"] += cached
-        m["cache_write_tokens"] = m.get("cache_write_tokens", 0) + written
-        m["output_tokens"] += out
-        m["reasoning_tokens"] += reasoning
-        m["cost_usd"] = round(m["cost_usd"] + cost, 6)
-        if keepalive:
-            # Even a partial rewrite can cost more than many reads. Don't pay for another one.
-            hit = cached >= self._last_cache_tokens and not written and not out
-            if not hit:
-                self._last_wire = None
-            m["cache_keepalives"] = m.get("cache_keepalives", 0) + 1
-            m["cache_keepalive_cost_usd"] = round(m.get("cache_keepalive_cost_usd", 0.0) + cost, 6)
-            self.journal("cache_keepalive", ok=True, hit=hit, input_tokens=inp, cached_tokens=cached,
-                         cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None)
-            return
-        m["model_calls"] += 1
-        context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
-        m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
-        self.context_est = None
-        m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
-        self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
-                     **({"purpose": "compaction"} if self._compacting else {}),
-                     status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
-                     cache_write_tokens=written,
-                     output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
-                     latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+        return dict(input_tokens=inp, cached_tokens=cached, cache_write_tokens=written,
+                    output_tokens=out, reasoning_tokens=reasoning)
 
-    def compaction_event(self, kind: str, **fields: Any) -> None:
-        self.journal(kind, **fields)
-        self.observe(kind, **fields)
-
-    def compact_context(self, *, force: bool = False) -> bool:
-        opts = _compaction.settings(self.cfg)
-        before = _compaction.context_tokens(self)
-        # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
-        # model that keeps its own context short never gets there. The person's start point is for opting in.
-        limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
-        if not force and (limit is None or before <= limit):
-            return False
-        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
-        if prepared is None:
-            return False
-        self._check_cancel()
-        original, original_cfg = self.items, self.cfg
-        last_context, context_est = self.meta["last_context_tokens"], self.context_est
-        original_sha = self.transcript_sha
-        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
-        self.observe("compaction_start", tokens_before=before, reason=reason)
-        summary = ""
-        try:
-            self._compacting = True
-            request = self._summary_request = _compaction.SummaryRequest(self)
-            parts = []
-            tasks = [(prepared["history"], prepared["previous"], False)]
-            if prepared["prefix"]:
-                tasks.append((prepared["prefix"], "", True))
-            for messages, previous, split in tasks:
-                if not messages and not previous:
-                    continue
-                content = _compaction.prompt(messages, self.provider, previous, split)
-                request.items = [self.provider.user([{"type": "input_text", "text": content}])]
-                cap = int(original_cfg.get("max_output_tokens") or 16384)
-                window = original_cfg.get("context_window")
-                if window:
-                    cap = min(cap, int(window) - _compaction.estimate(request.items)
-                              - _compaction.estimate(request.prompt) - 1024)
-                if cap < 256:
-                    raise ValueError("not enough context space to generate a summary")
-                extra = dict(original_cfg.get("request_extra") or {})
-                for key in ("tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system",
-                            "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
-                            "response_format", "text"):
-                    extra.pop(key, None)
-                request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
-                               "parallel_tool_calls": True, "request_extra": extra}
-                resp = self.call_model()
-                self.account(resp)
-                self.meta["last_context_tokens"], self.context_est = last_context, context_est
-                _, calls, reply = self.provider.digest(resp, False)
-                if (resp.get("status") != "completed" or calls or not reply.strip()
-                        or resp.get("refusal") or resp.get("stop_reason") == "refusal"
-                        or any(p.get("type") == "refusal" for item in resp.get("output") or []
-                               if isinstance(item, dict) for p in item.get("content") or []
-                               if isinstance(p, dict))):
-                    raise ValueError("the summary was empty, incomplete, refused, or contained tool calls")
-                parts.append(("## Current Task (Early Messages)\n" if split else "") + reply.strip())
-            summary = "\n\n".join(parts)
-        except Cancelled:
-            raise
-        except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
-            # Keep the error out of model context; the person's original history remains authoritative.
-            error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
-            self.compaction_event("compaction_failed", error=error)
-            return False
-        finally:
-            self._compacting = False
-            self._summary_request = None
-            self.meta["last_context_tokens"], self.context_est = last_context, context_est
-            self.save_meta()
-        self._check_cancel()
-        replacement = [self.provider.user([{"type": "input_text", "text":
-                                           _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
-        if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
-            self.compaction_event("compaction_failed", error="the summary would not reduce the context")
-            return False
-        # A concurrent transcript edit must win over the summary of the old version.
-        self.load_transcript_if_edited()
-        if self.transcript_sha != original_sha:
-            self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
-            return False
-        archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
-        write_json(archive, {"items": original})
-        self.trace.edit(self.meta["turn"], "compaction", original, replacement)
-        self.items = replacement
-        self.request_ends = []
-        self.meta.pop("compaction_usage", None)
-        self.context_est = _compaction.context_tokens(self)
-        self.edited_pending = True
-        self.save_transcript()
-        self.save_meta()
-        self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
-                              old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
-        return True
-
-    # ---- tools ------------------------------------------------------------------------------------------------------ #
-    def out_path(self, k: int) -> Path:
-        return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
-
-    def tool_mlld(self, args: dict[str, Any], k: int) -> str:
-        gate = self.tools_gate
-        while gate is not None and not gate.wait(0.2):   # no script before the snapshot it could be undone to
-            self._check_cancel()
-        cmd = str(args.get("source") or "")
-        raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
-            self.cfg.get("bash_timeout_s") or 120)
-        try:
-            timeout = int(float(raw_timeout))
-        except (TypeError, ValueError):
-            return f"{TOOL}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the script was not run"
-        if timeout < 1 or timeout > 86400:
-            return f"{TOOL}: timeout_s must be between 1 and 86400 seconds, got {timeout}; the script was not run"
-        cwd = self.cfg.get("workdir") or "/app"
-        Path(cwd).mkdir(parents=True, exist_ok=True)
-        outfile = self.out_path(k)
-        srcfile = outfile.with_suffix(".mld")
-        srcfile.write_text(cmd, encoding="utf-8")
-        env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
-        env["FIRMHAND_SESSION"] = str(self.h)
-        if self.pre_bash_hook:
-            blocked = self.pre_bash_hook(cmd)
-            if blocked:
-                return f"{TOOL}: blocked by hook: {blocked}"
-        t1 = now()
-        live = self._live_server(cwd, env)
-        with open(outfile, "wb") as f:
-            f.write(f"$ {cmd}\n".encode())
-            f.flush()
-
-            def write(text: str) -> None:
-                f.write(text.encode("utf-8"))
-                f.flush()
-
-            res = self._run_mlld(live, args, cmd, timeout, write)
-            killed = res["status"] == "timeout"
-            rc = 0 if res["status"] == "ok" else 1
-            if res["status"] == "error" and res.get("error"):
-                err = res["error"]
-                write(f"mlld: {err.get('code')}: {err.get('message')}\n")
-            elif res["status"] == "gone" and not self._cancel.is_set():
-                write(f"mlld: server exited during this script; check that {live.argv[0]} supports "
-                      f"'serve live --stdio'. See {live.stderr_path}. The next script starts a new server.\n")
-            security = res.get("security") or {}
-        self._check_cancel()                   # a stopped turn does not show its output to the model
-        dur = now() - t1
-        if self.post_bash_hook and res["status"] != "denied":
-            try:
-                self.post_bash_hook(cmd, rc, dur)
-            except Exception:  # noqa: BLE001
-                pass
-        size = outfile.stat().st_size
-        with open(outfile, "rb") as f:
-            if size <= 4_000_000:
-                raw = f.read()
-            else:
-                raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
-                f.seek(size - 2_000_000)
-                raw += f.read()
-        text = raw.decode("utf-8", errors="replace")
-        prefix = f"$ {cmd}\n"
-        text = text[len(prefix):] if text.startswith(prefix) else text
-        self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool=TOOL, exit_code=rc, killed=killed, duration_s=round(dur, 1),
-                     chars=len(text), output=str(outfile), security=security, denials=res["denials"])
-        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
-        flags = [name for name in ("untrusted", "influenced", "secret") if security.get(name)]
-        labels = f", labels {' '.join(security.get('labels') or [])}" if security.get("labels") else ""
-        marks = f", {' '.join(flags)}" if flags else ""
-        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s{marks}{labels}]"
-        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
-
-    def _run_mlld(self, live: _mlldlive.LiveMlld, args: dict[str, Any], cmd: str, timeout: int,
-                  write: Callable[[str], None]) -> dict[str, Any]:
-        self._check_cancel()
-        host = self._mlld_host(live)
-        if host:
-            call_id, check = host.check(args)
-            if check.get("verdict") != "allow":
-                verdict = check.get("verdict")
-                reason = "requires approval" if verdict == "ask" else "denied"
-                write(f"{TOOL}: project policy {reason}; the script was not run\n")
-                denial = {"verdict": verdict, "check": check.get("check")}
-                return {"status": "denied", "denials": [denial]}
-        with self._cancel_lock:
-            self._check_cancel()
-            # The virtual path anchors relative loads in the workdir, not the session log directory.
-            path = str(Path(live.cwd) / "firmhand-script.mld")
-            self._request = live.request("process", script=cmd, filePath=path)
-        try:
-            result = self._request.run(timeout, write, on_wait=self._cache_keepalive())
-        finally:
-            with self._cancel_lock:
-                self._request = None
-        if host and not self._cancel.is_set():
-            # A hard timeout may have ended the connection that owned the check.
-            live.host_session(host.session, host.parent).record(call_id, result)
-        return result
-
-    def _mlld_host(self, live: _mlldlive.LiveMlld) -> _mlldlive.HostSession | None:
-        enabled = self.cfg.get("mlld_host_session")
-        if enabled is None:
-            cwd = Path(live.cwd).resolve()
-            enabled = "mlld_session" in self.meta or "mlld_parent_session" in self.meta or any(
-                (folder / "mlld-config.json").is_file() for folder in (cwd, *cwd.parents))
-        if not isinstance(enabled, bool):
-            raise ValueError("mlld_host_session must be true, false or null")
-        if not enabled:
-            return None
-        if "mlld_session" not in self.meta:
-            self.meta["mlld_session"] = uuid.uuid4().hex
-            self.save_meta()
-        return live.host_session(self.meta["mlld_session"], self.meta.get("mlld_parent_session"))
-
-    def close(self) -> None:
-        if self._live is not None:
-            self._live.close()
-
-    def _live_server(self, cwd: str, env: dict[str, str]) -> Any:
-        """The mlld server for this workdir and settings, started again when either changed."""
-        binary = self.cfg.get("mlld_bin") or "mlld"
-        if os.path.dirname(binary):
-            mlld = os.path.abspath(os.path.join(cwd, binary))
-        else:
-            found = shutil.which(binary)
-            if not found:
-                raise FileNotFoundError(f"{binary} not found on PATH; install mlld or set mlld_bin")
-            mlld = os.path.abspath(found)
-        box = str(self.cfg.get("mlld_box") or "off")
-        env = dict(env, MLLD_BOX=box, FIRMHAND_MLLD_BIN=mlld)
-        key = (mlld, cwd, box)
-        if self._live is not None and (self._live_key != key or self._live.env != env):
-            self._live.close()
-            self._live = None
-        if self._live is None:
-            # A script's PATH can differ from ours. Keep howto on the server's installation.
-            self._live = _mlldlive.LiveMlld([mlld, "serve", "live", "--stdio"], cwd, env,
-                                            str(self.out_dir / "mlld-server.stderr.log"))
-            self._live_key = key
-        return self._live
-
-    def _cache_keepalive(self) -> Callable[[threading.Event, float], None] | None:
-        interval = self.cfg.get("cache_keepalive_s")
-        if not self._last_wire or type(interval) not in (int, float) or not 0 < interval < 300:
-            return None
-        rates = self._rates(self.meta["last_context_tokens"])
-        read = float(rates.get("cached_input") or 0)
-        write = float(rates.get("cache_write", rates.get("input")) or 0)
-        if not 0 < read < write:
-            return None
-        # A refresh is only useful while its cost is less than the write it can save.
-        cap = self.cfg.get("cache_keepalive_max")
-        stop_at = self.meta["cost_usd"] + self._last_cache_tokens * (write - read)
-        budget = self.cfg.get("max_cost_usd")
-        remaining = cap if isinstance(cap, int) else 200
-
-        def tick(done: threading.Event, deadline: float) -> None:
-            nonlocal remaining
-            if not self._last_wire or remaining <= 0 or self._cancel.is_set():
-                return
-            age = time.monotonic() - self._cache_t0
-            if age < interval or age >= 300:  # already expired: refreshing would buy another write
-                return
-            after = self.meta["cost_usd"] + self._last_cache_tokens * read
-            if after >= stop_at or (budget and after > float(budget)):
-                return
-            remaining -= 1
-            try:
-                self._refresh_cache(done, deadline)
-            except Exception as exc:  # noqa: BLE001 -- even failure to start the worker must not abandon the process
-                self._last_wire = None
-                self.log(f"prompt cache keep-alive failed ({exc.__class__.__name__})")
-
-        return tick
-
-    def _refresh_cache(self, done: threading.Event, deadline: float) -> None:
+    def _read_cache(self, done: threading.Event, deadline: float, refresh: Callable) -> tuple | None:
         # Only the command's owner updates the session. A stalled request must never delay killing the process.
-        wire, refresh = self._last_wire, self.provider.keepalive
+        wire = self._last_wire
         usage, status = None, None
 
         def send() -> None:
             nonlocal usage, status
             try:
                 token, _ = self.credentials()
-                if token:
-                    usage = refresh(self, token, wire, tracker)
+                if token and not (done.is_set() or self._cancel.is_set() or time.monotonic() >= deadline):
+                    usage = refresh(token, wire, tracker)
             except Exception as exc:  # noqa: BLE001 -- don't log provider error bodies or fail the command
                 status = getattr(exc, "status_code", None)
 
         self._cache_t0 = time.monotonic()
         with _providers._SocketTracker(self) as tracker:
-            worker = threading.Thread(target=send, daemon=True)
+            # The worker needs the same pinned agent modules as the active turn.
+            worker = threading.Thread(target=contextvars.copy_context().run, args=(send,), daemon=True)
             worker.start()
             try:
                 while worker.is_alive():
                     left = deadline - time.monotonic()
                     if left <= 0 or self._cancel.is_set() or done.is_set():
-                        self._last_wire = None
                         return
                     worker.join(min(left, 0.05))
             finally:
                 tracker.abort()
-        if usage is None:
-            self._last_wire = None
-            self._keepalive_off = status in (400, 404, 422)
-            self.journal("cache_keepalive", ok=False, status=status)
-            return
-        self.account({"usage": usage}, keepalive=True)
-
-    @contextlib.contextmanager
-    def _session_lock(self) -> Iterator[None]:
-        """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
-        if fcntl is None:
-            try:
-                yield
-            finally:
-                if self._live is not None:
-                    self._live.end_turn()
-            return
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.state_dir / "session.lock", "a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise SessionBusy(f"session {self.h.name} is already running in another Firmhand process") from None
-            try:
-                yield
-            finally:
-                if self._live is not None:
-                    self._live.end_turn()
-                fcntl.flock(f, fcntl.LOCK_UN)
-
-    # ---- loop ----------------------------------------------------------------------------------------------------------- #
-    def status_line(self) -> str:
-        m = self.meta
-        cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
-        window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-        used = m["last_context_tokens"]
-        if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:
-            used = self.context_est
-        return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
-                f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
-
-    def finish(self, status: str, summary: str) -> None:
-        self.meta["status"] = status
-        self.meta["finish_summary"] = summary
-        (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
-        self.journal("finish", status=status, summary=summary[:2000])
-        self.save_transcript()
-        self.save_meta()
-        cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
-        self.log(f"finished: {status} after {self.meta['turn']} turns, {cost}")
+        return usage, status
 
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
         resumed = self.load_state()
-        self.state_loaded = True
         self.load_config()
-        previous = getattr(self, "provider", None)
-        if hasattr(previous, "close"):
-            previous.close()
-        self.provider = _providers.get(self.cfg.get("provider"))
-        if self.provider.name == _providers.COPILOT:
-            self.provider.apply_window(self)
-        self.load_prompt()
-        self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
+        self.prepare()
         if resumed:
             self.repair_tool_pairs()
         return resumed
-
-    def run(self) -> int:
-        """Headless: work on task.md until the model replies without a tool call or a stop condition is reached."""
-        with contextlib.closing(self), self._session_lock():
-            resumed = self.start()
-            if not resumed:
-                tf = self.h / "task.md"
-                task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
-                self.items = [self.provider.user([{"type": "input_text", "text": task}])]
-                self.save_transcript()
-                self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
-                         f"api={self.cfg['api_base']}")
-            else:
-                self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
-            self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit") else 0
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
@@ -1831,6 +1340,13 @@ class Agent:
             self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
+            self.save_meta()  # A context-only save must not look like an offline edit on restart.
+
+    def append_prompt(self, text: str, images: list[dict[str, Any]]) -> None:
+        self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
+
+    def before_submit(self) -> None:
+        """Host checks that require the session lock and the latest working transcript."""
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
@@ -1844,8 +1360,9 @@ class Agent:
                     self.reset_cancel()
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                self.before_submit()
                 self.flush_notes()
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self.append_prompt(text, images or [])
                 self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
                 self.save_transcript()
@@ -1863,10 +1380,8 @@ class Agent:
             return status, summary
 
     def interrupted(self) -> None:
-        """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
+        """The person stopped the turn. Save the closed tool batch before allowing another writer.
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
-        for call_id in self.provider.open_calls(self.items):
-            self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
         self.notes.append("[harness] the user interrupted your previous turn.")
         self.journal("interrupt")
         self.meta["status"] = "idle"
@@ -1874,217 +1389,133 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
-    def run_turn(self, interactive: bool = False) -> tuple[str, str]:
-        """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
-        replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
-        condition is reached."""
-        # Keep session-wide turn numbers while giving each run its own loop budget.
-        start_turn = self.meta["turn"]
-        empty_replies = 0
-        progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
-        overflow_compacted = False
-        while True:
-            m = self.meta
-            if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
-                return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
-            self._check_cancel()
-            self.load_transcript_if_edited()
-            # Older histories and offline edits may still refer to local files. Freeze them before the first send.
-            frozen = _images.capture(self)
-            if frozen is not self.items:
-                self.items = frozen
-                self.save_transcript()
-            self.flush_notes()
-            for text, images in self.take_pending():
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
-                self.journal("user", text=text, queued=True, images=len(images))
-                self.observe("delivered", text=text, images=images)
-            m["turn"] += 1
-            if not overflow_compacted:
-                self.compact_context()
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
-            if progress is not None:
-                note = progress.note()
-                if note:
-                    self.append_note(note)
-                    self.journal("progress_reminder", count=progress.sent)
-                    self.save_transcript()
-            self.observe("model_call", turn=m["turn"])
-            checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
-            try:
-                resp = self.call_model()
-            except ModelError as exc:
-                # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
-                if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
-                    return "error", self.failure_text(exc)
-                if _compaction.overflow(exc):
-                    if not overflow_compacted and self.compact_context(force=True):
-                        overflow_compacted = True
-                        continue
-                    window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                last_good = self.state_dir / "transcript.last_good.json"
-                if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
-                    reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
-                    self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
-                                     f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
-                    self.journal("transcript_revert", error=exc.body[:1500])
-                    self.edited_pending = False
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
-                    continue
-                image_rejected = ((exc.status in (400, 422)
-                                   and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
-                                        or image_input_error(exc.body)))
-                                  or (exc.status == 200 and image_input_error(exc.body)))
-                if image_rejected and self.provider.strip_images(self.items):
-                    # A rejected image part poisons every later request, including crash resumes: drop the attachments
-                    # and keep going rather than losing the run.
-                    # strip_images already leaves the existing rejection marker in place of each image.
-                    if exc.status in (400, 422):
-                        self.append_note(f"[harness] the API rejected an attached image (HTTP {exc.status}), "
-                                         "so every image attached so far was removed from your transcript. "
-                                         "Inspect such files with a script before viewing them. Error: " + exc.body[:1000])
-                    self.journal("image_strip", error=exc.body[:1000])
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
-                        and self.provider.strip_reasoning(self.items)):
-                    # Encrypted reasoning only verifies for the model that produced it, e.g. after /model.
-                    self.append_note("[harness] the API rejected earlier reasoning items (HTTP 400), so "
-                                     "they were removed from your transcript. Error: " + exc.body[:1000])
-                    self.journal("reasoning_strip", error=exc.body[:1000])
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if exc.code == USAGE_LIMIT_CODE:
-                    return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Firmhand's share "
-                                                   f"of it). Manage usage: {_auth.USAGE_URL}")
-                if exc.code == "context_length_exceeded" or re.search(
-                        r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
-                        r"exceeded the model's context size",
-                        exc.body, re.I):
-                    window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                return "error", self.failure_text(exc)
-            except _auth.NeedLogin as exc:
-                return "error", f"{exc}"
-            self.edited_pending = False      # the API accepted what we sent
-            if resp.get("_steered"):
-                self.steered(list(resp["_steered"]))
-            self.account(resp)
-            overflow_compacted = False
-            if checkpoint is not None:
-                self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
-            refused = self.handle_refusal(resp)
-            if refused:
-                self.save_transcript()
-                self.save_meta()
-                return "stopped_refusal", refused
-            new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
-            if not calls and not reply.strip() and resp.get("status") != "incomplete":
-                # A completed API request can still contain no answer. Retry without adding empty assistant turns
-                # or extra harness notes to the context; the trace and usage keep every attempt.
-                empty_replies += 1
-                self.items.extend(item for item in new_items if item.get("role") == "user")
-                self.save_transcript()
-                self.save_meta()
-                if empty_replies >= 3:
-                    return "error", ("the model returned no assistant text or tool calls in 3 consecutive responses; "
-                                     "no final answer was received")
-                self.log(f"model returned no assistant text or tool calls; retrying in {RETRY_DELAY_S:g}s "
-                         f"({empty_replies}/2)")
-                self.observe("retry", reason="the model sent an empty reply", status=None, wait_s=RETRY_DELAY_S,
-                             attempt=empty_replies, max_retries=2, layer="empty")
-                self._sleep(RETRY_DELAY_S)
-                continue
-            empty_replies = 0
-            if progress is not None:
-                progress.observe(reply)
-            response_start = len(self.items)
-            self.items.extend(new_items)
-            if resp.get("status") == "incomplete":
-                self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
-            if reply:
-                self.journal("assistant", text=reply)
-            if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
-                self.journal("input_transformations", entries=resp["input_transformations"])
-            for k, call in enumerate(calls, 1):
-                self._check_cancel()
-                name = call.get("name")
-                try:
-                    args = json.loads(call.get("arguments") or "{}")
-                except json.JSONDecodeError as exc:
-                    args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
-                else:
-                    result = call.get("invalid") or invalid_arguments(name, args)
-                m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == TOOL and result is None else None)
-                if result is None:
-                    try:
-                        if name == TOOL:
-                            result = self.tool_mlld(args, k)
-                        else:
-                            result = f"unknown tool {name}"
-                    except Cancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
-            # The next disposable session imports the new tool output too. Keep this estimate out of billing.
-            if calls and self.cfg.get("provider") == _providers.COPILOT:
-                self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
-            self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
-            self.flush_notes()                                 # so transcript.json is exactly what the next call sends
-            if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
+    def stage_stream(self):
+        self._check_cancel()
+        self.load_transcript_if_edited()
+        # Older histories and offline edits may still refer to local files. Freeze them before the first send.
+        frozen = _images.capture(self)
+        if frozen is not self.items:
+            self.items = frozen
             self.save_transcript()
-            self.save_meta()
-            self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
-            # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
-            if not calls and resp.get("status") != "incomplete":
-                return ("replied" if interactive else "done"), reply
+        self.flush_notes()
+        for text, images, queue_id in self.take_queued():
+            self.append_prompt(text, images)
+            self.journal("user", text=text, queued=True, images=len(images))
+            self.observe("delivered", text=text, images=images, queue_id=queue_id)
 
+    def start_stream(self, progress):
+        m = self.meta
+        if progress is not None:
+            note = progress.note()
+            if note:
+                self.append_note(note)
+                self.journal("progress_reminder", count=progress.sent)
+                self.save_transcript()
+        self.observe("model_call", turn=self.pending_turn or m["turn"])
 
-def main() -> int:
-    agent = Agent()
-    try:
-        return agent.run()
-    except SystemExit:
-        raise
-    except SessionBusy as exc:
-        # Another process owns the session. Its files are current; this process loaded nothing to save.
-        agent.log(f"not started: {exc}")
-        return 2
-    except BaseException:  # noqa: BLE001
-        tb = traceback.format_exc()
-        agent.log("crash:\n" + tb)
-        agent.meta["status"] = "error"
-        agent.meta["crashes"] += 1
-        agent.meta["finish_summary"] = "harness process crashed; see .state/last_error.txt"
-        if agent.state_loaded:
+    def apply_stream_repair(self, kind, exc, note):
+        if kind == "pairs":
+            return bool(self.repair_tool_pairs())
+        if kind == "edit":
+            last_good = self.state_dir / "transcript.last_good.json"
+            if not self.edited_pending or not last_good.is_file():
+                return False
+            self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+            self.journal("transcript_revert", error=exc.body[:1500])
+            self.edited_pending = False
+        elif kind == "images" and self.strip_rejected(kind):
+            # A rejected image part poisons every later request, including crash resumes: drop the attachments
+            # and keep going rather than losing the run.
+            self.journal("image_strip", error=exc.body[:1000])
+        elif kind == "reasoning" and self.strip_rejected(kind):
+            # Encrypted reasoning only verifies for the model that produced it, e.g. after /model.
+            self.journal("reasoning_strip", error=exc.body[:1000])
+        else:
+            return False
+        if note:
+            self.append_note(note)
+        self.save_transcript()
+        self.save_meta()
+        return True
+
+    def stream_failure(self, status, exc):
+        m = self.meta
+        if status == "stopped_usage_limit":
+            return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Firmhand's share "
+                                           f"of it). Manage usage: {_auth.USAGE_URL}")
+        if status == "context_full":
+            window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+            return "context_full", (f"the context no longer fits the model's window{window} tokens "
+                                    f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
+        return "error", self.failure_text(exc)
+
+    def save_stream_checkpoint(self, record=None):
+        self.save_transcript()
+        if record is not None:
+            record()
+        self.save_meta()
+
+    def empty_stream(self, empty_replies, retry, record=None):
+        self.save_stream_checkpoint(record)
+        if not retry:
+            return ("the model returned no assistant text or tool calls in 3 consecutive responses; "
+                    "no final answer was received")
+        self.log(f"model returned no assistant text or tool calls; retrying in {RETRY_DELAY_S:g}s "
+                 f"({empty_replies}/2)")
+        self.observe("retry", reason="the model sent an empty reply", status=None, wait_s=RETRY_DELAY_S,
+                     attempt=empty_replies, max_retries=2, layer="empty")
+
+    def accept_stream(self, resp, new_items, reply, progress, notices):
+        if progress is not None:
+            progress.observe(reply)
+        response_start = len(self.items)
+        self.items.extend(new_items)
+        self.notes.extend(notices)
+        if reply:
+            self.journal("assistant", text=reply)
+        if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
+            self.journal("input_transformations", entries=resp["input_transformations"])
+        return response_start
+
+    def start_tool(self, k, call, args, result, execute, *, abort_on=()):
+        self._check_cancel()
+        name = call.get("name")
+        m = self.meta
+        m["tool_calls"] += 1
+        self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))
+        # output: where a bash command's output is being written, for a display to show it as it comes
+        self._command_failures = []
+        self.observe("tool_start", name=name, args=args,
+                     output=str(self.out_path(k)) if name == TOOL and result is None else None)
+        if result is None:
             try:
-                agent.save_transcript(good=False)
-                agent.save_meta()
-            except Exception:  # noqa: BLE001
-                pass
-        (agent.state_dir / "last_error.txt").write_text(tb, encoding="utf-8")
-        return 1
+                if name == TOOL:
+                    result = execute(args, k)
+                else:
+                    result = f"unknown tool {name}"
+            except (Cancelled, *abort_on):
+                # A failed policy or history check cannot be acknowledged as an ordinary tool result.
+                raise
+            except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
+                result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                self.journal("tool_error", tool=name, error=result[:3000])
+        return result
 
+    def finish_tool(self, call, args, result, item):
+        name = call.get("name")
+        self.items.append(item)
+        self.observe("tool_end", name=name, args=args, result=result, command_failures=self._command_failures)
 
-if __name__ == "__main__":
-    sys.exit(main())
+    def prepare_stream_checkpoint(self, response_start, calls):
+        m = self.meta
+        # The next disposable session imports the new tool output too. Keep this estimate out of billing.
+        if calls and self.cfg.get("provider") == _providers.COPILOT:
+            self.context_est = m["last_context_tokens"] + estimate_context(self.items[response_start:])
+        self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+        self.flush_notes()                                 # so transcript.json is exactly what the next call sends
+
+    def commit_stream(self, calls, line, record=None):
+        if self.cfg.get("status_line", True):
+            self.append_note(line)
+        self.save_stream_checkpoint(record)
+        self.log(line[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")

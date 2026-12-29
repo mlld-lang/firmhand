@@ -1,0 +1,71 @@
+import { @streamResult } from "./sse.mld"
+
+secret @directKey = { from: "env:OPENAI_API_KEY", as: "OPENAI_API_KEY", for: ["api.openai.com"] }
+
+secret @directClaude = {
+  from: "env:ANTHROPIC_API_KEY", as: "ANTHROPIC_API_KEY", for: ["api.anthropic.com"], auth_header: "x-api-key"
+}
+
+secret @api = { from: "env:FIRMHAND_NEXT_ACCESS", as: "FIRMHAND_NEXT_ACCESS", for: ["provider.invalid"] }
+
+secret @anthropicKey = {
+  from: "env:FIRMHAND_NEXT_ACCESS", as: "FIRMHAND_NEXT_ACCESS", for: ["provider.invalid"], auth_header: "x-api-key"
+}
+
+exe @openStream(cfg, url, options) = [
+  if @cfg.provider == "anthropic" && @cfg.directKey [
+    => @http.stream(@url, @options) using secret:directClaude with { timeout: 300000 }
+  ]
+  if @cfg.provider == "anthropic" && @cfg.keyed [
+    => @http.stream(@url, @options) using secret:anthropicKey with { timeout: 300000 }
+  ]
+  if @cfg.directKey [ => @http.stream(@url, @options) using secret:directKey with { timeout: 300000 } ]
+  if !@cfg.keyed [ => @http.stream(@url, @options) with { timeout: 300000 } ]
+  => @http.stream(@url, @options) using secret:api with { timeout: 300000 }
+]
+
+exe @send(cfg, url, options, reader) = [
+  >> The live HTTP handle enforces the configured byte-idle limit even for a single buffered JSON reply.
+  let @post = { ...@options, idleTimeout: @cfg.stream_idle_timeout_ms ?? 300000 }
+  let @opened = try @openStream(@cfg, @url, @post)
+  => @streamResult(@opened, @cfg, @reader, !@options.body.stream)
+]
+
+exe @route(cfg) = [
+  let @id = (@cfg.session ?? "").replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5")
+  let @chat = @cfg.provider == "openai-chat"
+  let @claude = @cfg.provider == "anthropic"
+  let @extra = match [
+    @claude => { "anthropic-version": "2023-06-01" }
+    @chat && @cfg.hostname.includes("openrouter.ai") => { "x-session-id": @id }
+    !@chat && @cfg.prompt_cache_key => { session_id: @id }
+    * => {}
+  ]
+  let @headers = { "Content-Type": "application/json", ...@extra, "User-Agent"?: @cfg.user_agent }
+  let @url = match [
+    @claude => `${@cfg.base}/v1/messages`
+    @chat => `${@cfg.base}/chat/completions`
+    * => `${@cfg.base}/responses`
+  ]
+  => { url: @url, headers: @headers }
+]
+
+>> Reuse the exact serialized inputs, including images and cache breakpoints. Never retry or request generation.
+exe @refresh(cfg, prefix) = [
+  let @zero = { ...@prefix.options.body, max_tokens: 0, stream: false }
+  let @post = { ...@prefix.options, body: @zero }
+  let @url = @prefix.url
+  let @r = match [
+    @cfg.directKey => @http.request(@url, @post) using secret:directClaude with { timeout: 1000 }
+    @cfg.keyed => @http.request(@url, @post) using secret:anthropicKey with { timeout: 1000 }
+    * => @http.request(@url, @post) with { timeout: 1000 }
+  ]
+  if !@r.ok || !@r.body.usage.isObject() [ => { status: @r.status } ]
+  let @u = @r.body.usage
+  let @read = @u.cache_read_input_tokens ?? 0
+  let @write = @u.cache_creation_input_tokens ?? 0
+  => { tokens: { input_tokens: @u.input_tokens + @read + @write, cached_tokens: @read,
+                 cache_write_tokens: @write, output_tokens: @u.output_tokens, reasoning_tokens: 0 } }
+]
+
+export { @refresh, @send, @route }

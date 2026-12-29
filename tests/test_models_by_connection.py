@@ -118,6 +118,7 @@ def test_current_is_the_providers_default_model_when_the_profile_has_none(client
     a, b = two_connections(client)
     monkeypatch.setattr(ui, "models_now", lambda cfg: [])
     for config in ({"provider": "copilot"},
+                   {"provider": "anthropic", "gateway": {"api_base": "https://gateway.example/v1"}},
                    {"provider": "openai-responses", "auth": "chatgpt"},
                    {"provider": "anthropic", "api_base": "https://api.anthropic.com"}):
         cid = connections.add(client, "P", config)

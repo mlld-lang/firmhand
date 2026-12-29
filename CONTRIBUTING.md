@@ -1,16 +1,6 @@
 # Contributing
 
-This project welcomes contributions and suggestions. Most contributions require you to agree to a Contributor License
-Agreement (CLA) declaring that you have the right to, and actually do, grant us the rights to use your contribution.
-For details, visit https://cla.opensource.microsoft.com.
-
-When you submit a pull request, a CLA bot will automatically determine whether you need to provide a CLA and decorate
-the PR appropriately (e.g., status check, comment). Simply follow the instructions provided by the bot. You will only
-need to do this once across all repos using our CLA.
-
-This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
-For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or contact
-[opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
+Firmhand is an independent fork of Microsoft's Freehand. See the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Before you write code
 
@@ -28,15 +18,16 @@ Firmhand has one design rule: **minimal for the model, complete for the human.**
 
 ## Pull requests
 
+Install [mlld](README.md#running) on `PATH`. Run lint and tests for the files you changed. For example:
+
 ```bash
 uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+uv run pyflakes src tests .github/scripts
+uv run pytest -q --real-mlld tests/agent/test_entrypoints.py
 ```
 
-Both checks must pass. For faster local feedback, run `uv run pytest -q --suite=core`; real-browser tests run with
-`uv run pytest -q --suite=browser --require-browser`. The default command still runs everything. See
-[CI checks and troubleshooting](docs/ci.md) for partitions, failure artifacts and the required PR check.
+For a browser change, run the affected test file with `--require-browser`. See [CI](docs/ci.md) for the
+parallel core command, browser shards, failure artifacts and the required PR check.
 
 Both suites must pass before merging code changes. In addition:
 
@@ -55,19 +46,22 @@ loads [AGENTS.md](AGENTS.md), and disclose AI assistance in the pull request tem
 ## Layout
 
 ```
-src/firmhand/runtime/    stdlib-only agent loop (agent.py, providers.py, auth.py, run.sh); also runs in task containers
-src/firmhand/cli.py      command line; ui.py the interactive session; tui.py the input area and pickers;
+agent/                   canonical mlld agent, providers, tool dispatch and conversation history
+src/firmhand/host/       driver.console launches the CLI; stream.py adapts the loop for web, desktop and ACP
+src/firmhand/runtime/    shared stdlib session, workspace and transport primitives
+src/firmhand/cli.py      utility commands; ui.py rendering; tui.py input and pickers;
                          session.py sessions and first-message context; export.py the HTML export
 src/firmhand/control.py  a session driven by a program; server.py and web/ the browser interface on top of it
 src/firmhand/mcp.py      MCP client behind `firmhand mcp`
 desktop/                 Electron shell around `firmhand web`
-src/firmhand/prompt.md   system prompt ({transcript_path} and {image_part} are filled in at startup)
+src/firmhand/prompt.md   hosted system prompt; agent/prompt.md is the standalone source
 src/firmhand/integrations/harbor.py   Harbor adapter for benchmark runs
 tests/                   offline tests against scripted fake model APIs
 ```
 
-The runtime needs only Python 3.9+ and no packages, so the code that ships is the code that runs in benchmark
-containers.
+The installed CLI and streaming clients use `agent/loop.mld`. See [the agent README](agent/README.md) for
+the minimum mlld build. Harbor stages the standalone launcher and packaged mlld project in task
+containers, not a second Python runner. Implement agent behavior in mlld, not in the host primitives.
 
 ## Reporting bugs
 

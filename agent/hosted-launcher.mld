@@ -1,0 +1,7 @@
+policy @launcher = { * { capabilities: { deny: ["cmd:*", "sh", "node", "js", "py", "network"] } } }
+
+import { @open, @drive, @close } from @firmhand/launcher
+import { @launch } from "./app/launcher.mld"
+
+const @status = @launch(@input.sdk.tui, @open, @drive, @close)
+=> { status: @status }

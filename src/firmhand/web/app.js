@@ -399,16 +399,12 @@ const baseName = (path) => path.split("/").filter(Boolean).pop() || "/";
 const effortName = (effort, offered) => (effort === "none" ? "Off"
   : effort === "high" && offered?.length === 2 && offered[0] === "none" ? "On"
   : ({ xhigh: "Extra high" })[effort] || cap(effort));
-// The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
-// and thinking is never turned off in place of a level.
-const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
+// Before a session exists, preview the same preference order as the live controller.
 function fitEffort(effort, offered) {
-  if (!offered?.length || offered.includes(effort)) return effort;
-  const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
-  const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
-  return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
-    && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
+  const order = view.overview?.effort_order;
+  if (!order || !offered?.length) return effort;
+  const choices = Object.hasOwn(order, effort) && Array.isArray(order[effort]) ? order[effort] : order[order.fallback];
+  return choices.find((level) => offered.includes(level)) ?? effort;
 }
 
 function applyTheme(theme = "dark") {
@@ -926,6 +922,7 @@ function endTool(tool, data) {
   const stopped = data.status === "stopped";
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
+  if (data.command_failures?.length) tool.box.dataset.commandFailures = data.command_failures.length;
   tool.status.textContent = data.status || "";
   tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
   tool.box.open = data.ok === false;
@@ -987,6 +984,11 @@ function foldRun(nodes, took, live = false) {
   const stopped = box.querySelectorAll('[data-kind="tool"].stopped').length;
   // Failed checks are steps along the way: keep the aggregate quiet until the turn is over.
   if (failed && !live) head.append(el("span", "n", `${failed} failed`));
+  if (!live) {
+    const count = [...box.querySelectorAll("[data-command-failures]")]
+      .reduce((n, step) => n + Number(step.dataset.commandFailures), 0);
+    if (count) head.append(el("span", "n", `${count} command${count === 1 ? "" : "s"} failed`));
+  }
   if (stopped) head.append(el("span", "n", `${stopped} stopped`));
   if (live) head.append(el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
   if (live) drawRetry();
@@ -1893,10 +1895,6 @@ function showEvent(ev) {
       closeBlocks();
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       endTool(addTool(ev.name, ev.args), ev);
-      break;
-    case "compaction_start":
-      closeBlocks();
-      add(el("div", "note", "Compacting context…"));
       break;
     case "compaction":
       closeBlocks();
@@ -4348,7 +4346,18 @@ async function send(mode = "steer") {
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
-    const { result } = await api(at("message"), body);
+    const path = at("message");
+    let result;
+    try {
+      ({ result } = await api(path, body));
+    } catch (err) {
+      if (err.code !== "confirm_transfer" || !err.challenge) throw err;
+      if (view.session !== sentSession) return;
+      const ok = await confirmDialog("Transfer this conversation?", err.message, "Transfer and send");
+      if (view.session !== sentSession) return;
+      if (!ok) { view.sentPics = null; giveBack(); return; }
+      ({ result } = await api(path, { ...body, confirm_transfer: err.challenge }));
+    }
     if (view.session !== sentSession) return;
     if (result === "queued") {
       view.sentPics = null;
@@ -5586,7 +5595,7 @@ const showContext = guard(async () => {
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["skills", "Skills"],
+              ["account", "Models"], ["mcp", "MCP servers"], ["skills", "Skills"],
               ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Firmhand" };
 // what each page is for, under its title: one line, in the person's terms
@@ -5595,7 +5604,6 @@ const SETTINGS_HEADS = {
   appearance: ["Appearance", "Theme, type and spacing. The theme follows you to every window."],
   shortcuts: ["Shortcuts", "Keys for what you do most. Choose one and press the new keys."],
   account: ["Models", "The model new conversations use, and how Firmhand reaches it. Open conversations keep theirs."],
-  context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with firmhand mcp."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
@@ -5604,7 +5612,7 @@ const SETTINGS_HEADS = {
   about: ["About", ""],
 };
 // the pages the workbench draws (its panels), in the one settings window rather than in a second one of their own
-const WORKBENCH_TABS = { context: "compaction", appearance: "appearance", shortcuts: "shortcuts",
+const WORKBENCH_TABS = { appearance: "appearance", shortcuts: "shortcuts",
   usage: "usage", workspaces: "workspaces", trash: "trash" };
 
 // an option with a glyph shows only the glyph; its words stay in the button, for a screen reader and a tooltip

@@ -199,6 +199,13 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
     mod = load_runtime(h)
     agent = mod.Agent(h)
     disconnected = threading.Event()
+    times = {}
+
+    def observe(kind, data):
+        if kind in ("tool_start", "tool_end"):
+            times[kind] = time.monotonic()
+
+    agent.observer = observe
 
     def stall(handler, body):
         if end == "cancel":
@@ -214,7 +221,6 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
 
     srv.answer_keepalive = stall
     try:
-        start = time.monotonic()
         if end == "cancel":
             with pytest.raises(mod.Cancelled):
                 agent.run()
@@ -222,7 +228,8 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
             assert agent.run() == 0
             expected = "killed after 1s timeout" if end == "timeout" else "exit 0"
             assert expected in json.dumps(transcript(h))
-        assert time.monotonic() - start < 3
+        # Measure the tool itself, excluding mlld startup and the next inference.
+        assert times.get("tool_end", time.monotonic()) - times["tool_start"] < 3
         assert len(srv.keepalives) == 1 and disconnected.wait(1)
     finally:
         srv.close()
@@ -236,3 +243,68 @@ def test_user_can_disable_keepalives_for_new_sessions(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(json.dumps(settings))
     config = session.new_config(tmp_path, interactive=True)
     assert config["cache_keepalive_s"] == 0 and config["cache_keepalive_max"] == 3
+
+
+@pytest.mark.parametrize("mode", ["hit", "miss", "limit", "disabled", "unsupported", "stall", "changed"])
+def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_mlld, mode):
+    from firmhand.host import stream
+
+    source = 'const @delay = for parallel(2, 1100ms) @i in [1,2] => @i\nshow "ready"'
+    # A provider rejecting zero-output requests should not be asked again in the next batch.
+    batches = 2 if mode == "unsupported" else 1
+    script = [[tool_use("mlld", n + 1, source=source)] for n in range(batches)]
+    srv = FakeAnthropic([*script, [text("done")]])
+    cancelled = threading.Event()
+
+    def stall(handler, _body):
+        handler.connection.settimeout(4)
+        try:
+            if not handler.connection.recv(1):
+                cancelled.set()
+        except ConnectionResetError:
+            cancelled.set()
+
+    if mode == "stall":
+        srv.answer_keepalive = stall
+    srv.refuse_empty = mode == "unsupported"
+    if mode == "miss":
+        srv.keepalive_usage.update(cache_read_input_tokens=400, cache_creation_input_tokens=595)
+    h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0 if mode == "disabled" else 0.15,
+               mlld_bin=installed_mlld, max_cost_usd=0.00552 if mode == "limit" else None, cache_keepalive_max=2)
+    if mode in ("hit", "changed"):
+        (tmp_path / "work/mlld-config.json").write_text("{}")
+    client = stream.StreamingClient(h)
+    client.log_to_stderr = False
+    if mode == "changed":
+        original = client.process_script
+
+        def changed(*args, **kwargs):
+            with monkeypatch.context() as patch:
+                patch.setenv("FH_ANTHROPIC_KEY", "different-test-account")
+                return original(*args, **kwargs)
+
+        monkeypatch.setattr(client, "process_script", changed)
+    try:
+        client.start()
+        status, _ = client.run_turn()
+        assert status == ("stopped_max_cost" if mode == "limit" else "replied")
+        assert len(srv.keepalives) == {"hit": 2, "disabled": 0, "changed": 0}.get(mode, 1)
+        if mode == "stall":
+            assert cancelled.wait(2)
+        for request in srv.keepalives:
+            assert same_but_for_the_reply(request) == same_but_for_the_reply(srv.requests[0])
+            assert request["max_tokens"] == 0 and not request.get("stream")
+        turns = 1 if mode == "limit" else batches + 1
+        assert len(srv.requests) == client.meta["model_calls"] == client.meta["turn"] == turns
+        assert client.meta["last_context_tokens"] == 1000 and "ready" in str(client.items)
+        cost = {"limit": 0.001045, "hit": 0.00209, "miss": 0.007888}.get(mode, 0)
+        assert client.meta["cost_usd"] == pytest.approx(0.004475 * turns + cost, abs=0.000001)
+        assert client.meta.get("cache_keepalives", 0) == {"limit": 1, "hit": 2, "miss": 1}.get(mode, 0)
+        entries = journal(h, "cache_keepalive")
+        if mode == "unsupported":
+            assert len(entries) == 1 and entries[0]["status"] == 400
+        if mode == "changed":
+            assert len(entries) == 1 and not entries[0]["ok"]
+    finally:
+        client.close()
+        srv.close()

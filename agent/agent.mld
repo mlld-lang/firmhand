@@ -1,0 +1,6 @@
+import { @direct } from "./bootstrap.mld"
+import { @drive } from "./loop.mld"
+
+const @start = @direct(@input.cli, null, null, null)
+const @result = @drive(@start, null, null)
+=> @result

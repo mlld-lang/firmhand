@@ -13,6 +13,7 @@ import pytest
 
 from fake_providers import FakeAnthropic, text, thinking, tool_use
 from fakes import load_runtime, make_session, meta, transcript, shell_script
+from fakes import native_request
 from firmhand.runtime import providers
 
 
@@ -41,7 +42,7 @@ def blocks(items):
 def params(items, workdir):
     agent = SimpleNamespace(items=items, cfg={"model": "claude-opus-5-5", "workdir": str(workdir)},
                             prompt="test", tools=[])
-    return providers.Anthropic().params(agent)["messages"]
+    return native_request(providers.ANTHROPIC, agent)["messages"]
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -112,7 +113,7 @@ def test_unreadable_image_is_a_note_not_an_exception(tmp_path, monkeypatch):
     path.write_bytes(PNG)
     def denied(*args, **kwargs):
         raise PermissionError(errno.EACCES, "Permission denied")
-    monkeypatch.setattr(Path, "open", denied)
+    monkeypatch.setattr(providers.imagefiles, "local_data", denied)
     sent = list(blocks(params(messages({"type": "image", "path": str(path)}), tmp_path)))[-1]
     assert sent["type"] == "text" and "Permission denied" in sent["text"]
 
@@ -131,7 +132,7 @@ def test_native_sources_and_unrelated_blocks_are_unchanged(tmp_path, monkeypatch
     original = copy.deepcopy(items)
     def no_reads(*args, **kwargs):
         pytest.fail("Native images and tool arguments must not read local files")
-    monkeypatch.setattr(Path, "open", no_reads)
+    monkeypatch.setattr(providers.imagefiles, "local_data", no_reads)
     assert params(items, tmp_path) == original
     assert items == original
 
@@ -160,8 +161,9 @@ def test_strict_gateway_accepts_snapshots_without_embedding_bytes_in_history(
         h = make_session(tmp_path, srv.url, provider="anthropic", model="claude-opus-5-5",
                          api_key_env="FH_ANTHROPIC_KEY", max_turns=5)
         agent = load_runtime(h).Agent(h)
-        agent.start()
         if not edited:
+            agent.start()
+            agent.before_submit()
             agent.items.extend(copy.deepcopy(additions))
             agent.save_transcript()
             agent.save_meta()
@@ -199,6 +201,7 @@ def test_image_rejection_is_stripped_and_retried(tmp_path, monkeypatch, status, 
                          api_key_env="FH_ANTHROPIC_KEY", max_turns=5)
         agent = load_runtime(h).Agent(h)
         agent.start()
+        agent.before_submit()
         agent.items.extend(messages({"type": "image", "source": {"type": "base64", "media_type": "image/png",
                                                                  "data": "invalid-payload"}}, nested))
         agent.save_transcript()
@@ -226,6 +229,7 @@ def test_recovery_does_not_loop_or_strip_images_for_unrelated_422(tmp_path, monk
                          api_key_env="FH_ANTHROPIC_KEY", max_turns=5)
         agent = load_runtime(h).Agent(h)
         agent.start()
+        agent.before_submit()
         if has_image:
             agent.items.extend(messages({"type": "image", "source": {"type": "url",
                                                                      "url": "https://example.invalid/image.png"}}))

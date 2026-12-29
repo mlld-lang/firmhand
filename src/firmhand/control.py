@@ -1,6 +1,6 @@
 """A session driven by a program instead of the terminal interface: the web and desktop interface (server.py).
 
-A Controller owns one session's Agent. It runs each turn in a thread, as the terminal interface does (a snapshot of
+A Controller owns one streaming client. It runs each turn in a thread (a snapshot of
 the files first, the environment and instructions in front of the first message, messages typed meanwhile delivered at
 the model's next step), and reports what happens as plain dicts to whoever listens. What has happened before is read
 back from the journal with history(), in the same shapes.
@@ -16,12 +16,15 @@ import threading
 import time
 import uuid
 from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from firmhand import attachments, export, hooks, inputs, session, ui
-from firmhand.runtime import imagefiles
-from firmhand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from firmhand.host.history import HistoryError
+from firmhand.host.stream import StreamingClient, stream_lifecycle
+from firmhand.runtime import auth, imagefiles, providers
+from firmhand.runtime.agent import Cancelled, SessionBusy, image_part
 from firmhand.snapshots import SnapshotError, Snapshots
 from firmhand.suggestions import Suggestions
 
@@ -39,7 +42,7 @@ IMAGES_MAX = attachments.IMAGES_MAX
 
 def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] | None:
     """What a turn is at after *event*: thinking, writing, running a command (its first line) or another tool,
-    retrying, compacting; None once it ended. Events that say nothing new keep *was*.
+    retrying; None once it ended. Events that say nothing new keep *was*.
 
     *label* is the description of the turn's latest step, kept while the model thinks between steps, as the
     conversation's own live line keeps it: what Activity shows, so it says what the conversation says."""
@@ -60,8 +63,6 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
                 else {"kind": "tool", "text": str(event.get("name") or ""), **label})
     if kind == "retry":
         return {"kind": "retrying", **label}
-    if kind == "compaction_start":
-        return {"kind": "compacting", **label}
     if kind in ("turn_end", "idle", "interrupt"):
         return None
     return was
@@ -89,7 +90,7 @@ def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
             "tokens_before": before, "tokens_after": after}
 
 
-def history(d: Path) -> list[dict[str, Any]]:
+def history(d: Path, *, accepted_only: bool = False) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
@@ -102,6 +103,8 @@ def history(d: Path) -> list[dict[str, Any]]:
         if ev.get("kind") == "user" and int(ev.get("images") or 0):
             pictures[ev.get("ts")] = [p.name for p in (next(stored, None) for _ in range(int(ev["images"]))) if p]
     for e in export.timeline(d):
+        if accepted_only and e.get("unaccepted"):
+            continue
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
@@ -144,6 +147,9 @@ def history(d: Path) -> list[dict[str, Any]]:
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
                              status=(f"killed after {took}" if r.get("killed") else took if ok
                                      else f"exit {r.get('exit_code')} · {took}"))
+                if r.get("command_failures"):
+                    entry["command_failures"] = r["command_failures"]
+                    entry["status"] += export.command_warning(r["command_failures"])
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
@@ -194,26 +200,40 @@ def item_summary(item: Any) -> dict[str, Any]:
 said_item = ui.said_item
 
 
+@dataclass(eq=False)
+class Draft:
+    text: str
+    mode: str
+    images: list[tuple[str, bytes]]
+    pictures: list[dict[str, str]]
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def public(self) -> dict[str, Any]:
+        return {"id": self.id, "text": self.text, "mode": self.mode, "images": self.pictures}
+
+
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, client: str = "web") -> None:
+        self.rules = stream_lifecycle(client)
+        self.phase = self.rules["states"][self.rules["initial"]]
+        self.generation = 0
         self.dir, self.cwd = session_dir, cwd
-        self.agent = Agent(session_dir)
+        self.agent = StreamingClient(session_dir)
         self.agent.log_to_stderr = False
-        self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
+        # State publication also happens under the queue lock. Never ask an interpreter from there.
+        self._efforts = session.model_efforts(self.agent.cfg)
+        self._preview: tuple[str, list[str]] | None = None
+        self.agent.observer = self.observe
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
         self.lock = threading.RLock()
-        self.busy = False
-        self.stopping = False
         self._interrupted_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
-        self.queued: list[str] = []
-        self.waiting: list[dict[str, Any]] = []
-        self.deferred: list[tuple[str, list[tuple[str, bytes]]]] = []
+        self.waiting: list[Draft] = []
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
@@ -242,13 +262,40 @@ class Controller:
         except (OSError, ValueError):
             marker = {}
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
-                                and marker.get("outcome") in ("replied", "done") else None)
+                                and marker.get("outcome") in self.rules["success"] else None)
         threading.Thread(target=self.watch, name="firmhand-watch", daemon=True).start()
+
+    @property
+    def busy(self) -> bool:
+        return self.phase.get("busy", False)
+
+    @busy.setter
+    def busy(self, value: bool) -> None:
+        if value != self.busy:
+            self._advance("send" if value else "ready")
+
+    @property
+    def stopping(self) -> bool:
+        return self.phase.get("stopping", False)
+
+    def _advance(self, event: str) -> None:
+        target = self.phase["on"].get(event)
+        if not target:
+            raise ControlError("Invalid session transition.")
+        self.phase = self.rules["states"][target]
+
+    @property
+    def queued(self) -> list[str]:
+        return [entry.text for entry in self.waiting]
+
+    @property
+    def deferred(self) -> list[tuple[str, list[tuple[str, bytes]]]]:
+        return [(entry.text, entry.images) for entry in self.waiting if entry.mode == "queue"]
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
     def emit(self, event: dict[str, Any]) -> None:
         if event.get("type") == "turn_end":
-            self.suggestion_turn = uuid.uuid4().hex if event.get("status") in ("replied", "done") else None
+            self.suggestion_turn = uuid.uuid4().hex if event.get("status") in self.rules["success"] else None
             try:
                 session._atomic_write_json(self.dir / ".state" / "workbench.json",
                                            {"outcome": event.get("status"), "time": time.time(),
@@ -294,16 +341,18 @@ class Controller:
         cfg, m = self.agent.cfg, self.agent.meta
         info = session.info(self.dir)
         with self.lock:
-            queued, waiting = list(self.queued), list(self.waiting)
-        return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
-                "project": session.project_path(info), "stopping": self.stopping,
+            queued, waiting = self.queued, [entry.public() for entry in self.waiting]
+            busy, stopping, pending = self.busy, self.stopping, dict(self.pending)
+            efforts = list(self._preview[1] if self._preview else self._efforts)
+        return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": busy,
+                "project": session.project_path(info), "stopping": stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
-                "elsewhere": bool(self.elsewhere and not self.busy),
+                "elsewhere": bool(self.elsewhere and not busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
-                "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
-                "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
+                "efforts": efforts,
+                "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
@@ -312,11 +361,11 @@ class Controller:
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
-                "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
+                "since": self.asked_at if busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
-                "queued_messages": waiting, "pending": dict(self.pending)}
+                "queued_messages": waiting, "pending": pending}
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -342,7 +391,13 @@ class Controller:
                 return {"turn": turn, "status": "cancelled", "text": ""}
             if self.closed or self.busy or self.elsewhere or self.agent.cfg.get("next_question") is not True:
                 return {"turn": turn, "status": "disabled", "text": ""}
-            return self.suggestions.request(turn, self.agent.cfg, history(self.dir))
+            # The journal can include messages removed from the transferred transcript.
+            meta = self.agent.meta
+            if meta.get("stream_transferred") or not meta.get("stream_account"):
+                return self.suggestions.cached(turn)
+            expected = meta["session_id"], meta["stream_account"]
+            entries = history(self.dir, accepted_only=True)
+            return self.suggestions.request(turn, self.agent.cfg, entries, expected=expected)
 
     def publish_suggestion(self, result: dict[str, Any]) -> None:
         with self.lock:
@@ -449,21 +504,20 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "mlld":
                 output, ok, status = ui.bash_parts(output)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
-        elif kind == "compaction_start":
-            self.emit({"type": kind})
-        elif kind in ("compaction", "compaction_failed"):
-            self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
+            failures = data.get("command_failures") or []
+            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
+                       "status": status + export.command_warning(failures), "command_failures": failures})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":
             text = str(data.get("text", ""))
             with self.lock:
-                entry = self.forget_waiting(text, "steer")
+                queue_id = data.get("queue_id", "")
+                entry = self.forget_waiting(text, "steer", queue_id) if queue_id is not None else None
                 pictures = [export.store_image(self.dir, base64.b64decode(p["image_url"].split(",", 1)[1])).name
                             for p in data.get("images", [])]
             self.emit({"type": "user", "text": text, "queued": True,
-                       "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures})
+                       "queue_id": entry.id if entry else None, "images": len(pictures), "pictures": pictures})
         elif kind == "retry":
             self._said = ""                               # the call streams the whole reply again
             self.emit({"type": "retry", **data})
@@ -495,7 +549,8 @@ class Controller:
         threading.Thread(target=read, name="firmhand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
+             *, confirmation: str | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -505,18 +560,22 @@ class Controller:
             raise ControlError("The message is empty.")
         text = text or "(see the image)"
         with self.lock:
-            if self.busy:
-                parts = [image_part(data) for _, data in images or []]
-                attachments = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
-                               for name, data in images or []]
-                self.queued.append(text)
-                self.waiting.append({"id": uuid.uuid4().hex, "text": text, "mode": mode, "images": attachments})
-                if mode == "queue":
-                    self.deferred.append((text, list(images or [])))
-                else:
-                    self.agent.queue_message(text, [p for p in parts if p])
+            action = self.phase["accept"][mode]
+            if action == "reject" or (self.busy and confirmation is not None):
+                raise ControlError("The session is already busy. Your message was not sent.")
+            if action in ("steer", "defer") and self.busy:
+                uploads = list(images or [])
+                pictures = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
+                            for name, data in uploads]
+                entry = Draft(text, mode, uploads, pictures)
+                self.waiting.append(entry)
+                if action == "steer":
+                    parts = [image_part(data) for _, data in uploads]
+                    self.agent.queue_message(text, [p for p in parts if p], queue_id=entry.id)
                 self.emit({"type": "queue_changed", "state": self.state()})
                 return "queued"
+            if action != "start" or self.busy:
+                raise ControlError("Invalid message transition.")
             if self.locked_elsewhere():
                 self.elsewhere = True
                 raise ControlError("The model is working on this session in another Firmhand window or terminal. "
@@ -524,59 +583,45 @@ class Controller:
             problem = session.credentials_problem(self.agent.cfg)
             if problem:
                 raise ControlError(problem)
+            try:
+                self.agent.destination.authorize(self.agent, confirmation)
+            except (auth.AuthError, providers.RequestConfigError) as exc:
+                raise ControlError(str(exc)) from None
             self.invalidate_suggestion()
             self.agent.reset_cancel()
-            self.stopping = False
-            self.busy = True
+            self._advance("send")
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="firmhand-turn", daemon=True)
         self.worker.start()
         return "started"
 
-    def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
-        """Delivery and withdrawal must not consume an identical message queued in the other mode."""
-        indices = range(len(self.waiting) - 1, -1, -1) if latest else range(len(self.waiting))
-        entry = next((self.waiting.pop(i) for i in indices
-                      if self.waiting[i]["text"] == text and self.waiting[i]["mode"] == mode), None)
-        if entry is not None and text in self.queued:
-            self.queued.remove(text)
-        return entry
+    def forget_waiting(self, text: str, mode: str, queue_id: str = "") -> Draft | None:
+        # Older event sources only provided text. An explicit ID never falls back to another draft.
+        for i, entry in enumerate(self.waiting):
+            if entry.text == text and entry.mode == mode and (not queue_id or entry.id == queue_id):
+                return self.waiting.pop(i)
+        return None
 
     def unqueue(self, text: str, queue_id: str = "") -> None:
-        """An ID identifies a particular follow-up even when several have identical text."""
         with self.lock:
-            entry = next((e for e in self.waiting if e["id"] == queue_id), None) if queue_id else None
-            if queue_id and entry is None:
-                raise ControlError("The model has read it already.")
-            if entry is not None:
-                text = entry["text"]
-            if entry is None or entry["mode"] == "queue":
-                deferred = [e for e in self.waiting if e["mode"] == "queue"]
-                index = next((i for i in range(len(self.deferred) - 1, -1, -1)
-                              if (deferred[i]["id"] == queue_id if queue_id else self.deferred[i][0] == text)), None)
-                if index is not None:
-                    del self.deferred[index]
-                    removed = deferred[index] if index < len(deferred) else None
-                    if removed:
-                        self.waiting.remove(removed)
-                    self.queued.remove(text)
-                    self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
-                               "state": self.state()})
+            for mode in self.rules["withdraw"]:
+                for entry in reversed(self.waiting):
+                    if entry.mode != mode or not (entry.id == queue_id if queue_id else entry.text == text):
+                        continue
+                    if mode == "steer" and not self.agent.unqueue(entry.text, entry.id):
+                        raise ControlError("The model has read it already.")
+                    self.waiting.remove(entry)
+                    self.emit({"type": "unqueued", "text": entry.text, "queue_id": entry.id, "state": self.state()})
                     return
-            if entry is not None:
-                matches = [e for e in self.waiting if e["mode"] == "steer" and e["text"] == text]
-                if matches[-1] is not entry:
-                    raise ControlError("Take back the newest matching message first.")
-            if text not in self.queued or not self.agent.unqueue(text):
-                raise ControlError("The model has read it already.")
-            removed = self.forget_waiting(text, "steer", latest=True)
-            self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
-                       "state": self.state()})
+            raise ControlError("The model has read it already.")
 
     def name(self) -> None:
         """The session's name, from its first exchange, when the person has not given it one."""
-        title = session.auto_title(self.dir)
+        meta = self.agent.meta
+        if meta.get("stream_transferred") or not meta.get("stream_account"):
+            return
+        title = session.auto_title(self.dir, expected=(meta["session_id"], meta["stream_account"]))
         if title:
             self.emit({"type": "title", "title": title})
 
@@ -584,62 +629,115 @@ class Controller:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
+    def _next_draft(self, order: list[str]) -> Draft | None:
+        for mode in order:
+            if mode == "steer":
+                rows = self.agent.take_queued(limit=1)
+                if not rows:
+                    continue
+                row, = rows
+                if row.queue_id is None:  # Shared shell output has no composer entry.
+                    return Draft(row.text, mode, [], [], id="")
+                entry = self.forget_waiting(row.text, mode, row.queue_id)
+                if entry is None:
+                    raise ControlError("Missing steering receipt.")
+                return entry
+            elif mode == "queue":
+                for i, entry in enumerate(self.waiting):
+                    if entry.mode == mode:
+                        return self.waiting.pop(i)
+            else:
+                raise ControlError("Invalid follow-up plan.")
+        return None
+
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
         try:
-            message: str | None = text
-            while message:
-                if not self.turn(message, images):
-                    break
+            while True:
+                completed = self.turn(text, images)
+                # No send can slip between the last queue claim and reserving the session for settings.
                 with self.lock:
-                    leftovers = self.agent.take_pending(limit=1)
-                    message, parts = leftovers[0] if leftovers else (None, [])
-                    mode = "steer"
-                    images = [("image", base64.b64decode(p["image_url"].split(",", 1)[1])) for p in parts]
-                    if message is None and self.deferred:
-                        message, images = self.deferred.pop(0)
-                        mode = "queue"
-                        parts = [image_part(data) for _, data in images]
-                        parts = [p for p in parts if p]
-                    if message:
-                        entry = self.forget_waiting(message, mode)
-                        self.emit({"type": "user", "text": message, "images": len(images),
-                                   "queue_id": entry.get("id") if entry else None,
-                                   "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
-                    else:
+                    event = "ready" if completed else "failed"
+                    if self._interrupted_event is not None:
+                        event = "interrupted"
+                    plan = self.phase["after"][event]
+                    if plan.get("title") and not self.titling and session.auto_titles():
+                        self.titling = True
+                        threading.Thread(target=self.name, name="firmhand-title", daemon=True).start()
+                    entry = self._next_draft(plan["follow"])
+                    if entry is None:
+                        notice = self._settle(plan)
                         break
-        finally:
-            if self.tail:
-                self.tail.set()
+                    text, images = entry.text, entry.images
+                    pics = [p["image_url"] for _, data in images if (p := image_part(data))]
+                    self.emit({"type": "user", "text": text, "images": len(images), "queue_id": entry.id or None,
+                               "pics": pics, "n": len(self.asked())})
+        except BaseException:
             with self.lock:
-                self.mine()
-                self.busy = False
-                self.stopping = False
-                if self.deferred:
-                    # A failed turn must not silently discard the follow-ups it never started.
-                    self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
-                               "images": [{"name": name, "data": base64.b64encode(data).decode("ascii"),
-                                           "url": (image_part(data) or {}).get("image_url")}
-                                          for _, images in self.deferred for name, data in images]})
-                self.queued.clear()
-                self.waiting.clear()
-                self.deferred.clear()
-                problem = self.apply_pending()
-                state = self.state()
-                # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
-                stopped, self._interrupted_event = self._interrupted_event, None
-                if stopped is not None:
-                    self.emit({**stopped, "state": state})
-                self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+                notice = self._settle(self.phase["after"]["failed"])
+            self._publish_idle(notice)
+            raise
+        self._publish_idle(notice)
+
+    def _settle(self, plan: dict[str, Any]) -> dict[str, Any] | None:
+        receipt = plan["receipt"]
+        if plan.get("discard"):
+            self.generation += 1
+        self._advance("apply")
+        if self.tail:
+            self.tail.set()
+        self.mine()
+        # Only unclaimed drafts go back to the composer. Shell output is never editable input.
+        pending = self.agent.take_queued()
+        outstanding = {row.queue_id for row in pending}
+        drafts = [d for d in self.waiting if d.mode == "queue" or d.id in outstanding]
+        self.waiting.clear()
+        texts = [d.text for d in drafts]
+        images = [{"name": name, "data": base64.b64encode(data).decode("ascii"),
+                   "url": (image_part(data) or {}).get("image_url")} for d in drafts for name, data in d.images]
+        stopped, self._interrupted_event = self._interrupted_event, None
+        if receipt == "interrupted" and stopped is not None:
+            dropped = [row.text for row in pending] + [d.text for d in drafts if d.mode == "queue"]
+            return {**stopped, "not_sent": dropped, "give_back": texts, "returned_images": images}
+        if receipt == "returned" and drafts:
+            return {"type": "returned", "texts": texts, "images": images}
+        return None
+
+    def _publish_idle(self, notice: dict[str, Any] | None, *, announce: bool = True) -> None:
+        problem = None
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self._advance("ready")
+                    if not announce:
+                        return
+                    state = self.state()
+                    # A visible "Stopped" receipt must mean rewind is safe.
+                    if notice:
+                        self.emit({**notice, "state": state})
+                    self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+                    return
+            # Converting an API view can call mlld. Keep the controller responsive during that work.
+            announce = True
+            problem = self.apply_pending() or problem
 
     def apply_pending(self) -> str | None:
-        """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
-        pending, self.pending = self.pending, {}
-        for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
-            if key == "reasoning_effort":
-                value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
+        with self.lock:
+            if not self.phase.get("applyPending"):
+                return None
+            pending, self.pending = self.pending, {}
+        for key in self.rules["settings"]:
+            if key not in pending:
+                continue
+            value = pending[key]
             try:
-                self.configure(key, value)
-            except ControlError as exc:
+                if key == "reasoning_effort":
+                    # Use the applied destination, not a newer selection queued during conversion.
+                    offered = self._efforts
+                    value = session.fit_effort(value, offered)
+                    if value not in offered:
+                        raise ControlError("The reasoning effort of this model cannot be set.")
+                self._apply_setting(key, value)
+            except (ControlError, OSError, ValueError, HistoryError) as exc:
                 return str(exc)
         return None
 
@@ -664,7 +762,7 @@ class Controller:
             parts.append(image_part(data))
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
+            text = self.agent.context(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
             self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
@@ -679,7 +777,7 @@ class Controller:
             # the person read and answers is what the model goes on from. A call that had ended put its own there.
             nonlocal kept
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
-            kept = said_item(self.agent.provider.name, cut) if cut else None
+            kept = said_item(self.agent.provider.name, cut) if cut and self.rules["keepPartial"] else None
             if kept:
                 self.agent.journal("assistant", text=cut)
             self.agent.interrupted()
@@ -692,20 +790,10 @@ class Controller:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
-            pending = self.agent.take_pending()
-            with self.lock:
-                deferred, self.deferred = self.deferred, []
-            pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
-            dropped = [text for text, _ in pending]
-            returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
-                               for _, parts in pending for p in parts]
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
             if ready.is_set() and self._turn_tools > 0:
                 self.report_changes(snap.get("commit"))
-            # the person's own messages as typed go back to the input (not_sent also holds shared `!` output)
-            self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
-                                       "not_sent": dropped, "give_back": list(self.queued),
-                                       "returned_images": returned_images, "kept": bool(kept)}
+            self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "", "kept": bool(kept)}
             return False
         except SessionBusy:
             ready.wait()
@@ -723,16 +811,16 @@ class Controller:
         finally:
             self.agent.tools_gate = None
         ready.wait()
+        if not self.agent.items and not self.agent.meta["turn"]:
+            # The first request never carried its context to an accepted response.
+            self.fresh = True
         self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
                    "elapsed_s": elapsed_s})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
-        if status in ("replied", "done") and not self.titling and session.auto_titles():
-            self.titling = True                           # one try per session opened: a failed one is not repeated
-            threading.Thread(target=self.name, name="firmhand-title", daemon=True).start()
-        return status in ("replied", "done")
+        return status in self.rules["success"]
 
     def report_changes(self, commit: str | None) -> None:
         """After a turn: which files it changed, kept in the journal so the conversation shows it again later."""
@@ -767,13 +855,11 @@ class Controller:
                 inputs.stop_shell(shell[0])
             return
         with self.lock:
-            if not self.busy:
+            if "interrupt" not in self.phase["on"]:
                 return
-            first = not self.stopping
-            self.stopping = True
-        if first:
+            self._advance("interrupt")
             self.emit({"type": "stopping"})
-        self.agent.cancel()
+            self.agent.cancel()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -797,6 +883,7 @@ class Controller:
             if self.shell_proc is not None:
                 raise ControlError("A shell command is already running. Stop it before starting another.")
             self.invalidate_suggestion()
+            generation = self.generation
             self.shell_proc, self.shell_cancel = box, cancel
 
         def started(proc: Any) -> None:
@@ -817,9 +904,10 @@ class Controller:
         if share:
             shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
             with self.lock:
-                if self.busy:
+                route = self.phase.get("share") if generation == self.generation else None
+                if route == "boundary":
                     self.agent.queue_message(shared)
-                else:
+                elif route == "next":
                     try:
                         self.agent.add_user_context(shared)
                     except SessionBusy:
@@ -827,6 +915,8 @@ class Controller:
                         share, self.elsewhere = False, True
                     else:
                         self.mine()
+                else:
+                    share = False
         event = {"type": "shell", "command": command, "rc": rc, "output": clip(output.rstrip("\n")), "shared": share}
         self.emit(event)
         return event
@@ -892,15 +982,27 @@ class Controller:
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
         return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
 
-    def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
-        """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in ui.user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
+    def context_prefix(self, record, shown, n):
+        # The journal counts submissions, while each provider also stores notes, tools and results.
+        # Unaccepted prompts have no transcript row. Cut at the next accepted submission (or the end), not
+        # an earlier identical prompt. Journal indices, including failed attempts, still own the file snapshots.
+        while n < len(shown) and shown[n].get("unaccepted"):
+            n += 1
+            record = None
+        snippet, occurrence = "", None
+        if n < len(shown):
+            firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown[:n + 1] if not e.get("unaccepted")]
+            occurrence = firsts[:-1].count(firsts[-1])
+            snippet = shown[n]["text"].strip()[:200]
+
+        def matches(items):
+            return [i for i, item in enumerate(items) if snippet and snippet in ui.user_item_text(item)]
+
+        recorded = int(record.get("items") or 0) if record is not None else None
+        try:
+            return self.agent.context_prefix(matches, recorded, occurrence)
+        except HistoryError as exc:
+            raise ControlError(str(exc)) from None
 
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()
@@ -932,9 +1034,8 @@ class Controller:
         records = self.messages()
         offset = len(shown) - len(records)                 # records line up with the newest messages
         record = records[n - offset] if 0 <= n - offset < len(records) else None
-        firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
         text = shown[n]["text"]
-        cut = self.cut_point(record, text, sum(1 for f in firsts[:n] if f == firsts[n]))
+        prefix = self.context_prefix(record, shown, n) if what != "code" else None
         changes: list[tuple[str, str]] = []
         if record and record.get("commit") and not self.snaps.disabled:
             try:
@@ -942,7 +1043,7 @@ class Controller:
             except SnapshotError:
                 changes = []
         code, talk = what in ("code", "both"), what in ("conversation", "both")
-        if talk and cut is None:
+        if talk and prefix is None:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
         if code and not talk and not changes:
             raise ControlError("The files have not changed since this message.")
@@ -957,21 +1058,21 @@ class Controller:
                 listing = ", ".join(p for _, p in changes[:20]) + more
             except SnapshotError as exc:
                 raise ControlError(f"The files could not be restored: {exc}") from None
-        if talk and cut is not None:
+        if talk and prefix is not None:
             with self.lock:
-                self.agent.items = self.agent.items[:cut]
-                self.agent.save_transcript()
+                self.agent.save_prefix(*prefix)
                 self.agent.journal("rewind", users=n)
                 self.agent.save_meta()
                 self.mine()
             self.save_messages(records[:max(n - offset, 0)])
-            self.fresh = self.fresh or cut == 0
+            self.fresh = self.fresh or not self.agent.items
             if not code and changes:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
                                         f"the files kept the changes made after it: {listing}.")
         elif code and changes:
+            first = (text.strip().splitlines() or [""])[0]
             self.agent.notes.append(f"[harness] the user put the files back as they were before their message "
-                                    f"“{firsts[n][:80]}”: {listing}.")
+                                    f"“{first[:80]}”: {listing}.")
         return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk,
                 "overwritten": overwritten}
 
@@ -1005,16 +1106,13 @@ class Controller:
             raise ControlError("There is no such reply to branch from.")
         records = self.messages()
         offset = len(shown) - len(records)                 # records line up with the newest messages
-        items, kept = list(self.agent.items), records[:max(n + 1 - offset, 0)]
-        if n + 1 < len(shown):                             # a reply before the last: cut before the next message
-            nxt = n + 1
-            record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
-            firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
-            cut = self.cut_point(record, shown[nxt]["text"], sum(1 for f in firsts[:nxt] if f == firsts[nxt]))
-            if cut is None:
-                raise ControlError("A context edit took the next message out of the transcript, so the conversation "
-                                   "cannot be cut after this reply.")
-            items = items[:cut]
+        kept = records[:max(n + 1 - offset, 0)]
+        at = n + 1 - offset
+        record = records[at] if 0 <= at < len(records) else None
+        prefix = self.context_prefix(record, shown, n + 1)
+        if prefix is None:
+            raise ControlError("A context edit took the next message out of the transcript, so the conversation "
+                               "cannot be cut after this reply.")
         d = session.create(self.cwd, interactive=True, project=session.project_path(session.info(self.dir)) is not None)
         for name in ("config.json", "prompt.md", "snapshots.json"):
             if (self.dir / name).exists():
@@ -1033,16 +1131,12 @@ class Controller:
         session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
-        session.fork_mlld(meta)
+        # Even a full projection has no saved working file or native checkpoint in the new directory.
+        meta["transcript_sha"] = ""
+        session.fork_mlld(meta, self.dir, d)
         session._atomic_write_json(d / ".state" / "meta.json", meta)
-        copy = Agent(d)                                    # writes the transcript with its hash and last good copy
-        copy.log_to_stderr = False
-        copy.start()
-        copy.items = items
-        copy.save_transcript()
-        copy.save_meta()
         title = session.info(self.dir).get("title") or "Untitled"
-        session.set_title(d, title if title.endswith("(branch)") else f"{title} (branch)")
+        self.agent.seed_branch(d, title, prefix)
         return d
 
     IMAGE_FILE_MAX = 20_000_000
@@ -1083,43 +1177,60 @@ class Controller:
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
-        if key == "reasoning_effort":
-            model = self.pending.get("model") or self.agent.cfg.get("model")
-            offered = session.model_efforts(self.agent.cfg, model)
-            if value not in offered:
-                raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
-                                   else f"The reasoning effort of {model} cannot be set.")
         if key in ("progress_updates", "next_question"):
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
-        elif key == "compaction":
-            from firmhand.runtime.compaction import validate
-            try:
-                value = validate(value)
-            except ValueError as exc:
-                raise ControlError(str(exc)) from None
         elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
             raise ControlError(f"{key} cannot be set here.")
+        preview = (value, session.model_efforts(self.agent.cfg, value)) if key == "model" else None
         with self.lock:
-            if self.busy:
+            if key == "reasoning_effort":
+                model, offered = self._preview or (self.agent.cfg.get("model"), self._efforts)
+                if value not in offered:
+                    raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
+                                       else f"The reasoning effort of {model} cannot be set.")
+            if preview:
+                self._preview = preview
+            if self.phase["configure"] == "defer":
                 self.pending[key] = value
                 return
+            self._advance("apply")
+        try:
+            self._apply_setting(key, value)
+        finally:
+            self._publish_idle(None, announce=False)
+
+    def _apply_setting(self, key: str, value: Any) -> None:
+        try:
+            self._write_setting(key, value)
+        finally:
+            if key == "model":
+                with self.lock:
+                    # A second selection can arrive during a slow API conversion.
+                    if "model" not in self.pending:
+                        self._preview = None
+
+    def _write_setting(self, key: str, value: Any) -> None:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(value, gw) if gw else None
+            choice = session.plan_model(self.agent.cfg, value, route)
             if route and route["provider"] != self.agent.provider.name:
                 try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
                     self.agent.switch_api(value, **route)
                 except ValueError as exc:
                     raise ControlError(str(exc)) from None
                 changes.update(route)
-            changes.update(session.model_changes(self.agent.cfg, value))
+            changes.update(choice["parameters"])
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         cfg.update(changes)
         session._atomic_write_json(self.dir / "config.json", cfg)
-        self.agent.cfg.update(changes)
+        with self.lock:
+            self.agent.cfg.update(changes)
+            if key == "model":
+                self._efforts = choice["offered"]
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled

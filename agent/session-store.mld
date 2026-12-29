@@ -1,0 +1,106 @@
+>> Never enable a run tape on the provider process. Only the prepared conversation records reach disk.
+const @frame = @input.stdin
+const @tmp = @input.env.MLLD_FIRMHAND_TMP
+const @metaPath = `${@input.env.MLLD_FIRMHAND_SESSION}/.state/meta.json`
+const @receiptPath = `${@tmp}/image-receipt.json`
+if @input.cli.imageReply == true [
+  let @target = <@receiptPath>
+  => { method: "host:result", id: 2, params: { ...@target, value: @frame.text } }
+]
+const @opened = @input.env.MLLD_FIRMHAND_OPEN == "yes"
+const @event = @frame.event
+if !@event [
+  if @frame.error [ bail @frame.error.message ]
+  if @frame.id == 2 [ => "skip" ]
+  if @frame.id != 1 || !@frame.result.output [ bail "Standalone workspace launch failed" ]
+  let @answer = @frame.result.output | @parse.strict
+  if @answer.status != "done" [
+    let @current = <@metaPath>
+    let @stopped = { ...@current, status: "error", finish_summary: @answer.status }
+    output @stopped to `${@tmp}/meta.json`
+  ]
+  let @finish = ["wait", @opened ? "close" : null, @answer.status != "done" ? "meta" : null, "done"]
+  show @finish.filter(@item != null).join(" ")
+  => @answer
+]
+if @event.type != "host:call" [ => "skip" ]
+if @event.module != "@firmhand/session" || @event.requestId != 1 || !@event.callId [
+  bail "Unexpected standalone session callback"
+]
+const @receipt = { requestId: 1, callId: @event.callId, labels: [".untrusted"] }
+if @event.function == "image" [
+  let @arg = @event.args
+  >> A command in the agent project's sandbox cannot write the user's session directory.
+  >> Only the launcher reads binary files; no command is assembled from the supplied path.
+  output @receipt to @receiptPath
+  let @fields = ["image", @arg.mode, @arg.limit, @arg.source]
+  => @fields.join("\n")
+]
+if @event.function == "read" [
+  let @meta = <@metaPath>
+  let @sha = @input.env.MLLD_FIRMHAND_CURRENT
+  let @path = `${@input.env.MLLD_FIRMHAND_SESSION}/transcript.json`
+  let @draft = @event.args.draft
+  let @resume = @draft != null && @sha == @meta.transcript_sha
+  if @draft != null && !@sha [ bail "Missing pending transcript" ]
+  let @change = match [
+    !@resume && (!@sha || @sha == @meta.transcript_sha) => null
+    * => try <@path>
+  ]
+  let @value = { changed: @change != null, draft: @resume, data: @change.value } | @pretty
+  show "read reply"
+  => { method: "host:result", id: 2, params: { ...@receipt, value: @value } }
+]
+if @event.function != "save" [ bail "Unexpected standalone session callback" ]
+const @packet = @event.args.packet | @parse.strict
+exe @lines(rows) = [
+  >> Prefix each JSON line so mlld writes literal JSONL rather than formatting a single record as an object.
+  let @rowsOut = for @record in @rows [
+    let @json = @record | @pretty
+    let @compact = @json.replaceAll(/\n/g, "")
+    => `|${@compact}`
+  ]
+  => @rowsOut.join("\n")
+]
+if @packet.journal.length [
+  let @journal = @lines(@packet.journal)
+  output @journal to `${@tmp}/journal`
+]
+if @packet.records.length [
+  let @batch = @lines(@packet.records)
+  output @batch to `${@tmp}/records`
+]
+if @packet.info [
+  output @packet.info to `${@tmp}/session.json`
+  output @packet.config to `${@tmp}/config.json`
+  output @packet.task to `${@tmp}/task.md`
+]
+>> The initial submission, pending batch, completed result and final snapshot each have a different
+>> write set. The working copy is checked before appending to the tape and again before publication.
+const @replace = @packet.items != null
+const @working = { items: @packet.items } | @pretty
+const @digest = @replace ? @hash.sha256(@working) : null
+if @replace [
+  output @working to `${@tmp}/transcript.json`
+  let @meta = @packet.meta ?? <@metaPath>
+  let @updated = { ...@meta, transcript_sha: @digest }
+  output @updated to `${@tmp}/meta.json`
+] else if @packet.meta [
+  let @prior = <@metaPath>
+  let @pending = { ...@packet.meta, transcript_sha: @prior.transcript_sha }
+  output @pending to `${@tmp}/meta.json`
+]
+const @write = (@packet.records.length ?? 0) > 0
+const @ops = [
+  @replace && @write ? "check" : null,
+  @write && !@opened ? "open" : null,
+  @write ? "record" : null,
+  @packet.journal.length ? "journal" : null,
+  @packet.info ? "session.json config.json task.md" : null,
+  @replace ? `check transcript:${@digest}` : null,
+  @replace || @packet.meta ? "meta" : null,
+  "reply"
+]
+const @ack = { ...@receipt, value: true }
+show @ops.filter(@item != null).join(" ")
+=> { method: "host:result", id: 2, params: @ack }

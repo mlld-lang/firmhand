@@ -321,22 +321,10 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     picker shows without activating it. The active connection's gateway and overrides must not leak into it."""
     data = materialize(session.read_settings())
     require(isinstance(cid, str) and cid in data["connections"], "Connection not found.", 404)
-    config = data["connections"][cid]["config"]
-    cfg = session.new_config(cwd, interactive=True, overrides={"provider": config.get("provider")
-                                                              or providers.RESPONSES})
-    # Do not let the active connection's gateway or model overrides leak into the selected connection.
-    for key in (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id"):
-        cfg.pop(key, None)
-    prov = providers.get(config.get("provider") or providers.RESPONSES)
-    cfg.update(provider=prov.name, api_base=prov.api_base, api_key_env=None, auth="auto", gateway=None)
-    cfg.update(config)
-    cfg["api_key_env"] = providers.key_env(cfg, prov)       # the provider's own key only at the provider's own address
-    # A profile without an explicit model runs the provider's default (new_config sets it); current answers it.
-    cfg.setdefault("model", session.DEFAULT_MODELS.get(prov.name))
-    gw = config.get("gateway")
-    if gw:
-        cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
-    cfg["connection_id"] = cid
+    # Activate only in the private settings snapshot, never in the saved profiles.
+    activate(data, cid)
+    cfg = session.new_config(cwd, interactive=True, settings=data, fit_reasoning=False)
+    cfg.pop("model_defaults")
     return cfg
 
 

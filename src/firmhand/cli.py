@@ -1,4 +1,4 @@
-"""Command line entry point: the interactive session, headless runs and the subcommands."""
+"""Management commands and session launch adapters for the Firmhand CLI."""
 from __future__ import annotations
 
 import argparse
@@ -8,9 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +16,6 @@ from firmhand import __version__, safepath
 from firmhand.runtime import agent as runtime
 from firmhand.runtime import auth, providers
 
-PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "firmhand"                 # the distribution name; the command and the package are called firmhand
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
 # `firmhand login <service>` saves an API key under the variable the provider reads it from.
@@ -48,39 +45,39 @@ KEY_SERVICES = {
 # services that take the person's Google Cloud sign-in instead of a key: `login` only names the project
 GOOGLE_SERVICES = {"vertex": ("Google Vertex AI", providers.CHAT),
                    "vertex-claude": ("Vertex AI Claude", providers.ANTHROPIC)}
-UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
-                      "run `firmhand` here once and trust the folder.")
 CHECK_TASK = ("This is a connectivity check of the Firmhand harness. Use the mlld tool to run "
               "'run cmd { echo firmhand-check }' and read check_token.txt, then reply with its output.")
 
 
 def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, str]:
     """Two direct calls: one that needs some reasoning, then one that sends its encrypted reasoning back."""
-    import urllib.request
+    from firmhand.host import project
+    from firmhand.host.connection import endpoint, provider_project
+    from firmhand.runtime import mlldlive
 
-    def call(items: list[dict[str, Any]]) -> dict[str, Any]:
-        body = {"model": model, "instructions": "You are a careful assistant.", "store": False, "stream": True,
-                "reasoning": {"effort": "high"}, "include": ["reasoning.encrypted_content"], "input": items}
-        req = urllib.request.Request(f"{api_base.rstrip('/')}/responses", data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
-                                              "User-Agent": runtime.Agent.user_agent})
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            return runtime.read_stream(resp)
-
-    def user(text: str) -> dict[str, Any]:
-        return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
-
-    items = [user("A train leaves at 09:47 and arrives at 14:12; a second leg takes 2h55m after a 38-minute wait. "
-                  "At what time does the trip end? Answer with the time only.")]
-    first = call(items)
-    kept = [{k: it[k] for k in ("type", "id", "summary", "encrypted_content") if k in it}
-            for it in first.get("output", []) if it.get("type") == "reasoning" and it.get("encrypted_content")]
-    if not kept:
+    binary = shutil.which(os.environ.get("FIRMHAND_MLLD_BIN") or "mlld")
+    if not binary:
+        return False, "mlld is not installed"
+    base = api_base.rstrip("/")
+    payload = dict(base=base, model=model, user_agent=runtime.StreamHost.user_agent,
+                   question="A train leaves at 09:47 and arrives at 14:12; a second leg takes 2h55m after a 38-minute "
+                            "wait. At what time does the trip end? Answer with the time only.",
+                   followup="Add 1 hour 5 minutes to that. Time only.")
+    argv = [binary, "serve", "live", "--stdio"]
+    env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"], "FIRMHAND_NEXT_ACCESS": token}
+    with provider_project(project(), *endpoint(base)) as root:
+        with contextlib.closing(mlldlive.LiveMlld(argv, str(root), env, os.devnull)) as live:
+            entry = root / "hosted-reasoning-check.mld"
+            frame = live.request("execute", filepath=str(entry), payload=payload, tape=False).wait(610)
+    result = {} if "error" in frame else json.loads(frame["result"]["output"])
+    count = result.get("count")
+    if type(count) is not int:
+        return False, "reasoning check failed"
+    if not count:
         return False, "no encrypted reasoning item was returned"
-    answer = [{"type": "message", "role": "assistant", "content": it.get("content", [])}
-              for it in first["output"] if it.get("type") == "message"]
-    second = call(items + kept + answer + [user("Add 1 hour 5 minutes to that. Time only.")])
-    return second.get("status") == "completed", f"{len(kept)} item(s) returned and accepted on the next request"
+    if result.get("accepted") is not True:
+        return False, "the follow-up request did not complete"
+    return True, f"{count} item(s) returned and accepted on the next request"
 
 
 def plan_line() -> str:
@@ -175,7 +172,7 @@ def login_google(args: argparse.Namespace) -> int:
     return 0
 
 
-def login_key(args: argparse.Namespace, label: str, provider: str | None, name: str) -> int:
+def login_key(args: argparse.Namespace, label: str, provider: str | None, name: str, *, save: Any = None) -> int:
     from firmhand import session
     preset = {} if args.key_env else session.SERVICES.get(args.service) or {}
     model = None
@@ -196,6 +193,8 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
     if not key:
         print("No key given; nothing was saved.", file=sys.stderr)
         return 1
+    if save is not None:
+        return save(key, places, model)
     said, other_default = save_key(label, provider, name, key, default=args.default, service=args.service,
                                    places=places, model=model)
     print("\n".join(said))
@@ -216,7 +215,7 @@ def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
                 f"your own computer first (ssh -L {port}:127.0.0.1:{port} <this host>), then open the link there.")
     if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
         return (f"This is a container: the sign-in ends at 127.0.0.1:{port} inside it, which your browser cannot "
-                "reach. Sign in on your own machine instead (see docs/container.md), or publish the port.")
+                "reach. Sign in on your own machine instead.")
     return None
 
 
@@ -327,7 +326,7 @@ def cmd_logout(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status(args: argparse.Namespace) -> int:
+def cmd_status(args: argparse.Namespace, *, settings: dict[str, Any] | None = None) -> int:
     """Every credential Firmhand could use, without showing any of them."""
     import os
 
@@ -356,9 +355,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     copilot_ready = copilot.ready()
     if copilot_ready:
         print("GitHub Copilot: configured (official runtime verifies credentials when used).")
-    settings = session.load_settings()
+    if settings is None:
+        settings = session.load_settings()
+    gateway = settings.get("gateway")
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
-          + (" (through the gateway in config.json)" if session.gateway() else ""))
+          + (" (through the gateway in config.json)" if isinstance(gateway, dict) and gateway.get("api_base") else ""))
     print(f"Credentials: {store.path}")
     return 0 if signed_in or found or copilot_ready else 1
 
@@ -424,16 +425,6 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
-def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
-    if prov_name == providers.RESPONSES:
-        return [str(i.get("output") or "") for i in items if i.get("type") == "function_call_output"]
-    if prov_name == providers.ANTHROPIC:
-        return [str(b.get("content") or "") for i in items
-                if i.get("role") == "user" and isinstance(i.get("content"), list)
-                for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
-    return [str(i.get("content") or "") for i in items if i.get("role") == "tool"]
-
-
 def cmd_check(args: argparse.Namespace) -> int:
     """Live check of a provider or the ChatGPT sign-in: model list, then a tiny agent run that streams, calls mlld,
     carries reasoning and harness status messages across requests, and finishes."""
@@ -453,7 +444,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"{exc} Pass --api-base with the service's address.", file=sys.stderr)
             return 2
         preset = {k: v for k, v in (sess.SERVICES.get(service) or {}).items() if k != "api_base"}
-    model_arg = getattr(args, "model", None) or getattr(args, "session_model", None)
+    model_arg = getattr(args, "model", None)
     overrides = {k: v for k, v in (
         ("provider", getattr(args, "provider", None) or preset.get("provider")),
         ("api_base", getattr(args, "api_base", None) or preset.get("api_base")),
@@ -483,7 +474,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         model = model_arg or (CHECK_MODEL if CHECK_MODEL in slugs else (slugs[0] if slugs else None))
         if not model:
             return 1
-        run_cfg: dict[str, Any] = {"model": model, "reasoning_effort": args.effort, "auth": "chatgpt", "max_turns": 6}
+        overrides["auth"] = "chatgpt"
     else:
         problem = sess.credentials_problem(cfg)
         if problem:
@@ -510,31 +501,22 @@ def cmd_check(args: argparse.Namespace) -> int:
         if not model:
             print("Pass --model MODEL (none configured and model list returned none).", file=sys.stderr)
             return 1
-        run_cfg = {**cfg, "model": model, "reasoning_effort": args.effort, "max_turns": 6}
 
+    from firmhand.host import driver
     print(f"  model for the run: {model} (reasoning effort {args.effort})")
-    events: Counter[str] = Counter()
-    with tempfile.TemporaryDirectory(prefix="firmhand-check-") as td:
-        sdir, work = Path(td) / "session", Path(td) / "work"
-        sdir.mkdir()
-        work.mkdir()
-        (work / "check_token.txt").write_text("ok\n", encoding="utf-8")
-        shutil.copyfile(PROMPT, sdir / "prompt.md")
-        (sdir / "task.md").write_text(sess.context_block(work, project=False) + CHECK_TASK + "\n", encoding="utf-8")
-        (sdir / "config.json").write_text(json.dumps({**run_cfg, "workdir": str(work)}), encoding="utf-8")
-        agent = runtime.Agent(sdir)
-        agent.log_to_stderr = False
-        agent.stream_listener = lambda kind, data: events.update([kind])
-        rc = agent.run()
-        meta = json.loads((sdir / ".state" / "meta.json").read_text(encoding="utf-8"))
-        items = json.loads((sdir / "transcript.json").read_text(encoding="utf-8"))["items"]
+    try:
+        with driver.pinned_project(driver.AGENT_DIR):
+            rc, meta, items, events = driver.live_check(store, overrides, model, args.effort, CHECK_TASK)
+    except (driver.Stop, driver.HistoryError, OSError) as exc:
+        report(False, str(exc))
+        return 1
 
     done = meta["status"] == "done"
     report(done, f"agent run: status {meta['status']} after {meta['model_calls']} model calls"
            + ("" if done else f" — {str(meta.get('finish_summary'))[:600]}"))
-    report(events["response.completed"] >= 1 and events["response.output_item.done"] >= 1,
-           f"streaming: {events['response.completed']} completed responses, {sum(events.values())} events")
-    outputs = _tool_outputs(items, prov_name)
+    report(events["completed"] >= 1 and events["items"] >= 1,
+           f"streaming: {events['completed']} completed responses, {events['count']} events")
+    outputs = [i["output"] for i in items if i.get("type") == "function_call_output"]
     report(any("firmhand-check" in o for o in outputs), "function tool call (mlld) accepted and executed")
     if use_chatgpt:
         try:
@@ -568,88 +550,45 @@ def ask_trust(cwd: Path) -> bool | None:
     return pick == 0
 
 
-def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None) -> int:
-    """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
-    task is the next message of an earlier session; `-` reads the task from standard input."""
-    from rich.console import Console
+def connection_arguments(parser):
+    parser.add_argument("--model", help="model ID for this session")
+    parser.add_argument("--effort", help="reasoning effort supported by the selected model")
+    parser.add_argument("--provider", choices=list(providers.PROVIDERS), help="provider for this invocation")
+    parser.add_argument("--api-base", help="API base URL for this invocation")
+    parser.add_argument("--api-key-env", help="environment variable that holds the API key")
 
+
+def run_print(task, cwd, overrides, *, args):
     from firmhand import session, ui, usercommands
-    if task.strip() == "-":
-        task = sys.stdin.read()
-    if not task.strip():
-        print("No task: give it after -p, or use `-p -` and write it to standard input.", file=sys.stderr)
-        return 2
-    d: Path | None = None
-    if resume:
-        d = session.find(resume)
-        if d is None:
-            print(f"No single session matches {resume!r} (see `firmhand sessions --all`).", file=sys.stderr)
-            return 2
-    elif cont or resume is not None:
-        found = session.for_cwd(cwd, interactive_only=False)
-        if found:
-            d = found[0]["path"]
-        else:
-            print("No earlier session in this directory; starting a new one.", file=sys.stderr)
-    console = Console(stderr=True, highlight=False)
-    json_out = sys.stdout if as_json else None
-    if d is not None:
-        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # a session keeps the API it was started with
-            flags = ", ".join("--" + k.replace("_", "-") for k in bound)
-            print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
-                                      overrides={k: v for k, v in overrides.items() if k not in bound})
-    else:
-        trusted = session.trust(cwd) is True
-        if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
-            # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
-            print(UNTRUSTED_HEADLESS, file=sys.stderr)
-        d = session.create(cwd, interactive=False, overrides=overrides)
-        agent = runtime.Agent(d)
-        agent.load_config()
-        problem = session.credentials_problem(agent.cfg)
-        if problem:                                  # before any request: the service would only answer 401
-            from firmhand.runtime import calltrace
-            shutil.rmtree(d, ignore_errors=True)
-            shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
-            print(problem, file=sys.stderr)
-            if as_json:                              # a script reading the events still gets its result line
-                print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
-            return 2
-        # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
-        # text it stands for, as the terminal sends it
-        task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
-        (d / "task.md").write_text(session.context_block(cwd, project=trusted)
-                                   + task + "\n", encoding="utf-8")
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out)
-    if summary:
-        # the answer is what stdout is for: `x=$(firmhand -p ...)` must not take an error for one
-        print(summary, file=sys.stdout if rc == 0 else sys.stderr)
-    return rc
+    from firmhand.host import driver
+
+    output = args.printing
+    trusted = session.trust(cwd) is True
+    if args.resume and trusted:
+        directory = driver.session_directory(args.resume)
+        trusted = runtime.read_json(directory / "config.json", {}).get("project_instructions") is True
+    args.p = usercommands.expand(cwd, task, project=trusted, taken=ui.COMMANDS) or task
+    try:
+        rc = driver.start(args)
+    except driver.SetupNeeded as exc:
+        problem = session.credentials_problem(session.new_config(cwd, interactive=False, overrides=overrides))
+        return output.error(problem or str(exc))
+    except (driver.Stop, driver.HistoryError, runtime.SessionBusy, auth.AuthError, OSError) as exc:
+        return output.error(str(exc), 1)
+    except KeyboardInterrupt:
+        rc = 130
+    return output.error("Interrupted.", rc) if rc == 130 else rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
-
-
-def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
-    """`firmhand "fix the failing test"`: a first word that is not a subcommand is treated as the session's first
-    message. Returns the arguments without it, and the message."""
+def management_command(argv, commands):
+    """Only connection options may precede a management command. Never scan inside a task or subcommand."""
     i = 0
     while i < len(argv):
-        arg = argv[i]
-        if arg == "--":
-            return argv, None
-        if arg.startswith("-"):
-            i += 2 if arg in VALUE_OPTIONS else 1
-            if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
-                i += 1                                  # its optional session ID
-            continue
-        if arg in commands:
-            return argv, None
-        return argv[:i] + argv[i + 1:], arg
-    return argv, None
+        option, sep, _ = argv[i].partition("=")
+        if option not in ("--model", "--effort", "--provider", "--api-base", "--api-key-env"):
+            return argv[i] in commands
+        i += 1 if sep else 2
+    return False
 
 
 def parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
@@ -664,52 +603,14 @@ def parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespac
     return parser.parse_args(argv)
 
 
-def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
-    from firmhand import session
-    if wanted:
-        root = session.sessions_dir()
-        matches = sorted(d for d in root.iterdir() if d.is_dir() and d.name.startswith(wanted)) if root.is_dir() else []
-        if len(matches) != 1:
-            print(f"No single session matches {wanted!r}." if not matches else f"{wanted!r} is ambiguous.", file=sys.stderr)
-            return None
-        return matches[0]
-    found = session.for_cwd(cwd)
-    if not found:
-        print("No earlier session in this directory; starting a new one.", file=sys.stderr)
-        return None
-    if latest:
-        return found[0]["path"]
-    from firmhand import style, tui, ui
-    palette = style.PALETTES[style.detect(session.load_settings().get("theme"))]
-    pick = tui.select("Resume a session", ui.session_rows(found), style=style.pt_style(palette),
-                      subtitle="Esc starts a new session")
-    return found[pick]["path"] if pick is not None else None
-
-
-def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any]) -> int:
-    if not sys.stdin.isatty():
-        print("The interactive session needs a terminal; use `firmhand -p \"<task>\"` for scripts.", file=sys.stderr)
-        return 2
-    from firmhand import session, ui
-    d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
-    resumed = d is not None
-    if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
-        before = d.name
-        d = session.fork(d)
-        print(f"Forked {before} into {d.name}.", file=sys.stderr)
-    if d is None:
-        if session.trust(cwd) is None and ask_trust(cwd) is None:
-            return 0
-        d = session.create(cwd, interactive=True, overrides=overrides)
-    app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
-    if resumed:
-        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
-        for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
-            if key not in bound:
-                app.agent.cfg[key] = value
-    return app.run()
+def session_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("action", nargs="?", choices=["list", "export", "rm"], default="list")
+    p.add_argument("id", nargs="?", help="session ID (a unique prefix is enough)")
+    p.add_argument("--all", action="store_true", help="list sessions from every directory")
+    p.add_argument("--limit", type=int, default=30)
+    p.add_argument("-o", "--output", help="export: write to this file instead of stdout (.html for a web page)")
+    p.add_argument("--html", action="store_true", help="export: a self-contained web page instead of Markdown")
+    p.add_argument("-y", "--yes", action="store_true", help="rm: do not ask")
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -927,7 +828,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 def cmd_acp(args: argparse.Namespace) -> int:
     from firmhand import acp
-    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
+    overrides = {k: v for k, v in (("model", args.model), ("reasoning_effort", args.effort),
                                   ("provider", args.provider), ("api_base", args.api_base),
                                   ("api_key_env", args.api_key_env)) if v}
     return acp.run(overrides)
@@ -1199,53 +1100,24 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
-def main(argv: list[str] | None = None) -> int:
-    raw = sys.argv[1:] if argv is None else list(argv)
-    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
-        print(
-            "Firmhand does not run natively on Windows yet.\n"
-            "Run Firmhand inside WSL2 instead:\n"
-            "  1. PowerShell: wsl --install\n"
-            "  2. Inside WSL2, from a firmhand checkout: sh install.sh",
-            file=sys.stderr,
-        )
-        return 2
-    parser = argparse.ArgumentParser(prog="firmhand", description="An agent harness that leaves the decisions to the model. "
-                                     "Run without a command for an interactive session in the current directory.")
-    parser.add_argument("--version", action="version", version=f"firmhand {__version__}")
-    parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
-                        "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
-    parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
-                        "(text, tool_start, tool_end, context_edit, ..., then result)")
-    parser.add_argument("-c", "--continue", dest="cont", action="store_true",
-                        help="continue the most recent session in this directory (with -p: TASK is its next message)")
-    parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
-                        help="resume a session by ID (prefix), or pick one from this directory")
-    parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
-                        help="with --resume or -c: go on in a copy of the session, leaving it as it was")
-    parser.add_argument("--model", dest="session_model", help="model for this session")
-    parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
-                        help="reasoning effort for this session, among those the model takes (none: thinking off)")
-    parser.add_argument("--provider", choices=list(providers.PROVIDERS),
-                        help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
-                             "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
-                             "(--api-base)")
-    parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
-    parser.add_argument("--api-key-env", help="environment variable that holds the API key")
-    sub = parser.add_subparsers(dest="command")
+def credential_commands(sub: Any, *, google: bool = True) -> None:
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
-                                                                     *GOOGLE_SERVICES],
-                   help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
-                        "vertex and vertex-claude use the Google Cloud sign-in")
+    choices = ["chatgpt", "copilot", *KEY_SERVICES]
+    help_text = "chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key"
+    if google:
+        choices.extend(GOOGLE_SERVICES)
+        help_text += "; vertex and vertex-claude use the Google Cloud sign-in"
+    p.add_argument("service", nargs="?", default="chatgpt", choices=choices, help=help_text)
     p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
                    'or another service that config.json names with "api_key_env"')
     p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
     p.add_argument("--region", help="the region of a regional service (bedrock: default AWS_REGION or us-east-1)")
     p.add_argument("--resource", help="the resource name in an Azure service's address (azure, azure-claude)")
     p.add_argument("--deployment", help="the deployment name an Azure service calls the model by")
-    p.add_argument("--project", help="the Google Cloud project of a Vertex AI service (default GOOGLE_CLOUD_PROJECT)")
+    if google:
+        p.add_argument("--project",
+                       help="the Google Cloud project of a Vertex AI service (default GOOGLE_CLOUD_PROJECT)")
     p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
@@ -1257,6 +1129,30 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        # The frozen launcher and python -m firmhand.cli share the installed entry point.
+        from firmhand.host.driver import console
+        return console()
+    raw = list(argv)
+    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
+        print(
+            "Firmhand does not run natively on Windows yet.\n"
+            "Run Firmhand inside WSL2 instead:\n"
+            "  1. PowerShell: wsl --install\n"
+            "  2. Inside WSL2, from a firmhand checkout: sh install.sh",
+            file=sys.stderr,
+        )
+        return 2
+
+    parser = argparse.ArgumentParser(prog="firmhand", description="An agent harness that leaves the decisions to the model. "
+                                     "Run without a command for an interactive session in the current directory.")
+    parser.add_argument("--version", action="version", version=f"firmhand {__version__}")
+    connection_arguments(parser)
+    sub = parser.add_subparsers(dest="command")
+    credential_commands(sub)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
     p.add_argument("--provider", choices=list(providers.PROVIDERS),
                    help="default: the provider of new sessions")
@@ -1265,13 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--catalog-url", help="override the catalog JSON URL for --sync")
     p.set_defaults(func=cmd_models)
     p = sub.add_parser("sessions", help="list, export or delete sessions")
-    p.add_argument("action", nargs="?", choices=["list", "export", "rm"], default="list")
-    p.add_argument("id", nargs="?", help="session ID (a unique prefix is enough)")
-    p.add_argument("--all", action="store_true", help="list sessions from every directory")
-    p.add_argument("--limit", type=int, default=30)
-    p.add_argument("-o", "--output", help="export: write to this file instead of stdout (.html for a web page)")
-    p.add_argument("--html", action="store_true", help="export: a self-contained web page instead of Markdown")
-    p.add_argument("-y", "--yes", action="store_true", help="rm: do not ask")
+    session_arguments(p)
     p.set_defaults(func=cmd_sessions)
     p = sub.add_parser("trace", help="what each model call of a session was sent and got back")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix; default: the latest session here)")
@@ -1337,15 +1227,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
-    p.add_argument("--model", help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
-    p.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="reasoning effort (default low)")
+    p.add_argument("--model", default=argparse.SUPPRESS,
+                   help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
+    p.add_argument("--effort", default=argparse.SUPPRESS, help="reasoning effort (default low)")
     p.set_defaults(func=cmd_check)
     commands = set(sub.choices)
-    rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
-    args = parse(parser, rest)
-    args.first = first
-    if first is not None and args.task is not None:
-        parser.error(f"give the task once: after -p, or as {first!r} without -p")
+    if not management_command(raw, commands) and raw[:1] != ["--version"]:
+        from firmhand.host.driver import launch
+        return launch(raw, default_tui=True)
+    args = parse(parser, raw)
+    if args.command == "check":
+        args.effort = args.effort or "low"
+        if args.effort not in ("low", "medium", "high"):
+            parser.error("check requires --effort low, medium or high")
     from firmhand import session
     try:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.
@@ -1353,27 +1247,8 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
-    if args.command:
-        return int(args.func(args))
-    cwd = Path.cwd()
-    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
-                                    ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env)) if v}
-    if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
-              "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
-        return 2
-    if args.session_effort and not (args.cont or args.resume is not None):
-        probe = session.new_config(cwd, interactive=False,
-                                   overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
-        offered = session.model_efforts(probe)
-        if args.session_effort not in offered:
-            print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
-                  f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
-            return 2
-    if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
-    return run_interactive(cwd, args, overrides)
+    return int(args.func(args))
+
 
 if __name__ == "__main__":
     sys.exit(main())

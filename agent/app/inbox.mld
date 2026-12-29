@@ -1,0 +1,36 @@
+>> Decide at consumption, not Enter: a turn can finish before the next tool boundary.
+>> The host can apply these transitions atomically without a round trip under the inbox lock.
+exe @inbox() = {
+  >> Reserve a late draft immediately, but only enter the busy state after the handoff.
+  claim: { draft: "submit", close: "leave" },
+  prompt: { draft: "send", shared: "hold", local: "handle", close: "leave", blank: "skip" },
+  local: {
+    sessions: "browse", rename: "rename", "/export": "export",
+    "/model": "change", "/provider": "change", "/effort": "change",
+    "/accounts": "change", "/login": "change", "/logout": "change"
+  },
+  steer: ["draft", "shared"],
+  >> Only unclaimed editor submissions are known unsent. Shell output is never an editable prompt.
+  recover: { draft: "return", shared: "drop" },
+  restore: ["draft"]
+}
+
+>> Live text steering may be accepted before the response ends. Unclaimed steers still precede
+>> separate follow-up turns. ACP has one outstanding request and no outbox.
+exe @streamInbox(client) = [
+  let @web = @client == "web"
+  => {
+    accept: @web ? { steer: "steer", queue: "defer" } : { steer: "reject", queue: "reject" },
+    follow: @web ? ["steer", "queue"] : [], withdraw: @web ? ["queue", "steer"] : []
+  }
+]
+
+>> Match public destination facts locally, including during a locked browser state read. A transport
+>> refusal disables even an explicit opt-in. Images and text behind them wait for the next call.
+exe @steeringRules() = {
+  off: [false, "off"], on: [true, "on"],
+  automatic: { host: "api.openai.com", model: "^gpt-([6-9]|[0-9]{2,})([.-]|$)" },
+  live: { text: true, images: false, behind: false }
+}
+
+export { @inbox, @streamInbox, @steeringRules }

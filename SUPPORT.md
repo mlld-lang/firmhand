@@ -10,6 +10,4 @@ For help and questions about using this project, open an issue with the question
 
 Security problems are not reported in issues: see [SECURITY.md](SECURITY.md).
 
-## Microsoft Support Policy
-
-Support for this project is limited to the resources listed above.
+Use [Firmhand's issue tracker](https://github.com/mlld-lang/firmhand/issues) for questions about this fork.

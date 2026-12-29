@@ -22,13 +22,13 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from firmhand import modelmetadata
+from firmhand.host import models
 from firmhand.runtime import auth, imagefiles, providers
-from firmhand.runtime.agent import DEFAULT_CONFIG, base_model
+from firmhand.runtime.agent import CATALOG, DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
-DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+DEFAULT_MODELS = CATALOG["models"]
+DEFAULT_MODEL = DEFAULT_MODELS[providers.RESPONSES]
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -46,8 +46,8 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "mlld_bin", "mlld_host_session", "shell_environment_policy", "retry_budget_s",
                  "request_max_retries", "stream_max_retries",
-                 "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "send_reasoning", "image_max_bytes",
+                 "unbounded_connection_retries", "stream_idle_timeout_ms", "progress_updates",
+                 "next_question", "send_reasoning", "keep_reasoning_items", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier",
                  "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
@@ -122,29 +122,7 @@ PLACES = {"region": (re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}"), "a region name
           "resource": (re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"), "a resource name like my-resource"),
           "project": (re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]"), "a Google Cloud project ID like my-project")}
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
-CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
-                   "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
-                   "gpt-5.6-sol": 272000, "gpt-5.6-terra": 272000, "gpt-5.6-luna": 272000,
-                   # Anthropic documented model context windows, 2026-11
-                   "claude-fable-5-2": 1000000, "claude-fable-5-1": 1000000, "claude-fable-5": 1000000,
-                   "claude-opus-5-5": 1000000,
-                   "claude-opus-5": 1000000, "claude-opus-4-8": 1000000, "claude-opus-4-7": 1000000,
-                   "claude-opus-4-6": 1000000, "claude-sonnet-4-6": 1000000, "claude-sonnet-5-5": 1000000,
-                   "claude-sonnet-5": 1000000, "claude-haiku-5-5": 1000000, "claude-haiku-4-5": 200000,
-                   "claude-sonnet-4-5": 200000, "claude-opus-4-5": 200000,
-                   # Mainstream third-party models when GET /models omits a context window.
-                   "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "gemini-4-carbon": 1048576,
-                   "gemini-4-argon": 1048576, "gemini-3.8-flash": 1048576, "gemini-3.1-pro-preview": 1048576,
-                   "gemini-2.5-pro": 1048576, "gemini-2.5-flash": 1048576,
-                   "deepseek-v4-pro": 1048576, "deepseek-v4.1-flash": 1048576, "deepseek-v4-flash": 1048576,
-                   "deepseek-chat": 128000, "deepseek-reasoner": 128000,
-                   "kimi-k3.1-pro": 1048576, "kimi-k3": 1048576, "kimi-k2.7-code": 262144, "kimi-k2.6": 262144,
-                   "qwen4-max": 1000000, "qwen3.8-max": 1000000, "qwen3.8-flash": 1000000,
-                   "glm-5.3": 1048576, "glm-5.3-flash": 1048576, "glm-5": 200000, "glm-4.7": 200000,
-                   "MiniMax-M3": 1000000, "MiniMax-M3.1-Flash": 1048576, "minimax-m3": 1000000,
-                   "minimax-m3.1-flash": 1048576, "mistral-large-4": 1048576, "mistral-large-4-0": 1048576,
-                   "devstral-2512": 262144, "gpt-oss-120b": 131072,
-                   "grok-4.7": 500000, "grok-4.6": 500000, "grok-4.5": 500000, "grok-4": 256000}
+CONTEXT_WINDOWS = CATALOG["windows"]
 MODELS_TTL_S = 24 * 3600
 
 
@@ -178,11 +156,6 @@ def read_settings() -> dict[str, Any]:
     if not isinstance(data, dict):
         raise SettingsError(f"{path} must hold a JSON object ({{...}}), not {type(data).__name__}. Fix it, or move "
                             "the file away to start from the defaults.")
-    from firmhand.runtime.compaction import validate
-    try:
-        validate(data.get("compaction"))
-    except ValueError as exc:
-        raise SettingsError(f"{path}: {exc}") from None
     return data
 
 
@@ -204,18 +177,17 @@ def gateway() -> dict[str, Any] | None:
 
 
 def gateway_route(model: str, gw: dict[str, Any]) -> dict[str, Any]:
-    """Provider settings for *model* through the gateway: Claude models (a name containing "claude-") take the
-    Messages API at the base without /v1 (the SDK adds it), or at gw["anthropic_api_base"]; Gemini models (a name
-    containing "gemini-") Chat Completions at the base, since some gateways serve them only there; the rest the
-    Responses API. gw["accounts"] (prefix -> account) goes along: the runtime pins those models to that account."""
+    target = models.target(None, None, model, True)
+    return _gateway_settings(target["protocol"], gw)
+
+
+def _gateway_settings(protocol: str, gw: dict[str, Any]) -> dict[str, Any]:
+    # Only the configured gateway can supply an endpoint. The Messages SDK appends /v1 itself.
     base = str(gw["api_base"]).rstrip("/")
-    route = {"api_key_env": gw.get("api_key_env"), "auth": "api_key", "accounts": gw.get("accounts")}
-    if "claude-" in model:
-        return {"provider": providers.ANTHROPIC, **route,
-                "api_base": gw.get("anthropic_api_base") or (base[:-3] if base.endswith("/v1") else base)}
-    if "gemini-" in model:
-        return {"provider": providers.CHAT, "api_base": base, **route}
-    return {"provider": providers.RESPONSES, "api_base": base, **route}
+    if protocol == providers.ANTHROPIC:
+        base = gw.get("anthropic_api_base") or base.removesuffix("/v1")
+    return {"provider": protocol, "api_base": base, "api_key_env": gw.get("api_key_env"), "auth": "api_key",
+            "accounts": gw.get("accounts")}
 
 
 @contextlib.contextmanager
@@ -256,47 +228,32 @@ def sync_connection(data: dict[str, Any]) -> None:
         profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
+def effort_menu(config: dict[str, Any], names: list[str]) -> dict[str, list[str]]:
+    return models.menu(config, names, models_cache().get("efforts"))
+
+
 def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
-    """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
-    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
-    cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
-    found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
-    return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    return effort_menu(config, [name])[name]
 
 
 def fit_effort(effort: Any, efforts: list[str]) -> Any:
-    """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
-    if not efforts or effort in efforts:
-        return effort
-    levels = modelmetadata.LEVELS
-    at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
-    choices = [e for e in efforts if e != "none"] or efforts
-    return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
+    return models.fit(effort, efforts)
+
+
+def plan_model(config: dict[str, Any], model: str, route: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve at the destination before any transcript conversion mutates the live connection."""
+    current = {"provider": config.get("provider"), "effort": config.get("reasoning_effort")}
+    defaults = config.get("model_defaults") or {}
+    target = {**config, **(route or {}), "reasoning_effort": defaults.get("reasoning_effort", current["effort"])}
+    return models.resolve(target, model, models_cache(), current=current)
 
 
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
-    """Only explicitly configured per-model options override connection defaults. An effort the model does not take
-    becomes the nearest one it does."""
-    # Copilot auto is a router, not the unrelated model named "auto" in a shared catalog.
-    routed = config.get("provider") == providers.COPILOT and model == "auto"
-    options = config.get("model_options") or {}
-    if not options:
-        window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or (None if routed else context_window(model))}
-    else:
-        defaults = config.get("model_defaults") or {}
-        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
-                                                "request_extra", "service_tier")}
-        changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
-        changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-        if not routed and not changed.get("context_window"):
-            changed["context_window"] = context_window(model)
-    effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
-    fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
-    if fitted != effort:
-        changed["reasoning_effort"] = fitted
-    return changed
+    changes = plan_model(config, model)["parameters"]
+    if not config.get("model_options") and changes.get("reasoning_effort") == config.get("reasoning_effort"):
+        changes.pop("reasoning_effort", None)
+    return changes
 
 
 def save_setting(key: str, value: Any) -> None:
@@ -516,10 +473,10 @@ def models_stale() -> bool:
     return time.time() - float(models_cache().get("fetched") or 0) > MODELS_TTL_S
 
 
-def context_window(model: str, *, cache: dict[str, Any] | None = None) -> int | None:
+def context_window(model: str, *, cache: dict[str, Any] | None = None, base: str | None = None) -> int | None:
     known = (models_cache().get("models") or {}) if cache is None else cache
     cached = modelmetadata.clean(known.get(model))
-    bm = base_model(model)
+    bm = base if base is not None else base_model(model)
     return (cached.get("context_window") or CONTEXT_WINDOWS.get(model)
             or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
             or modelmetadata.lookup(model).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
@@ -535,50 +492,52 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               fit_reasoning: bool = True, planner=None, settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
         gw = None
-    route = None
-    if gw:
-        model = str((overrides or {}).get("model") or settings.get("model") or DEFAULT_MODEL)
-        route = {"model": model, **gateway_route(model, gw)}
-    name = ((route or {}).get("provider") or (overrides or {}).get("provider")
-            or settings.get("provider") or providers.RESPONSES)
+    explicit = overrides or {}
+    name = explicit.get("provider") or settings.get("provider") or providers.RESPONSES
+    same = bool(gw) or (settings.get("provider") or providers.RESPONSES) == name
+    target = models.target(name, settings.get("model") if same else None, explicit.get("model"), bool(gw),
+                           planner=planner)
+    route = _gateway_settings(target["protocol"], gw) if gw else {}
+    name = route.get("provider", name)
     prov = providers.get(name)
-    config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
+    config: dict[str, Any] = {"provider": name,
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
                               "auth": "auto",
                               "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
-    same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
     config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
-    config.update(route or {})
+    config.update(route, model=target["model"])
     if interactive:
         config.update(max_turns=None, reasoning_summary="auto")   # no turn cap: the person can interrupt any time
         # Someone is watching: tell them what is happening unless they said no. Headless runs keep the runtime's off.
         config.setdefault("progress_updates", True)
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
-    config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
-                                ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
-                                 "request_extra", "service_tier")}
-    model = str((overrides or {}).get("model") or config.get("model") or "")
-    config.update(model_changes(config, model))
-    config.update(overrides or {})
-    config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
-    config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    config["model_defaults"] = {k: explicit.get(k, config.get(k)) for k in models.PARAMETERS}
+    config.update(explicit)
+    if fit_reasoning:
+        # Resolve once at the final endpoint. An explicit session override outranks a per-model value.
+        choice = models.resolve(config, str(config.get("model") or ""), models_cache(), planner=planner,
+                                saved=explicit.get("reasoning_effort"))
+        config.update({k: v for k, v in choice["parameters"].items() if k not in explicit or k == "reasoning_effort"})
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           fit_reasoning: bool = True) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -590,7 +549,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    config = new_config(cwd, interactive=interactive, overrides=overrides, fit_reasoning=fit_reasoning)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -699,7 +658,11 @@ def find(prefix: str) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def fork_mlld(meta: dict[str, Any]) -> None:
+def fork_mlld(meta: dict[str, Any], source: Path, target: Path) -> None:
+    import shutil
+
+    if meta.get("mlld_store"):
+        shutil.copy2(source / ".state/mlld.jsonl", target / ".state/mlld.jsonl")
     if "mlld_session" in meta:
         meta["mlld_parent_session"] = meta.pop("mlld_session")
 
@@ -712,7 +675,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
     import shutil
 
-    from firmhand.runtime.agent import Agent
+    from firmhand.host.stream import StreamingClient
     if items is None:
         items = _transcript_items(d)
     src = info(d)
@@ -744,14 +707,14 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
-    fork_mlld(meta)
+    fork_mlld(meta, d, new)
     _atomic_write_json(new / ".state" / "meta.json", meta)
-    copy = Agent(new)                               # writes the transcript with its hash and last good copy
-    copy.log_to_stderr = False
-    copy.start()
-    copy.items = list(items)
-    copy.save_transcript()
-    copy.save_meta()
+    with contextlib.closing(StreamingClient(new)) as copy:
+        copy.log_to_stderr = False
+        copy.start()
+        copy.items = list(items)
+        copy.save_transcript()
+        copy.save_meta()
     title = src.get("title") or "Untitled"
     set_title(new, title if title.endswith("(branch)") else f"{title} (branch)")
     return new
@@ -801,40 +764,27 @@ def auto_titles() -> bool:
     return load_settings().get("session_titles", "auto") != "off"
 
 
-def auto_title(d: Path) -> str | None:
+def auto_title(d: Path, *, expected=None) -> str | None:
     """Name a session after its first exchange, with one small call to its own model, and keep the name. Nothing is
     done when the person named it already, or when the call fails: the first line of their message stays the name.
     The model of the session never sees this call, and its tokens are not in the session's cost."""
-    import tempfile
-
     from firmhand import export
-    from firmhand.runtime.agent import Agent
+    from firmhand.host.driver import auxiliary
     if json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
         return None
-    entries = list(export.timeline(d))
+    entries = [e for e in export.timeline(d) if not e.get("unaccepted")]
     asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
     said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
     if not asked:
         return None
     cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
-    with tempfile.TemporaryDirectory(prefix="firmhand-title-") as td:
-        h = Path(td) / "title"
-        h.mkdir()
-        cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False})
-        (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
-        agent = Agent(h)
-        agent.log_to_stderr = False
-        try:
-            agent.start()
-            text = f"The person wrote:\n{asked[:2000]}" + (f"\n\nThe reply began:\n{said[:1000]}" if said else "")
-            agent.items = [agent.provider.user([{"type": "input_text", "text": text}])]
-            _, calls, reply = agent.provider.digest(agent.call_model(), False)
-        except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
-            return None
+    text = f"The person wrote:\n{asked[:2000]}" + (f"\n\nThe reply began:\n{said[:1000]}" if said else "")
+    try:
+        reply = auxiliary(cfg, TITLE_PROMPT, text, expected=expected)
+    except Exception:  # noqa: BLE001 -- a name is a nicety: any failure leaves the session as it was
+        return None
     title = clean_title(reply)
-    if not title or calls or json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    if not title or json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
         return None                                   # named by the person meanwhile: theirs stays
     set_title(d, title)
     return title
@@ -904,7 +854,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
             status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
-            out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
+            warning = export.command_warning(ev.get("command_failures"))
+            out += [*body, f"[{status}, {ev.get('duration_s')}s{warning}]", fence, ""]
             open_console = False
         elif kind == "transcript_edit" and ev.get("viewed"):
             from firmhand.ui import viewed_note
@@ -974,26 +925,78 @@ def set_trust(cwd: Path, trusted: bool) -> None:
         write_settings(data)
 
 
+def context_target(path: Path, boundary: Path, tag: str, home: Path) -> Path | None:
+    """Keep the logical path for the prompt but open only a checked, physical target."""
+    if "\n" in str(path) or "\r" in str(path):
+        return None
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError):  # Includes symlink cycles on Python < 3.13.
+        return None
+    if not target.is_relative_to(boundary):
+        return None
+    # Like discover.sh, don't treat the settings directory as a general source of instructions.
+    if target.is_relative_to(home / "sessions"):
+        return None
+    if tag == "user_instructions":
+        if not target.name.endswith(".md") or target.relative_to(home).parts[0] in ("worktrees", "workspaces"):
+            return None
+    elif home not in boundary.parents and target.is_relative_to(home):
+        # A trusted worktree can be inside Firmhand home, but a containing checkout doesn't own the home.
+        return None
+    return target
+
+
+def context_files(tag: str, base: Path, names: list[str] | tuple[str, ...], root: Path,
+                  home: Path) -> Iterator[tuple[Path, Path]]:
+    """Yield (display path, read path) pairs without opening any files during trust preflight."""
+    if tag == "skill":
+        boundary = base if base == home / "skills" else root
+        folder = context_target(base, boundary, tag, home)
+        if not folder or not folder.is_dir():
+            return
+        paths = sorted(base.glob(f"*/{names[0]}"))
+    else:
+        boundary = home if tag == "user_instructions" else root
+        paths = [base / name for name in names]
+    for path in paths:
+        target = context_target(path, boundary, tag, home)
+        if target and target.is_file():
+            yield path, target
+            if tag != "skill":
+                return
+
+
+def context_excerpts(sources: list[dict], root: Path, home: Path) -> Iterator[dict[str, str]]:
+    for source in sources:
+        tag = source["tag"]
+        for path, target in context_files(tag, Path(source["base"]), source["names"], root, home):
+            with target.open("rb") as f:
+                data = f.read(32004 if tag == "skill" else 160004)
+            yield dict(tag=tag, path=str(path), text=data.decode("utf-8", errors="ignore"))
+
+
 def project_files(cwd: Path) -> list[Path]:
     """AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first."""
     cwd = cwd.resolve()
     root = git_root(cwd) or cwd
+    home = auth.home().resolve()
     dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
-    found = []
-    for d in reversed(dirs):
-        for name in PROJECT_FILES:
-            if (d / name).is_file():
-                found.append(d / name)
-                break
-    return found
+    return [path for base in reversed(dirs)
+            for path, _ in context_files("project_instructions", base, PROJECT_FILES, root, home)]
 
 
-def environment(cwd: Path) -> str:
+def system_facts() -> dict[str, str]:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
     shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
-             f"date: {time.strftime('%Y-%m-%d')}"]
+    return dict(os=f"{os_name} ({platform.machine()})", shell=shell, date=time.strftime('%Y-%m-%d'))
+
+
+def environment(cwd: Path) -> str:
+    facts = system_facts()
+    lines = [f"cwd: {cwd}", f"os: {facts['os']}", f"shell: {facts['shell']} (commands run in bash -lc)",
+             f"date: {facts['date']}"]
     root = git_root(cwd)
     if root:
         lines.append(f"git repository: {root}")
@@ -1002,8 +1005,8 @@ def environment(cwd: Path) -> str:
 
 def user_file() -> Path | None:
     """The person's own instructions for every session: AGENTS.md in $FIRMHAND_HOME."""
-    f = auth.home() / "AGENTS.md"
-    return f if f.is_file() else None
+    home = auth.home().resolve()
+    return next((p for p, _ in context_files("user_instructions", home, PROJECT_FILES[:1], home, home)), None)
 
 
 def front_matter(text: str) -> dict[str, str]:
@@ -1030,27 +1033,57 @@ def front_matter(text: str) -> dict[str, str]:
 
 def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [auth.home() / "skills"]
+    dirs = [auth.home().resolve() / "skills"]
     if project:
         cwd = cwd.resolve()
-        for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
-            dirs += [base / ".agents" / "skills", base / ".firmhand" / "skills"]
+        dirs.extend(project_skill_dirs(git_root(cwd) or cwd, cwd))
     return dirs
+
+
+def project_skill_dirs(root: Path, cwd: Path) -> Iterator[Path]:
+    for base in dict.fromkeys([root, cwd]):
+        yield base / ".agents" / "skills"
+        yield base / ".firmhand" / "skills"
+
+
+def skill_files(cwd: Path, project: bool, *, personal=True) -> Iterator[tuple[Path, Path]]:
+    home = auth.home().resolve()
+    if personal:
+        yield from context_files("skill", home / "skills", ["SKILL.md"], home, home)
+    if project:
+        cwd = cwd.resolve()
+        root = git_root(cwd) or cwd
+        for base in project_skill_dirs(root, cwd):
+            yield from context_files("skill", base, ["SKILL.md"], root, home)
+
+
+def has_project_context(cwd: Path) -> bool:
+    return bool(project_files(cwd) or next(skill_files(cwd, True, personal=False), None))
+
+
+def skill_entries(cwd: Path, project: bool) -> list[dict[str, str]]:
+    """Metadata for slash commands and the legacy interface."""
+    entries = []
+    for f, target in skill_files(cwd, project):
+        try:
+            with target.open(encoding="utf-8", errors="replace") as stream:
+                meta = front_matter(stream.read(8000))
+        except OSError:
+            continue
+        name = meta.get("name") or f.parent.name
+        description = " ".join((meta.get("description") or "").split())[:500]
+        entries.append(dict(name=name, description=description, path=str(f),
+                            disabled=meta.get("disable-model-invocation", "")))
+    return entries
 
 
 def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     """Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a
     description. One entry per name; a later directory (the project's) replaces an earlier one (the person's)."""
     found: dict[str, dict[str, str]] = {}
-    for root in skill_dirs(cwd, project):
-        for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
-            try:
-                meta = front_matter(f.read_text(encoding="utf-8", errors="replace")[:8000])
-            except OSError:
-                continue
-            name = meta.get("name") or f.parent.name
-            found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
-                           "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
+    for entry in skill_entries(cwd, project):
+        visible = _model_invocation(entry.pop("disabled"))
+        found[entry["name"]] = dict(entry, model_invocation=visible)
     return list(found.values())
 
 
@@ -1066,24 +1099,32 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
+    servers = mcp_facts(mcp_names)
     parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [
             (f, "project_instructions") for f in (project_files(cwd) if project else [])]:
-        text = f.read_text(encoding="utf-8", errors="replace")
+        with f.open(encoding="utf-8", errors="replace") as stream:
+            text = stream.read(max_chars + 1)
         if len(text) > max_chars:
-            text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
+            text = text[:max_chars]
+            text += f"\n…[truncated; full file: {f}]"
         parts.append(f'<{tag} path="{f}">\n{text.strip()}\n</{tag}>')
     listed = [s for s in skills(cwd, project) if s["model_invocation"]]
     if listed:
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
         parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
+    if servers:
+        from firmhand import mcp
+        parts.append(mcp.note(**servers))
+    return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
+
+
+def mcp_facts(mcp_names: list[str] | None):
     from firmhand import mcp
     names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
-    if names:
-        parts.append(mcp.note(names, own_command() + " mcp"))
-    return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
+    return dict(names=names, command=own_command() + " mcp") if names else None
 
 
 def own_command() -> str:

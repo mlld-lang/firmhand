@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -87,7 +88,7 @@ def test_web_addresses_of_remotes():
 
 
 def test_commit_and_push_from_the_header_and_the_pr_page_without_gh(client, tmp_path, monkeypatch):
-    monkeypatch.setattr(gitflow.shutil, "which", lambda name: None if name == "gh" else "/usr/bin/" + name)
+    monkeypatch.setattr(gitflow, "shutil", SimpleNamespace(which=lambda name: None))
     cwd = client.hub.cwd
     repo(cwd, tmp_path / "remote.git")
     git(cwd, "remote", "set-url", "--push", "origin", str(tmp_path / "remote.git"))

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -237,29 +238,27 @@ def test_a_nested_repository_with_no_commit_yet_is_left_out_and_undo_stays_on(tm
 def test_the_first_model_call_does_not_wait_for_the_snapshot_but_commands_do(tmp_path, monkeypatch):
     from firmhand import control, snapshots
     real = snapshots.Snapshots.checkpoint
-    taken = {}
+    answered = threading.Event()
+    overlap = []
 
     def slow(self, label):
-        time.sleep(1.0)
-        commit = real(self, label)
-        taken["at"] = time.time()
-        return commit
+        # Hold the snapshot until the tool request arrives, independent of cold interpreter startup time.
+        overlap.append(answered.wait(10))
+        return real(self, label)
     monkeypatch.setattr(snapshots.Snapshots, "checkpoint", slow)
     srv = FakeResponses([[call("mlld", 1, source=shell_script("echo new > made.txt"))], [say("made")]])
-    asked = []
     work = tmp_path / "project"
     work.mkdir()
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(work, interactive=True)
         c = control.Controller(d, work)
-        c.agent.observer = lambda kind, data: asked.append((kind, time.time())) if kind == "model_call" else None
+        c.agent.observer = lambda kind, data: answered.set() if kind == "model_call" else None
         c.send("make a file")
         wait_until(lambda: not c.busy, what="the turn")
     finally:
         srv.close()
-    first_call = asked[0][1]
-    assert first_call < taken["at"]                                       # the model was asked while it was taken
+    assert overlap == [True]
     assert (work / "made.txt").exists()
     assert c.undo()["files"] == [{"status": "A", "path": "made.txt"}]    # and the command came after it
     assert not (work / "made.txt").exists()

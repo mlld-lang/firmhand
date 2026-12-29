@@ -1,0 +1,39 @@
+import { @save, @read, @image } from @firmhand/session
+import { @openSession } from "./session.mld"
+import { @process } from @mlld/run
+import { @direct, @keyName } from "./bootstrap.mld"
+import { @gatewayKey } from "./gateway.mld"
+import { @drive } from "./loop.mld"
+
+>> The launcher pins the workspace. Model arguments can only narrow the execution timeout.
+exe .op:tool:w @script(source, timeout_s, description) = @process(@source, { timeoutMs: @timeout_s * 1000 })
+tools @scripts = { mlld: { call: @script, description: "Run an mlld script" } }
+
+const @data = @input.sdk
+const @args = { ...@data.args, model: @data.plan.model, effort: @data.plan.effort }
+const @initial = @direct(@args, @data.workspace, @data.prompts, @data.facts)
+const @connection = @initial.host.connection
+if @connection.provider != @data.provider || @connection.base != @data.base [ bail "Standalone connection changed" ]
+const @route = @gatewayKey(@initial.options.model, @initial.options.accounts)
+if @route != @data.plan.route [ bail "Standalone gateway account changed" ]
+const @expected = @connection.directKey ? @keyName(@connection.provider) : "none"
+if @input.sdk.credential != @expected [ bail "Standalone credential selection changed during launch" ]
+
+>> Pre-merge #719 builds also support workspaceRun. Require #723's specific denial on an unset,
+>> parent-reserved source from the imported transport before sending a keyed request.
+if @connection.directKey [
+  let @check = @process(::secret @reserved = { from: "env:FIRMHAND_NEXT_ACCESS", as: "CHECK" }
+run cmd { true } using secret:reserved::)
+  if @check.error.code != "POLICY_DENIED" || !@check.error.message.includes("reserved to the parent run") [
+    bail "Standalone API keys require mlld with workspace credential isolation (mlld #723)"
+  ]
+]
+
+const @start = @openSession(@initial, @data, @save, @read, @image)
+
+llm @firmhand(prompt, config) = [
+  let @harness = @mx.llm.harness
+  => @drive(@start, @harness, null)
+]
+const @result = @firmhand(@start.questions[0], { tools: [@scripts] })
+=> { ...@result, session: @data.id }

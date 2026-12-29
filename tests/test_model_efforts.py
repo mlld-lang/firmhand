@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pytest
+from fakes import native_request
 
 from firmhand import cli, modelmetadata, session, ui
 from firmhand.runtime import auth, providers
@@ -48,20 +49,22 @@ def test_levels_are_kept_per_service_and_looked_up_by_the_api_host():
                      "anthropic": {"claude-x": "low max"}, "google-vertex": {"claude-x@default": ""},
                      "twins.example": {"m": "high"}}                # one host, two providers: what both accept
 
+    session._atomic_write_json(auth.home() / "models.json", {"efforts": table})
+
     def look(base, model):
-        return modelmetadata.efforts([table], base, model)
+        return session.model_efforts({"api_base": base}, model)
     assert look(KIMI, "kimi-k3") == ["low", "high", "max"]
     assert look("https://resale.example/v1", "moonshotai/kimi-k3") == ["none", "high"]
     assert look("https://api.anthropic.com", "claude-x") == ["low", "max"]          # a provider without an address
     assert look("https://aiplatform.googleapis.com/v1/projects/p/locations/global", "claude-x") == []
-    assert look("http://127.0.0.1:4000/v1", "kimi-k3") is None                       # a gateway: not known
-    assert look("", "kimi-k3") is None and look(KIMI, "") is None
+    assert look("http://127.0.0.1:4000/v1", "kimi-k3") == list(ui.EFFORTS)  # unknown gateway
+    assert look("", "kimi-k3") == look(KIMI, "") == list(ui.EFFORTS)
     assert modelmetadata.clean_efforts({"h": {"m": "low max", "bad": "loud", "n": 3}, "x": []}) == {"h": {"m": "low max"}}
 
 
 def test_the_bundled_snapshot_has_the_levels_the_services_document():
     def look(base, model):
-        return modelmetadata.efforts([modelmetadata.bundled_efforts()], base, model)
+        return session.model_efforts({"api_base": base}, model)
     assert look(KIMI, "kimi-k3.1-pro") == ["low", "high", "max"]
     assert look("https://open.bigmodel.cn/api/paas/v4", "glm-5.2") == ["none", "high", "max"]
     assert look("https://api.minimax.io/v1", "MiniMax-M3") == ["none", "high"]
@@ -135,7 +138,7 @@ def test_names_said_for_the_levels():
 
 @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-haiku-5-5"])
 def test_claude_turns_thinking_off_for_none_instead_of_sending_an_effort_it_rejects(model):
-    params = providers.Anthropic().params(_dummy_agent(model, "https://api.anthropic.com", effort="none"))
+    params = native_request(providers.ANTHROPIC, _dummy_agent(model, "https://api.anthropic.com", effort="none"))
     assert params["thinking"] == {"type": "disabled"} and "output_config" not in params
 
 
@@ -155,7 +158,7 @@ def test_mistral_medium_35_cli_accepts_documented_efforts(tmp_path, monkeypatch,
     assert captured[0]["reasoning_effort"] == effort
     assert session.model_efforts(captured[0]) == ["none", "high"]
     agent = _dummy_agent(captured[0]["model"], captured[0]["api_base"], effort=effort)
-    assert providers.Chat().body(agent)["reasoning_effort"] == effort
+    assert native_request(providers.CHAT, agent)["reasoning_effort"] == effort
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "xhigh", "max"])

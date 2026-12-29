@@ -1,5 +1,5 @@
 """Conservative change routing, parallel shard execution, and the single required CI result. Standard library only."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -7,9 +7,10 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 
-CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'install-script', 'desktop-dependencies')
+CHECKS = ('scope', 'quality', 'mlld', 'core', 'browser', 'runtime-python39', 'install-script', 'desktop-dependencies')
 
 
 def documentation(path):
@@ -88,16 +89,25 @@ def run_parallel(shards, command):
                 Path(arg.split('=', 1)[1]).parent.mkdir(parents=True, exist_ok=True)
         cmd.append(f'--shard={index}/{shards}')
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return index, proc.returncode, proc.stdout
+        return proc.returncode, proc.stdout
 
-    with ThreadPoolExecutor(max_workers=shards) as pool:
-        results = sorted(pool.map(run_one, range(1, shards + 1)), key=lambda item: item[0])
+    started = time.monotonic()
+    print(f'Starting {shards} parallel shards', flush=True)
     failed = False
-    for index, code, output in results:
-        print(f'=== Shard {index}/{shards} (exit {code}) ===')
-        if output:
-            print(output, end='' if output.endswith('\n') else '\n')
-        failed = failed or code != 0
+    with ThreadPoolExecutor(max_workers=shards) as pool:
+        running = {pool.submit(run_one, i): i for i in range(1, shards + 1)}
+        while running:
+            done, _ = wait(running, timeout=30, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = running.pop(future)
+                code, output = future.result()
+                print(f'=== Shard {index}/{shards} (exit {code}) ===')
+                if output:
+                    print(output, end='' if output.endswith('\n') else '\n')
+                failed = failed or code != 0
+            elapsed = int(time.monotonic() - started)
+            remaining = ', '.join(map(str, running.values())) or 'none'
+            print(f'[{elapsed}s] {shards - len(running)}/{shards} finished; running: {remaining}', flush=True)
     return int(failed)
 
 

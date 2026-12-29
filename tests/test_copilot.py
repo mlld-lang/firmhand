@@ -8,13 +8,15 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 
+from reference_repl import Interactive
 from firmhand import cli, connections, copilot_bridge, session, ui
 from firmhand.runtime import auth, copilot, providers
-from firmhand.runtime.agent import Agent
-from fakes import make_session, meta, transcript, shell_script
+from firmhand.host.stream import StreamingClient as Agent
+from fakes import convert_view, make_session, meta, transcript, shell_script
 
 
 @pytest.fixture(autouse=True)
@@ -164,8 +166,7 @@ def test_stream_accumulates_tool_calls_and_usage_without_executing_them():
         assert result["output"]["content"] == "hello world"
         assert json.loads(result["output"]["tool_calls"][0]["function"]["arguments"])["command"] == "pwd"
         assert result["usage"]["input_tokens_details"]["cached_tokens"] == 4
-        assert emitted[-1]["event"] == "response.completed"
-        assert emitted[-2]["event"] == "response.output_item.done"
+        assert emitted == [{"event": "progress"}, {"event": "progress"}]
     asyncio.run(run())
 
 
@@ -197,14 +198,16 @@ class Wire:
         return data
 
 
-@pytest.mark.parametrize("error_at", ["send", "policy"])
-@pytest.mark.parametrize("terminal_error", [None, "max_tool_turns", "service"])
+@pytest.mark.parametrize("error_at,terminal_error", [
+    (where, error) for where in ("send", "policy") for error in (None, "max_tool_turns", "service")
+] + [("policy", "managed")])
 @pytest.mark.parametrize("supports_reasoning", [None, False, True])
+@pytest.mark.parametrize("native", [False, True, "stream"])
 def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, supports_reasoning,
-                                                               terminal_error, error_at):
+                                                               terminal_error, error_at, native):
     monkeypatch.setitem(sys.modules, "copilot.tools", NS(Tool=Wire))
     async def run():
-        imported, created, cleanup = [], [], []
+        imported, created, cleanup, emitted = [], [], [], []
         policy_calls = 0
         def finish(where):
             if terminal_error is not None and error_at == where:
@@ -215,9 +218,11 @@ def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, su
         async def send(data):
             assert data.messages == [] and data.max_tool_turns == 1
             callback[0]({"type": "assistant.turn_start"})
-            callback[0]({"type": "assistant.message", "data": {"content": "", "toolRequests": [
-                {"toolCallId": "c", "name": "bash", "arguments": {"command": "pwd"}}]}})
-            callback[0]({"type": "assistant.usage", "data": {"inputTokens": 2, "outputTokens": 1}})
+            callback[0]({"type": "assistant.reasoning_delta", "data": {"deltaContent": "private"}})
+            callback[0]({"type": "assistant.message_delta", "data": {"deltaContent": "provisional"}})
+            callback[0]({"type": "assistant.message", "data": {"content": "", "extra": "private", "toolRequests": [
+                {"toolCallId": "c", "name": "bash", "arguments": {"command": "pwd"}, "extra": "private"}]}})
+            callback[0]({"type": "assistant.usage", "data": {"inputTokens": 2, "outputTokens": 1, "extra": "private"}})
             finish("send")
         async def abort():
             cleanup.append("abort")
@@ -231,6 +236,8 @@ def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, su
             nonlocal policy_calls
             policy_calls += 1
             if policy_calls == 2:
+                if terminal_error == "managed":
+                    return {"failClosed": False, "managedKeys": ["permissions"]}
                 finish("policy")
             return {"failClosed": False, "managedKeys": [], "bypassPermissionsDisabled": False}
         async def models():
@@ -245,15 +252,33 @@ def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, su
                    "items": [{"role": "user", "content": "hello"}],
                    "tools": [{"name": "bash", "description": "unchanged description",
                               "parameters": {"type": "object"}}]}
+        if native:
+            if native == "stream":
+                request["stream"] = True
+            request.pop("items")
+            request["events"] = [{"type": "user.message", "data": {"content": "hello", "attachments": []}}]
+            monkeypatch.setattr(copilot_bridge, "history", Mock(side_effect=AssertionError("Python converted history")))
         async def invoke():
             return await copilot_bridge.call(NS(create_session=create, delete_session=delete, list_models=models),
-                NS(SessionHistoryImportConversationRequest=Wire, SendMessagesRequest=Wire), request, lambda msg: None)
-        if terminal_error == "service":
+                NS(SessionHistoryImportConversationRequest=Wire, SendMessagesRequest=Wire), request, emitted.append)
+        if terminal_error == "managed":
+            with pytest.raises(copilot.CopilotError, match="managed settings"):
+                await invoke()
+            assert policy_calls == 2
+        elif terminal_error == "service":
             with pytest.raises(copilot.CopilotError):
                 await invoke()
         else:
             result = await invoke()
-            assert result["output"]["tool_calls"][0]["id"] == "c"
+            if native:
+                assert result["messages"][0]["toolRequests"][0]["toolCallId"] == "c"
+                assert result["usage"] == {"inputTokens": 2, "outputTokens": 1}
+                assert "private" not in json.dumps(result)
+            else:
+                assert result["output"]["tool_calls"][0]["id"] == "c"
+        if native:
+            assert imported == [{"events": request["events"]}]
+        assert emitted == [{"event": "progress"}, {"event": "progress"}]
         params = created[0]
         assert params.get("inference") == ({"reasoning_effort": "low"} if supports_reasoning else None)
         assert params["system_message"] == {"mode": "replace", "content": request["prompt"]}
@@ -272,17 +297,18 @@ def test_sdk_session_is_disposable_one_turn_and_declaration_only(monkeypatch, su
 def test_provider_real_firmhand_loop_executes_mlld_and_sees_edited_transcript(tmp_path, monkeypatch):
     sent = []
     class Bridge:
-        def request(self, operation, data, **kwargs):
+        def request(self, operation, data=None, **kwargs):
+            if operation == "status":
+                return {"authenticated": True, "login": "fixture-user"}
             sent.append(copy.deepcopy(data))
             assert operation == "call" and data["tools"][0]["name"] == "mlld"
             if len(sent) == 1:
                 args = {"source": shell_script("echo done > result.txt"), "description": "Write result"}
-                output = {"role": "assistant", "content": "", "tool_calls": [{"id": "one", "type": "function",
-                    "function": {"name": "mlld", "arguments": json.dumps(args)}}]}
+                output = {"toolRequests": [{"toolCallId": "one", "name": "mlld", "arguments": args}]}
             else:
-                assert any(i.get("role") == "tool" and "exit 0" in i["content"] for i in data["items"])
-                output = {"role": "assistant", "content": "done"}
-            return {"output": output, "usage": {"input_tokens": 30, "output_tokens": 4}, "status": "completed"}
+                assert "exit 0" in json.dumps(data["events"])
+                output = {"content": "done"}
+            return {"model": data["model"], "messages": [output], "usage": {"inputTokens": 30, "outputTokens": 4}}
     monkeypatch.setattr(copilot, "Bridge", Bridge)
     h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test")
     agent = Agent(h)
@@ -297,8 +323,8 @@ def test_provider_real_firmhand_loop_executes_mlld_and_sees_edited_transcript(tm
 def test_copilot_transcripts_convert_to_other_providers():
     items = [{"role": "user", "content": "hello"}]
     for target in (providers.CHAT, providers.RESPONSES, providers.ANTHROPIC):
-        converted = providers.convert(items, providers.COPILOT, target)
-        assert providers.convert(converted, target, providers.COPILOT) == items
+        converted = convert_view(items, providers.COPILOT, target)
+        assert convert_view(converted, target, providers.COPILOT) == items
 
 
 def fake_process(monkeypatch, script):
@@ -416,6 +442,8 @@ def test_refusal_does_not_execute_tool_calls():
             {"toolCallId": "c", "name": "bash", "arguments": {"command": "pwd"}}]}})
         result = turn.result("test")
         assert result["refusal"] == {"type": "content_filter"} and result["output"] == {}
+        native = turn.result("test", native=True)
+        assert native["messages"] == [] and native["usage"]["contentFilterTriggered"]
     asyncio.run(run())
 
 
@@ -539,11 +567,11 @@ def test_tui_copilot_login_is_offered_without_changing_other_choices(monkeypatch
         return answers.pop(0)
     fake = NS(agent=agent, select=choose, adopt_credentials=lambda: True, say=lambda *args: said.append(args[0]))
     monkeypatch.setattr(cli, "login_copilot", lambda args: picked.append((args.default, args.allow_plaintext)))
-    assert ui.Interactive.login(fake)
+    assert Interactive.login(fake)
     assert picked == [(True, True)] and asked == [copilot.storage_notice()]
     # Cancel, or Escape, starts nothing: no device code for a sign-in that would not be kept.
     for _ in range(2):
-        ui.Interactive.login(fake)
+        Interactive.login(fake)
     assert picked == [(True, True)] and len(asked) == 3 and all("nothing was saved" in s for s in said[-2:])
 
 
@@ -604,8 +632,10 @@ def test_active_window_reaches_the_model_and_survives_resume(tmp_path, monkeypat
     seen = []
 
     class Bridge:
-        def request(self, operation, data, **kwargs):
-            seen.append(copy.deepcopy(data["items"]))
+        def request(self, operation, data=None, **kwargs):
+            if operation == "status":
+                return {"authenticated": True, "login": "fixture-user"}
+            seen.append(copy.deepcopy([event["data"] for event in data["events"]]))
             turn = copilot_bridge.Turn(lambda msg: None)
             if len(seen) == 1:
                 turn.event({"type": "session.usage_info", "data": {"tokenLimit": 200000, "currentTokens": 171329}})
@@ -614,7 +644,7 @@ def test_active_window_reaches_the_model_and_survives_resume(tmp_path, monkeypat
             turn.event({"type": "session.usage_info", "data": {"tokenLimit": True}})
             turn.event({"type": "assistant.usage", "data": {"inputTokens": 171329, "outputTokens": 3}})
             turn.event({"type": "assistant.message", "data": {"content": "ok"}})
-            return turn.result(data["model"])
+            return turn.result(data["model"], native=True)
 
     monkeypatch.setattr(copilot, "Bridge", Bridge)
     h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test", context_window=configured)
@@ -637,9 +667,11 @@ def test_copilot_can_report_a_larger_window_on_a_later_turn(tmp_path, monkeypatc
     limits = iter([128000, 272000])
 
     class Bridge:
-        def request(self, operation, data, **kwargs):
-            return {"output": {"role": "assistant", "content": "ok"}, "usage": {"input_tokens": 30},
-                    "status": "completed", "_provider_context_window": next(limits)}
+        def request(self, operation, data=None, **kwargs):
+            if operation == "status":
+                return {"authenticated": True, "login": "fixture-user"}
+            return {"model": data["model"], "messages": [{"content": "ok"}], "usage": {"inputTokens": 30},
+                    "_provider_context_window": next(limits)}
 
     monkeypatch.setattr(copilot, "Bridge", Bridge)
     h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test", context_window=1048576)
@@ -652,9 +684,11 @@ def test_copilot_can_report_a_larger_window_on_a_later_turn(tmp_path, monkeypatc
 
 def test_window_tracks_imported_history_instead_of_disposable_summary(tmp_path, monkeypatch):
     class Bridge:
-        def request(self, operation, data, **kwargs):
-            return {"output": {"role": "assistant", "content": "ok"}, "usage": {"input_tokens": 6230},
-                    "status": "completed", "_provider_context_window": 200000, "_provider_context_tokens": 198000}
+        def request(self, operation, data=None, **kwargs):
+            if operation == "status":
+                return {"authenticated": True, "login": "fixture-user"}
+            return {"model": data["model"], "messages": [{"content": "ok"}], "usage": {"inputTokens": 6230},
+                    "_provider_context_window": 200000, "_provider_context_tokens": 198000}
 
     monkeypatch.setattr(copilot, "Bridge", Bridge)
     h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test", context_window=1048576)
@@ -664,18 +698,18 @@ def test_window_tracks_imported_history_instead_of_disposable_summary(tmp_path, 
     assert agent.meta["input_tokens"] == 6230
 
 
-def test_auto_uses_the_active_window_instead_of_an_unrelated_catalog_default(tmp_path, monkeypatch):
-    monkeypatch.setattr(session, "context_window", lambda slug: 32000)
+def test_auto_uses_the_active_window_instead_of_an_unrelated_catalog_default(tmp_path):
+    session._atomic_write_json(auth.home() / "models.json", {"models": {"auto": {"context_window": 32000}}})
     d = session.create(tmp_path, interactive=True, overrides={"provider": "copilot", "model": "auto"})
     agent = Agent(d)
     agent.start()
     agent.meta["copilot_window"] = {"model": "auto", "limit": 200000}
-    agent.provider.apply_window(agent)
+    agent.restore_sdk_window()
     assert agent.cfg["context_window"] == 200000
 
 
-def test_auto_keeps_explicit_limit_and_other_providers_keep_the_catalog(monkeypatch):
-    monkeypatch.setattr(session, "context_window", lambda slug: 32000)
+def test_auto_keeps_explicit_limit_and_other_providers_keep_the_catalog():
+    session._atomic_write_json(auth.home() / "models.json", {"models": {"auto": {"context_window": 32000}}})
     cfg = {"provider": providers.COPILOT, "model_defaults": {"context_window": 4096}}
     assert session.model_changes(cfg, "auto")["context_window"] == 4096
     assert session.model_changes({"provider": providers.CHAT}, "auto")["context_window"] == 32000
@@ -695,14 +729,15 @@ def test_copilot_status_includes_new_tool_output_without_billing_it(tmp_path, mo
     seen = []
 
     class Bridge:
-        def request(self, operation, data, **kwargs):
-            seen.append(copy.deepcopy(data["items"]))
-            output = {"role": "assistant", "content": "ok"}
+        def request(self, operation, data=None, **kwargs):
+            if operation == "status":
+                return {"authenticated": True, "login": "fixture-user"}
+            seen.append(copy.deepcopy([event["data"] for event in data["events"]]))
+            output = {"content": "ok"}
             if len(seen) == 1:
-                output = {"role": "assistant", "content": "", "tool_calls": [
-                    {"id": "one", "type": "function", "function": {"name": "mlld",
-                     "arguments": json.dumps({"source": "run cmd { printf '%04000d' 1 }"})}}]}
-            return {"output": output, "usage": {"input_tokens": 30}, "status": "completed",
+                args = {"source": "run cmd { printf '%04000d' 1 }"}
+                output = {"toolRequests": [{"toolCallId": "one", "name": "mlld", "arguments": args}]}
+            return {"model": data["model"], "messages": [output], "usage": {"inputTokens": 30},
                     "_provider_context_window": 200000, "_provider_context_tokens": 150000}
 
     monkeypatch.setattr(copilot, "Bridge", Bridge)

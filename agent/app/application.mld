@@ -1,0 +1,31 @@
+>> The host retains the actual payloads. A handoff is the next receive, not an extra effect to predict.
+exe @application(rules, receive, render, execute) = [
+  let @result = loop(endless) [
+    let @step = @input ?? { source: "start", held: 0 }
+    let @event = @receive(@step)
+    if @event.shutdown => done "closed"
+    if @step.source != "entry" [
+      let @closing = match [
+        !@event.busy => "idle"
+        @event.answered => "answered"
+        * => "cut"
+      ]
+      let @ready = @render(@closing)
+      if !@ready => done "closed"
+      continue { source: "entry", held: 0 }
+    ]
+    let @route = @rules.prompt[@event.kind]
+    let @action = @route == "handle" ? @rules.local[@event.command] : @route
+    if !@action => bail "Unknown application event"
+    if @action == "skip" => continue @step
+    if @action == "send" || @action == "leave" [
+      continue { source: @action, held: @step.held }
+    ]
+    let @open = @execute(@action)
+    if !@open => continue { source: "leave", held: @step.held }
+    continue { source: "entry", held: @step.held + (@action == "hold" ? 1 : 0) }
+  ]
+  => @result
+]
+
+export { @application }

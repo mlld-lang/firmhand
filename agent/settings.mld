@@ -1,0 +1,163 @@
+import { @gatewayKey, @gatewayProtocol } from "./gateway.mld"
+import { @catalog, @capabilities, @offered } from "./catalog.mld"
+import { @instructions } from "./context.mld"
+
+>> Match prefixed gateway names to the most specific built-in price and window keys.
+exe @baseModel(model, known) = [
+  let @slug = @model.split("@").at(0).split("/").at(-1).split(":").at(0)
+  let @slugLower = @slug.toLowerCase()
+  if @known.includes(@slugLower) [ => @slugLower ]
+  let @families = ["claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"]
+  let @family = @families.find(@slugLower.includes(@item))
+  if @family [ => @slugLower.slice(@slugLower.indexOf(@family)) ]
+  let @matches = @known.filter(@slugLower.endsWith(`-${@item}`))
+  => @matches.length ? @matches.reduce(@acc.length > @item.length ? @acc : @item, "") : @slug
+]
+
+>> Only the selected model's options are eligible. An explicit null inherits the connection default.
+exe @modelParameters(model, provider, defaults, enabled, selected, window) = [
+  let @routed = @provider == "copilot" && @model == "auto"
+  let @fallback = @routed ? null : @window
+  let @overrides = @selected.mx.keys.filter(@selected[@item] != null)
+  let @changes = @overrides.reduce({ ...@acc, [@item]: @selected[@item] }, {})
+  let @values = { ...@defaults, ...@changes }
+  let @limit = @values.context_window ? @values.context_window : @fallback
+  if !@enabled [ => { context_window: @limit } ]
+  => { ...@values, context_window: @limit }
+]
+
+exe @priceKeys(model, base) = [ => [@model, @base, @base.toLowerCase()] ]
+
+exe @settings(options, prices, host) = [
+  let @base = @baseModel(@options.model, @catalog.pricing.mx.keys)
+  let @keys = @priceKeys(@options.model, @base)
+  let @cached = @keys.map(@prices.cached[@item]).find(@item)
+  let @rates = match [
+    @options.pricing_per_token => @options.pricing_per_token
+    @catalog.pricing[@base] => @catalog.pricing[@base]
+    * => @cached ?? {}
+  ]
+  let @above = @rates.long_above ? @rates.long_above : @catalog.long_above
+  >> Preserve explicit false or null; only an absent flag inherits true.
+  let @flags = { cache_keepalive_s: @catalog.defaults.cache_keepalive_s,
+                 parallel_tool_calls: true, prompt_cache_key: true, ...@options }
+  => {
+    cache_keepalive_s: @flags.cache_keepalive_s, cache_keepalive_max: @options.cache_keepalive_max,
+    max_turns: @options.max_turns, max_cost_usd: @options.max_cost_usd,
+    ...@host.connection, effort: @options.reasoning_effort,
+    model: @options.model, accounts: @options.accounts,
+    reasoning_effort: @options.reasoning_effort ? @options.reasoning_effort : "medium",
+    reasoning_summary: @options.reasoning_summary ?? (@host.tui ? "auto" : null),
+    keep_reasoning_items: @options.keep_reasoning_items ?? true,
+    service_tier: @options.service_tier,
+    parallel_tool_calls: @flags.parallel_tool_calls ? true : false,
+    prompt_cache_key: @flags.prompt_cache_key ? true : false,
+    request_max_retries: @options.request_max_retries ?? 4, stream_max_retries: @options.stream_max_retries ?? 5,
+    retry_budget_s: @options.retry_budget_s, stream_idle_timeout_ms: @options.stream_idle_timeout_ms,
+    interactive: @host.display && !@host.auxiliary && !@host.diagnostic,
+    rates: @rates, long_above: @above - (@above % 1),
+    "auxiliary"?: @host.auxiliary ? true : null,
+    "diagnostic"?: @host.diagnostic ? true : null,
+    prompt: @instructions(@host.prompt), user: @host.user, session: @host.id, chat: @host.chat
+  }
+]
+
+>> A checkpoint can remember a model, not an endpoint, account, or authentication mode.
+>> An explicit choice wins. A new connection starts with its own defaults.
+exe @transition(previous, requested, transfer) = [
+  let @saved = @transfer ? {} : @previous
+  let @model = @requested.model ?? (@saved.model ? @saved.model : @requested.defaultModel)
+  let @changed = @transfer || (@previous.model && @model != @previous.model)
+  let @effort = @requested.effort ?? (@changed ? null : @saved.effort)
+  => { model: @model, effort: @effort, convert: @changed ? true : false }
+]
+
+>> Keep thinking enabled when approximating a saved/configured level. A tie favors the higher level,
+>> regardless of the order in the local catalog.
+exe @preference(value, levels, fallback) = [
+  let @at = @levels.indexOf(@levels.includes(@value) ? @value : @fallback)
+  let @choices = for @level in @levels if @level != "none" [
+    let @delta = @levels.indexOf(@level) - @at
+    => { level: @level, distance: @delta < 0 ? 0 - @delta : @delta, delta: @delta }
+  ]
+  let @on = @choices.sortBy([@item.distance, 0 - @item.delta]).map(@item.level)
+  => @value == "none" ? ["none", ...@on] : [...@on, "none"]
+]
+
+>> The new-session picker previews a switch before there is a controller to ask.
+exe @effortOrder() = [
+  let @levels = @catalog.levels
+  let @fallback = @catalog.defaults.reasoning_effort
+  let @order = for @level in @levels => { [@level]: @preference(@level, @levels, @fallback) }
+  => { ...@order, fallback: @fallback }
+]
+
+exe @fitEffort(value, offered, levels, fallback) = [
+  if !@offered || @offered.includes(@value) [ => @value ]
+  let @order = @preference(@value, @levels, @fallback)
+  => @order.find(@offered.includes(@item))
+]
+
+>> Only /model carries the live choice forward. A provider change or per-model settings reset it.
+>> Explicit choices, including aliases, must be supported by the final model, never approximated.
+exe @resolveEffort(model, offered, levels, fallback, requested, saved, current) = [
+  if @requested != null [
+    if !@offered [ => { error: "This model does not support reasoning effort." } ]
+    let @choice = match [
+      @requested == "off" => "none"
+      @requested == "on" && @offered == ["none", "high"] => "high"
+      * => @requested
+    ]
+    if !@offered.includes(@choice) [ => { error: `Choose a reasoning effort: ${@offered.join(", ")}` } ]
+    => { effort: @choice }
+  ]
+  let @value = match [
+    @saved => @saved
+    @current && @current.provider == @model.provider && !@model.options => @current.effort
+    * => @model.effort
+  ]
+  => { effort: @fitEffort(@value, @offered, @levels, @fallback) }
+]
+
+>> The host has already excluded settings from any other connection. A gateway has the Responses
+>> default even if the underlying profile was last used with another adapter.
+exe @selectTarget(provider, configured, requested, gateway) = [
+  let @fallback = @gateway ? @catalog.models["openai-responses"] : @catalog.models[@provider]
+  let @model = @requested ?? @configured ?? @fallback
+  if @gateway [ => { model: @model, protocol: @gatewayProtocol(@model) } ]
+  => { model: @model }
+]
+
+>> Resolve a whole picker with a single snapshot. A gateway can serve Messages at another host.
+exe @effortMenu(models, host, messagesHost, cached) = [
+  let @metadata = <./model-metadata.json>
+  => for @name in @models [
+    let @messages = @messagesHost && @gatewayProtocol(@name) == "anthropic"
+    let @service = @messages ? @messagesHost : @host
+    => @offered(@name, @service, @cached, @metadata.efforts)
+  ]
+]
+
+exe @fitLevel(value, offered) = [
+  => @fitEffort(@value, @offered, @catalog.levels, @catalog.defaults.reasoning_effort)
+]
+
+exe @resolveModel(input) = [
+  let @model = @input.model
+  let @base = @baseModel(@model, @catalog.pricing.mx.keys)
+  let @caps = @capabilities(@model, @base, @input.host, @input.cache)
+  let @params = @modelParameters(@model, @input.provider, @input.defaults, @input.enabled,
+                                 @input.selected, @caps.window)
+  let @initial = @input.enabled ? @params.reasoning_effort : @input.effort
+  let @facts = { provider: @input.provider, options: @input.enabled, effort: @initial }
+  let @fallback = @catalog.defaults.reasoning_effort
+  let @fit = @resolveEffort(@facts, @caps.offered, @catalog.levels, @fallback,
+                            @input.requested, @input.saved, @input.current)
+  if !@input.defer && @fit.error [ => @fit ]
+  let @resolved = @input.defer ? @params : { ...@params, reasoning_effort: @fit.effort }
+  let @route = @gatewayKey(@model, @input.accounts)
+  => { priceKeys: @priceKeys(@model, @base), parameters: @resolved, offered: @caps.offered, "route"?: @route }
+]
+
+export { @selectTarget, @effortMenu, @effortOrder, @fitLevel, @resolveModel,
+         @baseModel, @modelParameters, @settings, @transition, @resolveEffort }

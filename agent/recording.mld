@@ -1,0 +1,82 @@
+>> Pure constructors for the conversation tape read by history.mld. Only the host can append these records.
+import { @steered } from "./events.mld"
+import { @shellText, @contextBlock } from "./context.mld"
+import { @editTransition } from "./edits.mld"
+import { @userItem } from "./transcript.mld"
+import { @promptTitle } from "./titles.mld"
+const @tool = "harness:firmhand/mlld"
+
+>> The native user record is text-only. Append its snapshot references in the same atomic write.
+exe @userRecord(text, images) = [
+  let @user = { kind: "user", conversation: "main", text: @text }
+  if !@images.length [ => [@user] ]
+  => [@user, { kind: "event", type: "firmhand.images", data: { parts: @images } }]
+]
+
+>> Shared shell context precedes the actual prompt. The first user entry alone gets the project context.
+exe @submission(messages, prefix, initial, restart, state, followup) = [
+  let @context = @prefix.isObject() ? @contextBlock(@prefix) : @prefix
+  let @groups = for @message in @messages [
+    let @shared = for @text in @message.before => { text: @shellText(@text), images: [] }
+    => [...@shared, { ...@message, text: @shellText(@message.text) }]
+  ]
+  let @entries = for @entry in @groups.flat() [
+    let @text = @mx.for.index == 0 ? `${@context}${@entry.text}` : @entry.text
+    => { text: @text, images: @entry.images }
+  ]
+  let @items = for @entry in @entries => @userItem(@entry.text, @entry.images)
+  let @records = for @entry in @entries => @userRecord(@entry.text, @entry.images)
+  let @title = @initial && !@restart ? @promptTitle(@messages[0].text) : null
+  let @visible = @initial && @entries.length == 1 ? [] : @entries
+  let @journal = for @entry in @visible [
+    => { kind: "user", text: @entry.text, images: @entry.images.length }
+  ]
+  let @edit = @editTransition("submit", @state, { followup: @followup, restart: @initial && @restart })
+  let @before = @messages[0].before.map(@shellText(@item))
+  let @steer = @messages.map(@steered(@shellText(@item.text)))
+  let @ack = @followup && !@edit.replace && @before.length ? { before: @before } : {}
+  let @task = @initial && !@restart ? `${@context}${@messages[0].text}` : null
+  => { "task"?: @task, items: @items, records: @records.flat(), "title"?: @title, journal: @journal,
+       edit: @edit, ack: @ack, steer: @steer }
+]
+
+exe @callRecord(call) = [
+  => [{ kind: "tool_call", tool: @tool, toolUseId: @call.call_id, args: @call.args ?? {} }]
+]
+
+exe @resultRecord(id, labels, failed, output) = [
+  let @fields = match [
+    @labels.includes(".secret") => {}
+    @failed => { outcome: "failed", error: @output }
+    * => { value: @output }
+  ]
+  => [{ kind: "tool_result", tool: @tool, toolUseId: @id, labels: @labels, ...@fields }]
+]
+
+exe @assistant(batch, model) = [
+  let @reply = @batch.reply
+  let @message = @reply.output | @pretty
+  => {
+    kind: "assistant", conversation: "main", model: @reply.model || @model,
+    message: @message, toolUseIds: @batch.calls, stopReason: @reply.status
+  }
+]
+
+>> The assistant and its first checkpoint are indivisible. A tool batch closes with a second checkpoint;
+>> that also works for crash recovery, where only the saved turn and usage remain.
+exe @checkpoint(batch, model, notes, replacement, account, pending, rollback) = [
+  let @base = {
+    turn: @batch.turn, usage: @batch.usage, notes: @notes, account_tag: @account, "selection"?: @batch.selection,
+    "rollback"?: @rollback
+  }
+  let @data = @replacement == null ? @base : { ...@base, replace: @replacement }
+  if @pending [
+    let @intent = { ...@data, ids: @batch.calls, output_count: @batch.reply.output.length }
+    => [@assistant(@batch, @model), { kind: "event", type: "firmhand.batch", data: @intent }]
+  ]
+  let @end = { kind: "event", type: "firmhand.context", data: @data }
+  if !@batch.reply || @batch.calls.length [ => [@end] ]
+  => [@assistant(@batch, @model), @end]
+]
+
+export { @userRecord, @submission, @callRecord, @resultRecord, @checkpoint }

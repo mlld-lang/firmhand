@@ -1,0 +1,6 @@
+policy @terminal = { * { capabilities: { deny: ["cmd:*", "sh", "node", "js", "py", "network"] } } }
+
+import { @receive, @render, @execute } from @firmhand/terminal
+import { @application } from "./app/application.mld"
+
+=> @application(@input.sdk.rules, @receive, @render, @execute)

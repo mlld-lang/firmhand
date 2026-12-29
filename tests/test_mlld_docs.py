@@ -60,13 +60,13 @@ def test_intro_uses_the_live_binary_even_on_a_different_script_path(tmp_path, mo
     assert out.startswith("selected intro\n[exit 0"), out
 
 
-def test_missing_or_incompatible_mlld_reports_the_problem(tmp_path, monkeypatch):
-    monkeypatch.setenv("PATH", str(tmp_path))
-    assert "not found on PATH" in run_intro(tmp_path / "missing")
+def test_missing_or_incompatible_mlld_reports_the_problem(tmp_path):
+    # Only the workspace binary is missing. The host interpreter's launcher still needs PATH (e.g. dirname).
+    assert "not found on PATH" in run_intro(tmp_path / "missing", mlld_bin="firmhand-missing-mlld")
     binary = tmp_path / "mlld"
     binary.write_text("#!/bin/sh\nexit 1\n")
     binary.chmod(0o755)
-    out = run_intro(tmp_path / "unsupported")
+    out = run_intro(tmp_path / "unsupported", mlld_bin=str(binary))
     assert "serve live --stdio" in out and "[exit 1" in out
 
 

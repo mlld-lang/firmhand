@@ -1,5 +1,16 @@
 # Releasing Firmhand
 
+## Release blockers
+
+Publishing jobs require `mlld-lang/firmhand` and the full CI checks on the release commit. A successful local
+build does not establish a release channel. Before tagging or enabling publication:
+
+- Confirm repository ownership, package name availability and PyPI trusted publishing settings.
+- Check the desktop package homepage and publishing destination agree. Only the canonical repository's
+  `publish=true` builds enable update checks. Test a signed upgrade before advertising automatic updates.
+- Verify the separate [mlld installation](../README.md#running) on each target platform. The wheel and frozen
+  CLI include the agent project, not the mlld executable. A passing `--version` check does not exercise mlld.
+
 ## Required checks
 
 Both the tag-triggered PyPI release and the manually triggered desktop release call
@@ -10,6 +21,7 @@ different commit on `main`.
 The shared checks include:
 
 - one quick gate for Python lint, JavaScript/workflow syntax, CI contracts, documentation assets and package builds;
+- a build of the pinned minimum mlld on each OS for the core and browser jobs;
 - non-browser tests on macOS and Linux, each on Python 3.10 and 3.14;
 - real-browser tests on both macOS and Linux, on Python 3.10, in three deterministic shards per OS;
   Chrome is required, so a missing browser fails rather than silently skipping the suite;
@@ -26,8 +38,8 @@ cancellation of superseded ordinary CI runs do not bypass or cancel a release ca
 Desktop packaging does not repeat the entire source test suite after the shared checks succeed. Each native build
 runner still installs and audits its own dependencies, exercises the build libraries, builds the self-contained CLI,
 and runs that **built executable** with `--version` in an isolated home before creating the installers.
-These checks use fake model providers; they do not need model API credentials. Real-provider compatibility checks
-are a separate, optional nightly workflow and are not release gates.
+These checks use fake model providers; they do not need model API credentials. The optional nightly live check
+is not a release gate. It needs an mlld executable on the runner, which the nightly workflow does not install.
 
 ## Desktop build dependencies
 
@@ -63,20 +75,19 @@ npm run test:updates
 
 ## Platform targets
 
-- CLI and web: macOS and Linux, including Linux under WSL2. Native Windows: **coming soon**.
+- CLI and web: macOS and Linux, including Linux under WSL2. Native Windows is not supported.
 - Desktop: macOS Apple Silicon/Intel and Linux x64; the release matrix uses native macOS runners and Ubuntu 24.04.
   Linux outputs are AppImage, deb and x86_64 RPM (for Fedora). The Ubuntu runner installs `rpm` and `xz-utils`
   for RPM packaging. All three formats are kept as workflow artifacts and, when `publish` is enabled, uploaded
   to the draft GitHub release. This does not create a dnf repository. Other Linux distributions are not tested
   by this matrix; Linux ARM64 desktop packages and WSL2 desktop GUI builds are not covered.
-  Native Windows desktop: **coming soon**.
 
 A configured workflow is not evidence that a signed installer has shipped. See
 [desktop/README.md](../desktop/README.md) for signing, notarization and update-feed requirements.
 
 ## Before publishing
 
-1. Confirm the applicable Microsoft open-source, security, third-party and branding approvals with the maintainers.
+1. Resolve the [release blockers](#release-blockers) and review licensing, attribution and signing requirements.
 2. Review the release diff, update the changelog and keep CLI/runtime/desktop release versions aligned.
 3. In repository settings, configure the PyPI trusted publisher for `release.yml` and the `pypi` environment;
    restrict release-tag creation and configure any required environment reviewers. These settings are not created
@@ -104,7 +115,7 @@ Do not treat local partial test results or dependency-audit success as a substit
 
 ## Desktop update acceptance
 
-The official feed is `microsoft/Firmhand` GitHub releases. The application stores its update channel explicitly;
+After configuring the fork's feed, verify the following. The application stores its update channel explicitly;
 plain numeric preview versions are not treated as stable automatically. Release discovery uses only public metadata
 and never needs the user's GitHub or model credentials. After selecting a newer version, the native updater is pinned
 to that release's metadata and assets. SHA-512 validation and native macOS signature verification remain enabled.
@@ -123,6 +134,3 @@ Before advertising automatic updates, test two consecutive signed builds with th
    RPM clients should offer the matching RPM download for a manual dnf upgrade, not an AppImage or deb.
 5. For an unsigned preview, confirm the button opens the correct architecture's official installer instead of native
    installation. Clearly label the manual-install requirement in the release notes.
-
-The published 0.1.0/0.1.1 clients require a one-time manual installation of a release containing the new updater.
-Repository code and offline tests cannot retroactively repair those binaries or prove a signed end-to-end upgrade.

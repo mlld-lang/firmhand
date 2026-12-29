@@ -1,0 +1,351 @@
+import { @display, @event, @readBlock, @progress } from "./sse.mld"
+import { @failure, @deployment, @inputText } from "./openai.mld"
+import { @mlldTool } from "../tools.mld"
+
+exe @part(block) = [
+  if @block.type == "input_image" [
+    let @url = @block.image_url
+    if @url.startsWith("data:") [
+      let @parts = @url.slice(5).split(";base64,")
+      => { type: "image", source: { type: "base64", media_type: @parts[0], data: @parts[1] } }
+    ]
+    => { type: "image", source: { type: "url", url: @url } }
+  ]
+  if @block.type == "input_text" || @block.type == "output_text" [ => { type: "text", text: @block.text } ]
+  => @block
+]
+
+>> Responses and gateways may issue IDs with pipes or more than 64 characters.
+>> Map only on the wire so call/result links and withholding keys on tape never change.
+exe @toolId(id) = [
+  if @id.match(/^[a-zA-Z0-9_-]{1,64}$/) [ => @id ]
+  let @stem = @id.replaceAll(/[^a-zA-Z0-9_-]/, "_").slice(0, 48).replaceAll(/^_+|_+$/, "")
+  let @prefix = @stem ? @stem : "call"
+  => `${@prefix}_${@hash.sha256(@id, 12)}`
+]
+
+exe @toBlocks(it, raw) = [
+  if @it.type == "function_call_output" [
+    => [{ type: "tool_result", tool_use_id: @raw ? @it.call_id : @toolId(@it.call_id), content: @it.output }]
+  ]
+  if @it.type == "function_call" [
+    let @parsed = try @it.arguments | @parse.strict
+    let @args = @parsed.ok && @parsed.value.isObject() ? @parsed.value : {}
+    => [{ type: "tool_use", id: @raw ? @it.call_id : @toolId(@it.call_id), name: @it.name, input: @args }]
+  ]
+  let @thinking = @it.vendor.anthropic
+  if @thinking.type == "thinking" && @thinking.signature [ => [@thinking] ]
+  if @thinking.type == "redacted_thinking" && @thinking.data [ => [@thinking] ]
+  if @it.content.isString() [ => [{ type: "text", text: @it.content }] ]
+  let @content = @it.content ?? []
+  => @content.map(@part(@item)).filter(@item.type != "text" || @item.text)
+]
+
+exe @append(messages, it, system, raw) = [
+  if @it.type == "reasoning" [ => @messages ]
+  let @end = @messages.length - 1
+  let @last = @messages[@end]
+  if @system && @it.role == "developer" && @last.role == "user" [
+    => [...@messages, { role: "system", content: @inputText(@it.content) }]
+  ]
+  let @blocks = @toBlocks(@it, @raw)
+  if !@blocks [ => @messages ]
+  let @assistant = @it.role == "assistant" || @it.type == "function_call"
+  let @role = @assistant ? "assistant" : "user"
+  let @results = @it.type == "function_call_output" && @last.content[0].type == "tool_result"
+  if @last.role == @role && (@assistant || @results) [
+    let @joined = { role: @role, content: [...@last.content, ...@blocks] }
+    => [...@messages.slice(0, @end), @joined]
+  ]
+  => [...@messages, { role: @role, content: @blocks }]
+]
+
+exe @marked(msg, points, i, demote) = [
+  if @msg.role == "system" && @demote [ => { role: "user", content: @msg.content } ]
+  if !@points.includes(@i) || !@msg.content.isArray() [ => @msg ]
+  let @end = @msg.content.length - 1
+  let @last = @msg.content[@end]
+  if @last.cache_control || @last.type == "thinking" || @last.type == "redacted_thinking" [ => @msg ]
+  let @markedBlock = { ...@last, cache_control: { type: "ephemeral" } }
+  => { ...@msg, content: [...@msg.content.slice(0, @end), @markedBlock] }
+]
+
+>> Keep the automatic final breakpoint plus up to three earlier request prefixes. Never mark a signature.
+exe @cache(messages) = [
+  let @candidates = for @msg in @messages [
+    let @next = @mx.for.index + 1
+    let @index = @msg.role == "system" ? @next - 2 : @next - 1
+    => @msg.role != "assistant" && @messages[@next].role == "assistant" ? @index : null
+  ]
+  let @used = @messages.map(@item.content).flat().filter(@item.isObject() && @item.cache_control).length
+  let @points = @used >= 3 ? [] : @candidates.filter(@item != null).reverse().slice(0, 3 - @used)
+  let @wire = for @msg in @messages [
+    let @next = @mx.for.index + 1
+    => @marked(@msg, @points, @mx.for.index, @next < @messages.length && @messages[@next].role != "assistant")
+  ]
+  => @wire
+]
+
+>> A dropped stream can leave an unsigned thinking block in the editable Messages history.
+exe @sendable(block) = match @block.type [
+  "thinking" => @block.signature
+  "redacted_thinking" => @block.data
+  "text" => @block.text
+  * => true
+]
+
+exe @resultsOnly(msg) = [
+  => @msg.role == "user" && @msg.content.isArray() && !@msg.content.some(@item.type != "tool_result")
+]
+
+exe @joinResults(messages, msg) = [
+  let @end = @messages.length - 1
+  let @last = @messages[@end]
+  if @end >= 0 && @resultsOnly(@msg) && @resultsOnly(@last) [
+    let @joined = { ...@last, content: [...@last.content, ...@msg.content] }
+    => [...@messages.slice(0, @end), @joined]
+  ]
+  => [...@messages, @msg]
+]
+
+>> The editable view, like the tape, retains the original withholding key across API switches.
+exe @wireBlock(block) = [
+  if @block.type == "tool_use" && @block.id.isString() [ => { ...@block, id: @toolId(@block.id) } ]
+  if @block.type == "tool_result" && @block.tool_use_id.isString() [
+    => { ...@block, tool_use_id: @toolId(@block.tool_use_id) }
+  ]
+  => @block
+]
+
+exe @nativeMessages(items, system) = [
+  let @clean = for @row in @items [
+    let @parts = @row.content
+    => @parts.isArray() ? { ...@row, content: @parts.filter(@sendable(@item)).map(@wireBlock(@item)) } : @row
+  ]
+  let @rows = @clean.filter(@item.content).reduce(@joinResults(@acc, @item), [])
+  let @messages = for @msg in @rows [
+    let @next = @mx.for.index + 1
+    let @allowed = @system && (@next == @rows.length || @rows[@next].role == "assistant")
+    => @msg.role == "system" && !@allowed ? { ...@msg, role: "user" } : @msg
+  ]
+  => @messages
+]
+
+>> The trace stores unmarked items and indices. Prior request ends can move after an edit;
+>> step back over signatures and reserve the last message for the automatic breakpoint.
+exe @nativePoints(messages, ends) = [
+  let @used = @messages.map(@item.content).flat().filter(@item.isObject() && @item.mx.keys.includes("cache_control"))
+  if @used.length >= 3 || !@ends [ => [] ]
+  let @eligible = for @msg in @messages [
+    let @parts = @msg.content
+    let @last = @parts.isArray() ? @parts.slice(-1)[0] : null
+    let @signed = @last.type == "thinking" || @last.type == "redacted_thinking"
+    let @ok = @last.isObject() && !@signed && !@last.mx.keys.includes("cache_control")
+    let @current = @mx.for.index
+    let @role = @msg.role == "user" || @msg.role == "assistant"
+    => @role && @ok && @current < @messages.length - 1 ? @current : null
+  ]
+  let @recent = @eligible.filter(@item != null).reverse()
+  let @targets = for @end in @ends => @recent.find(@item < @end)
+  => @recent.filter(@targets.includes(@item)).slice(0, 3 - @used.length).reverse()
+]
+
+exe @anthropicBody(cfg, items) = [
+  let @name = @cfg.model.toLowerCase().replace(/^.*?claude-/, "claude-")
+  let @old = @name.match(/^claude-(3|haiku-4-5|sonnet-4-[05]|opus-4-[015])/)
+  let @new = @name.match(/^claude-(opus|sonnet|haiku|fable)-([6-9]|\d{2,})/)
+  let @system = @new || @name.match(/^claude-(opus-5|opus-4-8|sonnet-5-5|haiku-5-5|fable-5|mythos)/)
+  let @messages = match [
+    @cfg.provider_history => @nativeMessages(@items, @system)
+    * => @cache(@items.reduce(@append(@acc, @item, @system, false), []))
+  ]
+  let @tool = @mlldTool(@cfg.user)
+  let @schema = {
+    name: @tool.name, description: @tool.description, input_schema: @tool.parameters, eager_input_streaming: true
+  }
+  let @effort = @cfg.reasoning_effort ?? "medium"
+  let @style = { type: "adaptive", "display"?: @cfg.reasoning_summary ? "summarized" : null }
+  let @thinking = match [
+    @old => {}
+    @effort == "off" || @effort == "none" => { thinking: { type: "disabled" } }
+    * => { thinking: @style, output_config: { effort: @effort } }
+  ]
+  let @stream = @cfg.provider_history ? {} : { stream: @cfg.stream ?? true }
+  let @choice = @cfg.parallel_tool_calls ? null : { type: "auto", disable_parallel_tool_use: true }
+  => {
+    model: @deployment(@cfg.model, @cfg.accounts), system: @cfg.prompt, messages: @messages,
+    tools: @cfg.auxiliary ? [] : [@schema],
+    cache_control: { type: "ephemeral" }, "tool_choice"?: @choice,
+    ...@stream,
+    max_tokens: @cfg.max_output_tokens ? @cfg.max_output_tokens : (@old ? 64000 : 128000), ...@thinking
+  }
+]
+
+exe @streamRequest(cfg, items) = [
+  let @params = @anthropicBody(@cfg, @items)
+  => { body: @params, points: @nativePoints(@params.messages, @cfg.request_ends) }
+]
+
+exe @markedBody(request) = [
+  let @messages = for @msg in @request.body.messages => @marked(@msg, @request.points, @mx.for.index, false)
+  => { ...@request.body, messages: @messages, stream: true }
+]
+
+exe @outputItem(block) = [
+  if @block.type == "tool_use" [
+    let @args = @block.input | @pretty
+    => { type: "function_call", name: @block.name, call_id: @block.id, arguments: @args }
+  ]
+  let @text = @block.type == "text"
+  let @content = @text ? [{ type: "output_text", text: @block.text }] : []
+  => { type: "message", role: "assistant", content: @content, "vendor"?: @text ? null : { anthropic: @block } }
+]
+
+exe @partialUse(content, stop) = [
+  => @stop != "tool_use" && @stop != "refusal" && @content.some(@item.type == "tool_use")
+]
+
+exe @message(data, wire = false) = [
+  if @data.error [ => @failure(@data, null, null) ]
+  let @stop = @data.stop_reason
+  if !@stop || !@data.content.isArray() [ => { status: "interrupted" } ]
+  let @cut = @stop == "max_tokens" || @stop == "model_context_window_exceeded"
+  let @refused = @stop == "refusal"
+  if @data.content.some(@item == null) || @partialUse(@data.content, @stop) [ => { status: "interrupted" } ]
+  let @u = @data.usage
+  let @read = @u.cache_read_input_tokens ?? 0
+  let @write = @u.cache_creation_input_tokens ?? 0
+  let @usage = {
+    input_tokens: (@u.input_tokens ?? 0) + @read + @write, output_tokens: @u.output_tokens ?? 0,
+    input_tokens_details: { cached_tokens: @read, cache_write_tokens: @write }
+  }
+  if @wire [
+    let @details = { reason: @stop, "stop_details"?: @data.stop_details }
+    => {
+      status: @cut ? "incomplete" : "completed", model: @data.model, usage: @usage, stop_reason: @stop,
+      output: @data.content, input_transformations: @data.input_transformations,
+      refusal: @refused ? (@data.stop_details ?? { type: "refusal" }) : null,
+      incomplete_details: @cut || @refused ? @details : null
+    }
+  ]
+  => {
+    status: @cut ? "incomplete" : "completed", model: @data.model, usage: @usage,
+    output: @refused ? [] : @data.content.map(@outputItem(@item)),
+    refusal: @refused ? (@data.stop_details ?? { type: "refusal" }) : null,
+    incomplete_details: @cut ? { reason: @stop } : null
+  }
+]
+
+exe @extendBlock(state, delta, live) = [
+  let @block = @state.block
+  if @delta.type == "signature_delta" [
+    if @block.type != "thinking" || !@delta.signature.isString() [ => null ]
+    if @live [ @progress(@live, "thinking", 0) ]
+    let @signature = `${@block.signature ?? ""}${@delta.signature}`
+    => { ...@state, block: { ...@block, signature: @signature } }
+  ]
+  let @field = match @delta.type [
+    "thinking_delta" => "thinking"
+    "text_delta" => "text"
+    "input_json_delta" => "partial_json"
+    * => null
+  ]
+  >> Anthropic may add new delta types. Never skip a damaged fragment of a local tool call.
+  if !@field [ => @block.type == "tool_use" ? null : @state ]
+  let @piece = @delta[@field]
+  if !@piece.isString() [ => null ]
+  if @field == "partial_json" [
+    if @block.type != "tool_use" [ => @state ]
+    if @live [ @progress(@live, "writing", @piece.length) ]
+    => { ...@state, raw: `${@state.raw}${@piece}` }
+  ]
+  if @block.type != @field [ => null ]
+  if @live [
+    let @eventName = @field == "thinking" ? "response.reasoning_summary_text.delta" : "response.output_text.delta"
+    @display(@live, @eventName, @piece)
+  ]
+  let @value = `${@block[@field] ?? ""}${@piece}`
+  => { ...@state, block: { ...@block, [@field]: @value } }
+]
+
+exe @finishBlock(block, raw) = [
+  if @block.type != "tool_use" || !@raw [ => @block ]
+  let @parsed = try @raw | @parse.strict
+  if !@parsed.ok || !@parsed.value.isObject() [ => null ]
+  => { ...@block, input: @parsed.value }
+]
+
+>> Messages streams have one open block at a time. A mismatched index must not splice two calls together.
+exe @advance(state, frame, live) = [
+  let @kind = @frame.type
+  if @kind == "message_start" [
+    if @state.started || !@frame.message.isObject() [ => null ]
+    => { ...@state, started: true, model: @frame.message.model, usage: @frame.message.usage ?? {},
+         transformations: @frame.message.input_transformations }
+  ]
+  if @kind == "message_delta" [
+    if !@state.started || @state.block [ => null ]
+    if @state.stop && @frame.delta.stop_reason && @frame.delta.stop_reason != @state.stop [ => null ]
+    >> Usage counters are cumulative, and fields omitted here retain their message_start values.
+    let @usage = { ...@state.usage, ...@frame.usage }
+    => { ...@state, usage: @usage, stop: @state.stop ?? @frame.delta.stop_reason,
+         details: @frame.delta.stop_details ?? @state.details }
+  ]
+  let @contentEvents = ["content_block_start", "content_block_delta", "content_block_stop"]
+  if !@contentEvents.includes(@kind) [ => @state ]
+  if !@state.started || @state.stop || @frame.slot != @state.content.length [ => null ]
+  if @kind == "content_block_start" [
+    if @state.block || !@frame.content_block.type [ => null ]
+    => { ...@state, block: @frame.content_block, raw: "" }
+  ]
+  if !@state.block [ => null ]
+  if @kind == "content_block_delta" [ => @extendBlock(@state, @frame.delta, @live) ]
+  let @itemBlock = @finishBlock(@state.block, @state.raw)
+  if !@itemBlock [ => null ]
+  if @live [
+    let @end = @itemBlock.type == "thinking" ? "response.reasoning_summary_part.done" : "response.output_item.done"
+    @display(@live, @end)
+  ]
+  => { ...@state, block: null, raw: "", content: [...@state.content, @itemBlock] }
+]
+
+exe @finishStream(state, diagnostic, live) = [
+  if !@state.started || @state.block || !@state.stop [ => { status: "interrupted" } ]
+  if @partialUse(@state.content, @state.stop) [ => { status: "interrupted" } ]
+  let @data = { model: @state.model, content: @state.content, usage: @state.usage,
+                stop_reason: @state.stop, stop_details: @state.details, input_transformations: @state.transformations }
+  if @live [ @display(@live, "response.completed") ]
+  let @reply = @message(@data, @live.wire)
+  if !@diagnostic [ => @reply ]
+  let @counts = { completed: @reply.status == "completed" ? 1 : 0,
+                  items: @reply.output.length, count: @state.count + 1 }
+  => { ...@reply, _events: @counts }
+]
+
+exe @readAnthropic(stream, blocks, diagnostic, live) = [
+  let @reply = loop(endless) [
+    let @prior = @input ?? { index: 0, count: 0, content: [] }
+    let @block = @stream == null ? @blocks[@prior.index] : @readBlock(@stream)
+    if @block == null => done { status: "interrupted" }
+    let @frame = @event(@block, @prior.index, { type: "invalid" })
+    if !@frame => continue { ...@prior, index: @prior.index + 1 }
+    if @frame.type == "error" => done @failure(@frame, null, null)
+    if @frame.type == "invalid" || @frame.type == "[DONE]" => done { status: "interrupted" }
+    if @frame.type == "message_stop" => done @finishStream(@prior, @diagnostic, @live)
+    let @next = @advance(@prior, @frame, @live)
+    if !@next => done { status: "interrupted" }
+    continue { ...@next, index: @prior.index + 1, count: @prior.count + 1 }
+  ]
+  => @reply
+]
+
+exe @assembleAnthropic(body, diagnostic = false, wire = false) = [
+  if @body.isObject() [ => @message(@body, @wire) ]
+  let @blocks = @body.replaceAll("\r\n", "\n").split("\n\n")
+  => @readAnthropic(null, @blocks, @diagnostic, null)
+]
+
+exe @anthropicView(items) = @items.reduce(@append(@acc, @item, true, true), [])
+
+export { @anthropicView, @outputItem, @streamRequest, @markedBody, @partialUse, @assembleAnthropic,
+         @anthropicBody, @readAnthropic }

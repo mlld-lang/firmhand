@@ -165,6 +165,8 @@ class ScreenLog:
 
     def __init__(self, on_change: Callable[[], None] = lambda: None) -> None:
         self.lines: list[str] = [""]
+        self.preview: Callable[[], list[str]] = lambda: []
+        self._preview_height = 0
         self.offset = 0                        # lines scrolled back from the newest
         self.page = 10
         self.top = 0                           # the log line at the pane's first row, as last drawn
@@ -227,17 +229,26 @@ class ScreenLog:
 
     def view(self, height: int) -> list[Fragments]:
         with self.lock:
-            lines = self.lines[:self._count()]
+            # Preview rows share the viewport, but not the searchable, selectable transcript. Count the
+            # change once per frame so replacing them with accepted lines keeps a scrolled reader in place.
+            count = self._count()
+            preview = self.preview()
+            if self.offset:
+                self.offset = max(0, self.offset + len(preview) - self._preview_height)
+            self._preview_height = len(preview)
+            total = count + len(preview)
             self.page, self.height = max(height - 2, 1), height
-            self.offset = min(self.offset, max(len(lines) - height, 0))
-            end = len(lines) - self.offset
+            self.offset = min(self.offset, max(total - height, 0))
+            end = total - self.offset
             self.top = max(end - height, 0)
-            shown = lines[self.top:end]
+            shown = self.lines[self.top:min(end, count)]
+            if end > count:
+                shown.extend(preview[max(0, self.top - count):end - count])
             sel, query, found = self._ordered(), self.query.lower(), self.found
         out = []
         for n, line in enumerate(shown, self.top):
             frags = self._parse(line)
-            if query:
+            if query and n < count:
                 text = "".join(t for _, t in frags).lower()
                 at = text.find(query)
                 while at >= 0:
@@ -246,7 +257,7 @@ class ScreenLog:
                     frags = highlight(frags, start, start + get_cwidth(query),
                                       " class:search.current" if current else " class:search")
                     at = text.find(query, at + len(query))
-            if sel and sel[0][0] <= n <= sel[1][0]:
+            if sel and sel[0][0] <= n <= sel[1][0] and n < count:
                 lo, hi = self._bounds(n)
                 frags = highlight(frags, max(sel[0][1] if n == sel[0][0] else 0, lo),
                                   min(sel[1][1] if n == sel[1][0] else 10**6, hi))
@@ -262,7 +273,7 @@ class ScreenLog:
         """Scroll so that log line *line* is on the pane's row *row* (as far as the log goes)."""
         with self.lock:
             height = self.height or 20
-            self.offset = max(0, self._count() - (line - row) - height)
+            self.offset = max(0, self._count() + self._preview_height - (line - row) - height)
         self.on_change()
 
     def bottom(self) -> None:
@@ -361,6 +372,9 @@ class ScreenLog:
 
     def press(self, row: int, col: int) -> None:
         with self.lock:
+            if self._preview_height and self.top + row >= self._count():
+                self.sel = None
+                return
             at = (self.top + row, col)
             last, self._pressed = self._pressed, (time.time(), at)
             self.sel, self.word = (at, at), False
@@ -449,9 +463,13 @@ class LogConsole:
 
     def __init__(self, console: Any, log: ScreenLog) -> None:
         self.console, self.log = console, log
+        # Rich otherwise reads the new PTY width before LogControl can compare it with the
+        # width used to draw the saved rows. Only reflow should change the rendering width.
+        self.console.width = console.width
         self.blocks: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.starts: list[int] = []
-        self.lock = threading.RLock()
+        # A frame must see either a preview or its replacement, never both.
+        self.lock = log.lock
         original = console.print
 
         def print_(*objects: Any, **kwargs: Any) -> None:
@@ -504,6 +522,9 @@ class LogConsole:
             anchor = None
             if self.log.offset and not force and self.starts:
                 top = self.log.top
+                if top >= self.log._count():  # Reading the live reply, not the last saved print.
+                    self.redraw_from(0, preserve_view=True)
+                    return
                 n = max((i for i, start in enumerate(self.starts) if start <= top), default=0)
                 anchor = (n, top - self.starts[n])
             self.redraw_from(0)
@@ -737,6 +758,8 @@ class InputBuffer(Buffer):
 class InputArea:
     """One Application, run once per message: `read()` returns the text when Enter sends it."""
 
+    shortcuts = SHORTCUTS
+
     def __init__(self, host: Host, *, commands: dict[str, str], files: Any, history: History, style: Any,
                  needs_arg: set[str] = frozenset(), input: Any = None, output: Any = None,
                  log: "ScreenLog | None" = None, vim: bool = False) -> None:
@@ -759,8 +782,8 @@ class InputArea:
         self.bar_origin = (0, 12)                          # where the footer's bar is: (column, cells)
         self.bar_kind = "wide"                             # meter.KINDS
         self.log = log
-        self.app = Application(layout=Layout(self._layout() if log is None else HSplit([log.window(), self._layout()]),
-                                             focused_element=self.input_window),
+        layout = self._layout() if log is None else HSplit([self._pane(log), self._layout()])
+        self.app = Application(layout=Layout(layout, focused_element=self.input_window),
                                key_bindings=self._bindings(), style=style, erase_when_done=log is None,
                                full_screen=log is not None, refresh_interval=0.12, input=input, output=output,
                                mouse_support=Condition(lambda: log is not None and mouse_capture[0]),
@@ -775,6 +798,9 @@ class InputArea:
         self.app.ttimeoutlen = 0.1            # a lone Esc acts at once; Esc then Enter still adds a line
         self.app.timeoutlen = 0.15            # (Esc is also the start of Esc-Enter: wait for that only briefly)
         threading.Thread(target=self._animate, daemon=True).start()
+
+    def _pane(self, log: ScreenLog) -> Any:
+        return log.window()
 
     def _animate(self) -> None:
         """While the model works the activity line's light moves: redraw it often enough to look smooth."""
@@ -1267,8 +1293,9 @@ class InputArea:
                 return [("class:placeholder", "Write to the model; it reads this before its next step")]
             return [("class:placeholder", "Ask anything · / commands · @ files")]
 
-        control = BufferControl(buffer=self.buffer, input_processors=[ConditionalProcessor(
-            AfterInput(placeholder), filter=Condition(lambda: not self.buffer.text)), ShellMark()])
+        control = BufferControl(buffer=self.buffer, input_processors=[
+            ConditionalProcessor(AfterInput(placeholder), filter=Condition(lambda: not self.buffer.text)),
+            ConditionalProcessor(ShellMark(), filter=Condition(self.shell_mode))])
         self.input_window = Window(control, height=Dimension(min=1, max=12), wrap_lines=True,
                                    get_line_prefix=prefix, dont_extend_height=True)
         self.find_window = Window(BufferControl(buffer=self.find), height=1,
@@ -1325,17 +1352,17 @@ class InputArea:
     def _help(self) -> Fragments:
         """The shortcuts in as many columns as fit, each key in its own column so the eye can run down them."""
         width = self._width()
-        key_w = max(get_cwidth(k) for k, _ in SHORTCUTS) + 1
-        what_w = max(get_cwidth(w) for _, w in SHORTCUTS) + 1
+        key_w = max(get_cwidth(k) for k, _ in self.shortcuts) + 1
+        what_w = max(get_cwidth(w) for _, w in self.shortcuts) + 1
         cols = max(1, min(3, (width - 1) // (2 + key_w + what_w)))
-        rows = -(-len(SHORTCUTS) // cols)
+        rows = -(-len(self.shortcuts) // cols)
         lines: list[Fragments] = []
         for r in range(rows):                                   # filled down the columns: related keys stay together
             line: Fragments = []
             for c in range(cols):
                 i = c * rows + r
-                if i < len(SHORTCUTS):
-                    key, what = SHORTCUTS[i]
+                if i < len(self.shortcuts):
+                    key, what = self.shortcuts[i]
                     line += [("class:key", "  " + pad(key, key_w)), ("class:dim", pad(what, what_w))]
             lines.append(line)
         available = max(2, _rows(self.app) - 5 - (2 if self.host.busy else 0))

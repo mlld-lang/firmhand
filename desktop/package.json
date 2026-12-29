@@ -3,7 +3,7 @@
   "productName": "Firmhand",
   "version": "0.1.5",
   "description": "A local-first AI workbench with a bundled Firmhand CLI.",
-  "homepage": "https://github.com/microsoft/FreeHand",
+  "homepage": "https://github.com/mlld-lang/firmhand",
   "license": "MIT",
   "private": true,
   "main": "main.js",
@@ -22,7 +22,7 @@
     "js-yaml": "^4.3.2"
   },
   "build": {
-    "appId": "com.microsoft.firmhand",
+    "appId": "io.github.mlld-lang.firmhand",
     "files": [
       "main.js",
       "preload.js",
@@ -50,7 +50,7 @@
     "linux": {
       "icon": "build/icon.png",
       "category": "Development",
-      "maintainer": "Microsoft Corporation",
+      "maintainer": "Firmhand contributors",
       "target": [
         "AppImage",
         "deb",
@@ -64,13 +64,15 @@
         "filter": [
           "**/*"
         ]
-      }
+      },
+      { "from": "../LICENSE", "to": "LICENSE.firmhand.txt" },
+      { "from": "../THIRD_PARTY_NOTICES.md", "to": "THIRD_PARTY_NOTICES.md" }
     ],
     "publish": [
       {
         "provider": "github",
-        "owner": "microsoft",
-        "repo": "Firmhand",
+        "owner": "mlld-lang",
+        "repo": "firmhand",
         "releaseType": "draft",
         "channel": "latest"
       }
@@ -80,7 +82,7 @@
     "electron-updater": "^6.6.2",
     "semver": "^7.8.6"
   },
-  "author": "Microsoft Corporation",
+  "author": "Firmhand contributors",
   "overrides": {
     "minimatch@>=7 <11.0.1": "^11.0.10",
     "semver@>=7 <7.8.6": "$semver",
@@ -89,6 +91,7 @@
   "engines": {
     "node": ">=22.12.0"
   },
+  "firmhandUpdatesEnabled": false,
   "firmhandUpdateChannel": "preview",
   "firmhandMacSigned": false
 }

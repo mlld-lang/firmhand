@@ -1,0 +1,174 @@
+# Native Firmhand application
+
+**Design target, not the current API.** See the [agent guide](../agent/README.md) for what runs today and
+[plugin architecture](plugins.md) for how extensions participate.
+
+A second host should be able to run and resume a project-aware session without importing the Firmhand Python
+application or reimplementing the agent. The first test pairs the terminal host with a minimal Fray host.
+Fray is a consumer, not a dependency. Use mlld primitives wherever they fit, including for execution, policy,
+questions and tapes. Agree on observable behavior before freezing an API.
+
+## Who owns what
+
+- **Firmhand in mlld** decides what happens next: provider requests and retries, context edits, steering, tool
+  order, plugin composition, completion and recovery. Hosts should not need to know how to repair a conversation.
+- **The mlld runtime** enforces policy, labels, sandbox placement and child isolation. It runs the bound workspace,
+  reports effects, propagates cancellation and provides durable tape operations.
+- **The trusted host** chooses an authorized account and workspace, provides scoped transport and private storage,
+  holds the writer lock, performs physical I/O and acknowledges writes. A supervisor also enforces its lease.
+  Neither model arguments nor a saved conversation can grant these capabilities.
+- **A client** renders permitted views and submits user intent. Following a session does not grant permission to
+  answer questions, take over the writer or execute work.
+
+## Instance and session lifetime
+
+A session is durable history. An application instance is its live owner. Run one instance per active session;
+a host can run several independent sessions concurrently. Only one writer may advance a given session.
+
+1. **Open, resume or fork.** Bind the workspace and account, acquire ownership and verify the exact session and
+   lineage. Check account continuity before sending existing context. A fork gets its own identity and inherits
+   the applicable policy history. Load current configuration and initialize plugins with the lifecycle reason.
+2. **Submit.** Run one bounded interaction: one submission can involve several provider turns and tool batches.
+   Accept steering and interruption while it runs. Return an explicit outcome; continuing requires new input or
+   an explicit continuation. A headless host can submit once and exit. An interactive host keeps the instance.
+3. **Switch or close.** End the instance, close its plugin resources and release ownership. Switching back means
+   resuming with fresh live state, not reusing another session's callbacks, pending questions or MCP connection.
+
+### Calling Firmhand from mlld
+
+After both hosts pass the [handoff test](#first-acceptance-test-hand-off-a-session-after-a-lost-reply), let an
+mlld program call the same application for one bounded interaction. The caller supplies input, an authorized
+session or checkpoint reference if resuming or forking, and limits within the host's grant. It can cancel the
+interaction. Return the permitted result, stop reason, usage and references to the session and durable outcomes.
+The caller decides whether to continue. Cancellation leaves any uncertain effects for recovery, not retry.
+
+Try a script that runs two independent reviews from one checkpoint. Give each its own fork and usage accounting.
+Compare one review with the same submission through the terminal using a fake provider. The script composes
+ordinary calls; the model gets no delegation tool. Keep the internal loop private.
+
+## Context revisions and rewind
+
+Distinguish three intents even if a client offers them together:
+
+- **Revise working context.** Validate an edit or restore an earlier checkpoint as a new revision in the same
+  session. Record its source and author. The next request uses the revised context; earlier events stay on tape.
+- **Fork a conversation.** Start a new session from a verified checkpoint. Leave the original session intact.
+- **Restore workspace files.** Request a separate, authorized write through a capability such as
+  [workspace history](plugins.md#workspace-history-acceptance-case). Neither revising nor forking changes files.
+
+None of these actions erases policy history or establishes that an earlier operation never happened.
+
+### Folding and recalling evidence
+
+Let the user explicitly fold completed work into a summary or expand it again as a context revision. Record the
+summary's author, revision and ordered references to immutable tape events. Keep tool calls paired with their
+results and outstanding work visible. Distinguish the original source, what a provider actually received when
+known, and what is in the current working context. Folding does not erase prior exposure.
+
+A reader can inspect one cited exchange without changing context, resuming the provider or rerunning a tool.
+Check access for that reader on each lookup. After a restart, verify that a reader can recover an exact quoted
+objection and its later correction offline. If the original body was pruned, report it unavailable rather than
+presenting the summary as a quotation. Local recall should not require a graph service.
+
+## One governed execution path
+
+Today [dispatch.mld](../agent/dispatch.mld) chooses between the host workspace service and
+[direct.mld](../agent/direct.mld). The [standalone launcher](../agent/direct.sh) refuses mlld projects, including
+those found in an ancestor. Keep that refusal until the native route matches the
+[host checks](../src/firmhand/host/workspace.py).
+Build plugin support on the shared route, not once per host.
+
+For each tool call, in batch order:
+
+1. Persist the batch and the call's intent before dispatch. Associate the session, turn, batch slot and call with
+   an owner-recorded attempt. A provider call ID or transport request ID alone is not proof of execution.
+2. Check the proposed script against project history. Keep the policy root separate from the invocation directory.
+   Use one policy session for preflight, model-authored execution and outcome recording. Release the project tape
+   handle while the child owns it; retain exclusive ownership of the conversation.
+3. Only an allowed call may start. Execute once in the bound `@mlld/run` child. The child must not inherit parent
+   service connections, provider authority or host callbacks. Operation-level guards may narrow what can run.
+   Admission, actual start and a witnessed effect are different facts.
+4. Preserve ordered output and diagnostics even on failure. Project only permitted data before formatting it.
+   Keep project classifications distinct from restrictions applied when returning child data to the parent.
+   Never strip a label by name. Record the actual result prepared for the conversation separately from evidence
+   of what a later provider request included.
+5. Persist the outcome and obtain required acknowledgments before advancing. Failure to receive a reply does
+   not undo a write. Never rerun a script to recover diagnostics, notify an observer or fill in a missing result.
+
+## Commands, events and questions
+
+Start with submit, steer, interrupt and resume, plus a permitted snapshot and ordered progress, usage and final
+outcomes. Derive views for the terminal, Fray and plugins from the same events. A general progress feed must not
+contain private prompts, raw tool output or account material. Apply restrictions before fan-out, including to
+metadata that could reveal protected content by its count or position.
+
+- **Transient events** such as streaming text and progress can be missed. A slow viewer can reconnect from a
+  checkpoint without stalling execution.
+- **Durable events** such as session transitions, accepted turns and tool outcomes have stable identities on tape.
+  Reconstructing history does not execute work. [Plugin delivery](plugins.md#event-delivery) is a separate choice.
+- **Requests** need a correlated answer from an authorized recipient. A progress notification is not an answer,
+  a storage acknowledgment or a policy verdict.
+
+Use mlld's native `ask` for Firmhand, plugin and model questions. Show the origin, route the answer back to the
+asker and support both waiting for an answer and continuing unrelated work. The asker owns whether to ask again
+on resume. A model question never grants authority; policy reviews remain separate. If a headless host cannot
+answer a blocking question, return it unresolved or stop safely. Never assume consent or replay the operation.
+
+### Activity within a tool call
+
+When the runtime reports nested work, link each activity to its parent call and show its last reported milestone
+separately from its running state and confirmed outcome. A live process is not evidence of progress. A start
+notification is not proof of an effect, and a missing finish is not permission to retry. Apply the reader's
+restrictions to the hierarchy itself, including child counts. Keep activity out of the model's context.
+
+Compare two concurrent child runs with no viewer, a slow viewer and a reconnecting viewer. Results and durable
+ordering must agree. A viewer that missed updates gets a permitted snapshot and a gap indication, not invented
+progress or a replay of the work.
+
+### Input delivery
+
+Track each submission, including steering, by a stable identity rather than its text. **Accepted** means the
+application took responsibility for the input. It is **pending** while awaiting delivery. On interruption,
+failure or handoff, report what the owner can establish:
+
+- **Delivered:** the input reached the provider through a request or live steering. Do not queue it again.
+- **Undelivered:** the input is known not to have been sent. Return it to the authorized client as an editable
+  draft, preserving order and attachments. Sending it requires a new submission.
+- **Uncertain:** delivery may have occurred. Surface the uncertainty; never infer non-delivery from a lost reply
+  or automatically resubmit the input.
+
+### Headless output
+
+Headless JSON is a client projection of the same application events, not a separate event producer. Preserve
+ordering, durable identities and the explicit interaction outcome. Apply recipient restrictions before encoding.
+Printing a question or event does not answer it or acknowledge a write.
+
+## First acceptance test: hand off a session after a lost reply
+
+Extend the [standalone round-trip tests](../tests/agent/test_direct.py) with a disposable project, a local fake
+provider and the same scripted calls under both hosts. Stop the writer after an append changes the file but
+before its outcome is recorded. Resume the exact session under the other host with a newer decoy session present.
+
+| Ordered evidence | Expected recovery |
+| --- | --- |
+| First call: read with a committed result | Completed; retain the result. |
+| Second call: append witnessed, reply missing | Outcome unknown; exactly one physical append. |
+| Third call: ordered dispatch never reached it | Not started; do not dispatch it on resume. |
+
+Do not infer non-execution from a missing reply alone. Compare the next provider input, not just the final text.
+Include a protected result alongside useful public output, a denied operation followed by allowed work, a wrong
+account refused before any request, and a conflicting writer. Repeat in both directions. Keep a non-project control.
+
+## Dependencies and open decisions
+
+- [mlld #747](https://github.com/mlld-lang/mlld/pull/747) is the integration proposal for nested cwd, ordered
+  effects, recipient projections, policy recording and MCP delivery. Verify the runtime actually in use. Test
+  both clean and explicitly untrusted output against [#744](https://github.com/mlld-lang/mlld/issues/744).
+- Verify child `ask` forwarding and non-blocking delivery. [#743](https://github.com/mlld-lang/mlld/pull/743)
+  is a coordination option, not a durable receipt or a prerequisite for the first headless interaction.
+- Decide where to wrap [workspace.mld](../agent/workspace.mld), how a host binds continuations and how it records
+  attempts across crashes. Compare traces before publishing the interface or retiring either working path.
+
+Callable composition, folding and nested activity follow the first handoff test. A full UI API, a TUI rewrite
+and removing all Python code are not prerequisites. See the
+[two-host proposal](https://opgate.io/gh/mlld-lang/mlld/firmhand/native-firmhand) for the original experiment.

@@ -1,0 +1,259 @@
+import { @gatewayRoute } from "../gateway.mld"
+import { @display, @event, @readBlock, @progress, @streamResult } from "./sse.mld"
+import { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure } from "../retry.mld"
+import { @mlldTool } from "../tools.mld"
+
+>> The subscription endpoint requires streaming, even when the client buffers it.
+secret @subscription = {
+  from: "env:FIRMHAND_NEXT_ACCESS", as: "FIRMHAND_NEXT_ACCESS", for: ["api.openai.com"]
+}
+
+>> Classify only provider diagnostics, not a quoted request or arbitrary fields from a failed stream.
+exe @rejection(http, code, error) = [
+  if @http != null && @http != 400 && @http != 422 [ => null ]
+  let @detail = @error.isString() ? @error : @error.message
+  let @message = @detail.isString() ? @detail.toLowerCase() : ""
+  let @key = @code.isString() ? @code.toLowerCase() : ""
+  let @facts = @diagnose(@http, @key, @diagnostics(@message))
+  if @facts.effort [ => null ]
+  let @edit = @facts.edit
+  let @image = @facts.image || (@http != null && @facts.vision)
+  let @reasoning = @facts.reasoning
+  if !@edit && !@image && !@reasoning [ => null ]
+  => { edit: @edit ? true : false, images: @image ? true : false, "reasoning"?: @reasoning, http: @http }
+]
+
+>> Only an explicit credential error from the pinned subscription endpoint can turn a 400 into a login retry.
+>> Don't treat a validation message quoting the user's input as an authentication failure.
+exe @expired(body) = [
+  let @error = @body.isObject() ? (@body.error ?? @body) : @body
+  let @code = @error.isString() ? @error : (@error.code ?? @error.type)
+  let @codes = ["expired_token", "token_expired", "access_token_expired", "invalid_token"]
+  => @codes.includes(@code)
+]
+
+exe @failure(body, http, advice) = [
+  let @error = @body.isObject() ? (@body.error ?? @body) : @body
+  let @fields = @error.isObject() ? @error : {}
+  let @code = @error.isString() ? @error : (@fields.code ?? @fields.type)
+  >> Apple FM reports this as server_error even in a successful HTTP stream.
+  let @overflow = @fields.message == "The session's transcript exceeded the model's context size."
+  let @category = @providerCode(@overflow ? "context_length_exceeded" : @code)
+  let @reason = @category.status
+  let @failed = { status: @reason, "http"?: @http, "code"?: @category.code, category: @http ? "http" : "provider" }
+  if @reason == "failed" && (!@category.permanent || @code == "invalid_request_error") [
+    let @repair = @rejection(@http, @code, @error)
+    if @repair [ => { ...@failed, repair: @repair } ]
+  ]
+  if @category.permanent [ => @failed ]
+  let @ms = @fields.retry_after_ms
+  let @after = @http == null && @ms.isNumber() && @ms >= 0 ? @ms / 1000 : @advice
+  let @layer = match [
+    @http >= 500 => "request"
+    @http == 408 || @http == 409 => "stream"
+    @http == 429 && (@reason == "rate_limit" || @after != null) => "stream"
+    @http == null && (@reason == "rate_limit" || @code == "server_error" || @code == "overloaded_error") => "stream"
+    @http == null && @after != null && @category.capacity => "stream"
+    * => null
+  ]
+  => { ...@failed, "layer"?: @layer, "after"?: @after }
+]
+
+>> A complete envelope can contain an unfinished call, or a complete call can arrive before a cut-off.
+exe @partialCalls(output, completed) = [
+  if !@output.isArray() [ => false ]
+  let @calls = @output.filter(@item.type == "function_call")
+  => @calls.some(!@completed || (@item.status != null && @item.status != "completed"))
+]
+
+exe @finishResponse(done, prior, diagnostic) = [
+  if @done.type == "[DONE]" [ => { status: "interrupted" } ]
+  if @done.type == "error" [ => @failure(@done, null, null) ]
+  if @done.type == "response.failed" [ => @failure(@done.response, null, null) ]
+  if @done.response.status != "completed" && @done.response.status != "incomplete" [
+    => @failure(@done.response, null, null)
+  ]
+  let @output = @prior.items.length ? @prior.items.sortBy(@item.pos).map(@item.value) : (@done.response.output ?? [])
+  let @completed = @done.type == "response.completed" && @done.response.status == "completed"
+  if @partialCalls(@output, @completed) [ => { status: "interrupted" } ]
+  >> A stream that announced a tool but delivered only reasoning is not a retryable blank answer.
+  if @prior.started && @done.type == "response.completed" && !@output.some(@item.type != "reasoning") [
+    => { status: "interrupted" }
+  ]
+  if @diagnostic [
+    let @counts = { completed: @done.type == "response.completed" ? 1 : 0,
+                    items: @prior.items.length, count: @prior.count + 1 }
+    => { ...@done.response, output: @output, _events: @counts }
+  ]
+  if !@prior.items.length [ => @done.response ]
+  => { ...@done.response, output: @output }
+]
+
+>> Both transports stop at the first terminal event. Hold only finalized output items, never the delta history.
+exe @readEvents(stream, blocks, diagnostic, live) = [
+  let @terminal = ["response.completed", "response.incomplete", "response.failed", "error", "[DONE]"]
+  let @reply = loop(endless) [
+    let @prior = @input ?? { index: 0, count: 0, items: [], started: false }
+    let @block = @stream == null ? @blocks[@prior.index] : @readBlock(@stream)
+    if @block == null => done { status: "interrupted" }
+    let @frame = @event(@block, @prior.index)
+    if !@frame => continue { ...@prior, index: @prior.index + 1 }
+    if @live [
+      if @frame.type == "response.function_call_arguments.delta" [
+        @progress(@live, "writing", @frame.delta.isString() ? @frame.delta.length : 0)
+      ] else if @frame.type == "response.output_item.added" || @frame.type == "response.created" [
+        @progress(@live, "thinking", 0)
+      ] else [ @display(@live, @frame.type, @frame.delta) ]
+    ]
+    if @terminal.includes(@frame.type) => done @finishResponse(@frame, @prior, @diagnostic)
+    let @added = @frame.type == "response.output_item.added" && @frame.item.type == "function_call"
+    let @kept = @frame.type == "response.output_item.done" && @frame.item.isObject()
+    let @pos = (@frame.output_index ?? @prior.items.length) * 1
+    let @items = @kept ? [...@prior.items, { pos: @pos, value: @frame.item }] : @prior.items
+    continue { index: @prior.index + 1, count: @prior.count + 1, items: @items,
+               started: @prior.started || @added }
+  ]
+  => @reply
+]
+
+exe @assemble(body, diagnostic) = [
+  if @body.isObject() [
+    if @body.status == "completed" || @body.status == "incomplete" [
+      if @partialCalls(@body.output, @body.status == "completed") [ => { status: "interrupted" } ]
+      => @body
+    ]
+    => @failure(@body, null, null)
+  ]
+  if !@body.isString() [ => { status: "interrupted" } ]
+  => @readEvents(null, @body.replaceAll("\r\n", "\n").split("\n\n"), @diagnostic ?? false, false)
+]
+
+exe @subscriptionRequest(url, options, cfg) = [
+  let @post = { ...@options, idleTimeout: @cfg.stream_idle_timeout_ms ?? 300000 }
+  let @opened = try @http.stream(@url, @post) using secret:subscription with { timeout: 300000 }
+  => @streamResult(@opened, @cfg, @readEvents)
+]
+
+exe @replayable(entry) = [
+  => @entry.type != "reasoning" || @entry.encrypted_content.length > 0
+]
+
+>> Preserve present fields, including empty reasoning summaries, without inventing missing ones.
+exe @pick(entry, keys) = @keys
+  .filter(@entry.mx.keys.includes(@item))
+  .reduce({ ...@acc, [@item]: @entry[@item] }, {})
+
+exe @transcriptItem(entry, native) = [
+  >> The normalized transcript wraps other providers in vendor; a raw Responses reply cannot supply that field.
+  let @extra = @native ? [] : ["vendor"]
+  if @entry.type == "reasoning" [
+    => @pick(@entry, ["type", "id", "summary", "encrypted_content", "content"])
+  ]
+  if @entry.type == "function_call" [
+    => @pick(@entry, ["type", "id", "call_id", "name", "arguments", ...@extra])
+  ]
+  if @entry.type == "message" && @entry.role != "user" [
+    let @message = @pick(@entry, ["role", "content", ...@extra])
+    => { type: "message", role: "assistant", id: @entry.id, content: [], ...@message }
+  ]
+  => @entry
+]
+
+exe @inputText(parts) = [
+  if @parts.isString() [ => @parts ]
+  => @parts.filter(@item.type == "input_text" || @item.type == "text").map(@item.text ?? "").join("")
+]
+
+exe @messageText(parts) = [
+  if @parts.isString() [ => @parts ]
+  let @types = ["text", "output_text"]
+  => @parts.filter(@item.isObject() && @types.includes(@item.type)).map(@item.text ?? "").join("")
+]
+
+exe @count(value) = [
+  let @n = @value ?? 0
+  => @n - (@n % 1)
+]
+
+exe @tokenUsage(usage) = {
+  input_tokens: @count(@usage.input_tokens),
+  cached_tokens: @count(@usage.input_tokens_details.cached_tokens),
+  cache_write_tokens: @count(@usage.input_tokens_details.cache_write_tokens),
+  output_tokens: @count(@usage.output_tokens),
+  reasoning_tokens: @count(@usage.output_tokens_details.reasoning_tokens)
+}
+
+exe @digest(reply, native = false) = [
+  let @output = @reply.output ?? []
+  let @messages = @output.filter(@item.type == "message")
+  >> A refusal anywhere vetoes the entire turn, including calls that arrived before it.
+  let @parts = @messages.map(@item.content).flat()
+  if @reply.refusal != null || @parts.some(@item.isObject() && @item.type == "refusal") [
+    => { refused: true, discarded_blocks: @output.length, calls: [], answer: "" }
+  ]
+  let @items = for @it in @output if @replayable(@it) => @transcriptItem(@it, @native)
+  let @calls = for @call in @output if @call.type == "function_call" [
+    let @args = @call.arguments ?? ""
+    >> Fallback transports can receive an unfinished call inside a completed response. Never persist its status.
+    let @state = @native ? { status: @call.status } : {}
+    => { call_id: @call.call_id, name: @call.name, arguments: @args == "" ? "{}" : @args, ...@state }
+  ]
+  let @texts = for @msg in @messages if @msg.role != "user" => @messageText(@msg.content ?? [])
+  => { reply: { ...@reply, output: @items }, calls: @calls, answer: @texts.join("") }
+]
+
+>> Keep provider IDs in the editable transcript, but never replay them on stateless Responses calls.
+exe @wireItem(entry, native) = [
+  let @strip = ["message", "reasoning", "function_call"]
+  if !@strip.includes(@entry.type) [ => @entry ]
+  >> Only the normalized transcript uses vendor as an internal envelope.
+  let @keys = @entry.mx.keys.filter(@item != "id" && (@native || @item != "vendor"))
+  => @keys.reduce({ ...@acc, [@item]: @entry[@item] }, {})
+]
+
+>> Only the wire name changes. Pricing and the journal use the configured model.
+exe @deployment(model, accounts) = [
+  let @route = @gatewayRoute(@model, @accounts)
+  => @route.wire
+]
+
+exe @body(cfg, items) = [
+  let @inputItems = for @it in @items if @replayable(@it) => @wireItem(@it, @cfg.provider_history)
+  let @tier = @cfg.service_tier != null ? { service_tier: @cfg.service_tier } : {}
+  => {
+    model: @deployment(@cfg.model, @cfg.accounts),
+    instructions: @cfg.prompt,
+    input: @inputItems,
+    tools: @cfg.auxiliary ? [] : [@mlldTool(@cfg.user)],
+    parallel_tool_calls: @cfg.parallel_tool_calls,
+    reasoning: { effort: @cfg.reasoning_effort, "summary"?: @cfg.reasoning_summary },
+    store: false,
+    include: ["reasoning.encrypted_content"],
+    stream: @cfg.provider ? (@cfg.stream ?? true) : true,
+    "max_output_tokens"?: @cfg.provider && @cfg.max_output_tokens ? @cfg.max_output_tokens : null,
+    "prompt_cache_key"?: @cfg.prompt_cache_key ? @cfg.session : null,
+    ...@tier
+  }
+]
+
+exe @complete(cfg, items) = [
+  let @base = { "Content-Type": "application/json" }
+  >> The header takes a UUID, while prompt_cache_key takes the same ID without separators.
+  let @id = @cfg.session.replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5")
+  let @headers = @cfg.prompt_cache_key ? { ...@base, session_id: @id } : @base
+  let @options = { method: "POST", headers: @headers, body: @body(@cfg, @items) }
+  let @url = "https://api.openai.com/v1/responses"
+  let @start = @now.parseTime()
+  let @sent = try @subscriptionRequest(@url, @options, @cfg)
+  let @end = @now.parseTime()
+  if !@sent.ok [ => @transportFailure(@sent.error) ]
+  let @r = @sent.value
+  if @r.status == 400 && @expired(@r.body) [ => { status: "login_rejected", http: 400 } ]
+  if !@r.ok [ => @failure(@r.body, @r.status, @retryAfter(@r.headers["retry-after"], @end)) ]
+  let @elapsed = @end.seconds - @start.seconds + (@end.nanos - @start.nanos) / 1000000000
+  let @reply = @r.reply ?? @assemble(@r.body, @cfg.diagnostic)
+  => { ...@reply, _latency_s: @elapsed > 0 ? @elapsed : 0 }
+]
+
+export { @failure, @partialCalls, @deployment, @inputText, @messageText, @pick,
+  @complete, @assemble, @readEvents, @body, @digest, @tokenUsage }

@@ -1,0 +1,64 @@
+import { @resultEvent } from "./events.mld"
+import { @resultRecord } from "./recording.mld"
+
+>> The host bounds each window by the configured character budget. Python counts Unicode code points,
+>> whereas native string slices count UTF-16 units. Only split a window if it contains a surrogate pair.
+exe @edge(window, start, end) = [
+  if @window.match(/[\u{10000}-\u{10ffff}]/u) [
+    => @window.match(/[\s\S]/gu).slice(@start, @end).join("")
+  ]
+  => @window.slice(@start, @end)
+]
+
+exe @clip(text, last, chars, limit, path) = [
+  if @limit <= 0 || @chars <= @limit [ => @text ]
+  let @head = (@limit - (@limit % 2)) / 2
+  let @left = @edge(@text, 0, @head)
+  let @right = @edge(@last, @head - @limit, @last.length)
+  let @where = @path ? `; full output: ${@path}` : ""
+  => `${@left}
+…[${@chars - @limit} chars truncated${@where}]…
+${@right}`
+]
+
+exe @result(text, last, chars, limit, path, exit, duration, timeout, security) = [
+  let @shown = @clip(@text, @last, @chars, @limit, @path)
+  let @flags = for @flag in ["untrusted", "influenced", "secret"] if @security[@flag] => @flag
+  let @marks = @flags.length ? `, ${@flags.join(" ")}` : ""
+  let @labels = @security.labels.length ? `, labels ${@security.labels.join(" ")}` : ""
+  let @tail = @timeout ? `[killed after ${@timeout}s timeout]` : `[exit ${@exit}, ${@duration}s${@marks}${@labels}]`
+  >> Match Python str.strip(), including record separators but not the byte order mark.
+  if !@shown.match(/[^\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/u) [ => @tail ]
+  => [@shown.replace(/\n+$/, ""), @tail].join("\n")
+]
+
+>> The renderer, live loop and tape must agree even when the script never ran. A protected result arrives
+>> without its text; keep the marker in the conversation only, not as a value on the tape.
+exe @outcome(id, skip, error, status, output, security, withheld) = [
+  let @failed = @skip != null || @error != null || @status != "ok"
+  let @text = match [
+    @withheld => "[withheld: secret]"
+    @skip != null => `Not started: the user ${@skip} this batch.`
+    @error != null => @error
+    @status == "blocked" => `mlld: blocked by hook: ${@output}`
+    @status == "interrupted" => "Interrupted by the user. No result available; workspace files may have changed."
+    @output.isObject() => @result(@output.text, @output.last, @output.chars, @output.limit, @output.path,
+                                  @output.exit, @output.duration, @output.timeout, @security)
+    * => @output
+  ]
+  let @labels = @security.labels ?? []
+  let @marks = for @flag in ["influenced", "untrusted"] if @security[@flag] => `.${@flag}`
+  let @flags = @withheld ? [".secret", ...@marks] : @marks
+  let @extra = @flags.filter(!@labels.includes(@item))
+  let @item = { type: "function_call_output", call_id: @id, output: @text }
+  let @records = @resultRecord(@id, [...@labels, ...@extra], @failed, @text)
+  let @event = @resultEvent(@id, @failed, @text, @skip)
+  => { item: @item, failed: @failed, records: @records, event: @event }
+]
+
+exe @toolOutcome(id, skip, action, facts) = [
+  let @error = @facts.withheld ? null : (@action.error ?? @facts.error)
+  => @outcome(@id, @skip, @error, @facts.status, @facts.output, @facts.security, @facts.withheld)
+]
+
+export { @result, @outcome, @toolOutcome }

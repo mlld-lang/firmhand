@@ -1,0 +1,147 @@
+import { @chatMessages, @chatOutput } from "./providers/chat.mld"
+import { @anthropicView, @outputItem } from "./providers/anthropic.mld"
+import { @userItem, @developer, @advance, @portable } from "./transcript.mld"
+import { @editTransition } from "./edits.mld"
+import { @userRecord, @checkpoint } from "./recording.mld"
+
+>> The editable file can use the provider's image and tool syntax. Tape entries always use the same
+>> representation as terminal and standalone, before any wire-only call ID rewriting or cache marking.
+exe @inputPart(part) = [
+  if @part.type == "text" [ => { type: "input_text", text: @part.text } ]
+  if @part.type == "image_url" [
+    let @url = @part.image_url
+    => { type: "input_image", image_url: @url.url ?? @url, "detail"?: @url.detail }
+  ]
+  if @part.type == "image" [
+    let @src = @part.source
+    let @url = @src.url ?? `data:${@src.media_type};base64,${@src.data}`
+    => { type: "input_image", image_url: @url }
+  ]
+  => @part
+]
+
+exe @result(id, text) = [ => { type: "function_call_output", call_id: @id, output: @text } ]
+
+exe @normalize(row, claude) = [
+  let @content = @row.content ?? ""
+  if @row.role == "tool" [ => [@result(@row.tool_call_id, @content)] ]
+  if @row.role == "assistant" [
+    if !@claude [ => @chatOutput(@row) ]
+    let @blocks = @content.isString() ? [{ type: "text", text: @content }] : @content
+    => @blocks.map(@outputItem(@item))
+  ]
+  let @system = @row.role == "system" || @row.role == "developer"
+  if @content.isString() [ => [@system ? @developer(@content) : @userItem(@content, [])] ]
+  let @tools = @content.filter(@item.type == "tool_result")
+  let @results = for @block in @tools => @result(@block.tool_use_id, @block.content)
+  let @parts = @content.filter(@item.type != "tool_result").map(@inputPart(@item))
+  if @results.length && !@parts.length [ => @results ]
+  => [...@results, { type: "message", role: @system ? "developer" : "user", content: @parts }]
+]
+
+exe @canonical(provider, items) = [
+  if !@provider || @provider == "openai-responses" || @items == null [ => @items ]
+  if !["openai-chat", "copilot", "anthropic"].includes(@provider) [ bail "Unknown transcript format" ]
+  => @items.map(@normalize(@item, @provider == "anthropic")).flat()
+]
+
+exe @view(provider, items) = [
+  if @items == null || @provider == "openai-responses" [ => @items ]
+  if @provider == "anthropic" [ => @anthropicView(@items) ]
+  => @chatMessages(@items, { send: true })
+]
+
+>> Only inline images and immutable local references can move into or out of a Messages view.
+exe @switchPart(part, claude) = [
+  if ["input_text", "text", "output_text"].includes(@part.type) [ => { type: "input_text", text: @part.text } ]
+  let @image = @inputPart(@part)
+  if @image.type != "input_image" [ => null ]
+  let @url = @image.image_url
+  if @url.isString() && @url [
+    if !@claude || @url.startsWith("firmhand-image:") || @url.match(/^data:[^;]+;base64,/) [ => @image ]
+  ]
+  let @omitted = "[harness] an image that was not inline data was left out when the transcript changed format"
+  => { type: "input_text", text: @omitted }
+]
+
+exe @switchRow(row, claude) = [
+  if @row.type == "function_call_output" && @row.output.isArray() [
+    >> Responses expects textual tool output. Carry embedded images as the following user message.
+    let @parts = @row.output.map(@switchPart(@item, true)).filter(@item != null)
+    let @text = @parts.filter(@item.type == "input_text").map(@item.text).join("")
+    let @images = @parts.filter(@item.type == "input_image")
+    let @rowResult = @result(@row.call_id, @text)
+    if !@images.length [ => [@rowResult] ]
+    => [@rowResult, { type: "message", role: "user", content: @images }]
+  ]
+  if @row.role == "system" [ => [{ ...@row, role: "developer" }] ]
+  if @row.role != "user" || !@row.content.isArray() [ => [@row] ]
+  let @parts = @row.content.map(@switchPart(@item, @claude)).filter(@item != null)
+  => [{ ...@row, content: @parts }]
+]
+
+exe @convertView(src, dst, items) = [
+  let @formats = ["openai-responses", "anthropic", "openai-chat", "copilot"]
+  if !@formats.includes(@src) || !@formats.includes(@dst) [ => null ]
+  if @src == @dst [ => @items ]
+  let @claude = @src == "anthropic" || @dst == "anthropic"
+  let @portableRows = @portable(@canonical(@src, @items))
+  => @view(@dst, @portableRows.map(@switchRow(@item, @claude)).flat())
+]
+
+exe @projectContext(provider, items, rollback) = [
+  => { items: @view(@provider, @items), rollback: @view(@provider, @rollback) }
+]
+
+>> Project the saved prefix separately only for an interrupted batch. One provider row may represent
+>> several canonical calls, so a tape offset cannot index the editable view directly.
+exe @resumeView(provider, items, rollback, draft, savedLen) = [
+  let @merge = @editTransition("merge", { fallback: @rollback != null }, { between: true })
+  let @capture = @draft != null && @merge.rollback == "capture"
+  let @context = @projectContext(@provider, @draft ?? @items, @capture ? @items : @rollback)
+  let @length = match [
+    @draft != null || @savedLen == @items.length => @context.items.length
+    * => @view(@provider, @items.slice(0, @savedLen)).length
+  ]
+  => { ...@context, saved_len: @length }
+]
+
+>> A recorded prompt must be a submission, never text inferred from a replacement or an edited tool result.
+exe @promptRecord(row) = [
+  let @parts = @row.content
+  let @text = @parts.isString() ? @parts : @parts.filter(@item.type == "input_text").map(@item.text).join("")
+  let @images = @parts.isString() ? [] : @parts.filter(@item.type == "input_image")
+  => @userRecord(@text, @images)
+]
+
+>> All positions in the editing view count provider rows. Normalize only after slicing: one assistant row
+>> can expand into a message and many calls. A closing delta must not repeat the opening or the results.
+exe @viewCheckpoint(provider, batch, mode, window, account, rollback, hidden, digest) = [
+  let @pending = @mode == "batch_append" || @mode == "batch_replace"
+  let @replace = @mode == "replace" || @mode == "batch_replace"
+  let @closing = !@pending && @batch.calls.length > 0
+  let @prefix = @window.prompts
+  if @prefix.length != @window.tail.length => bail "Invalid prompt window"
+  let @submitted = for @prompt in @window.tail if @prompt => @prefix[@mx.for.index]
+  let @users = @closing ? [] : @canonical(@provider, @submitted).map(@promptRecord(@item)).flat()
+  >> The accepted output is already canonical. Only the editing window counts provider rows.
+  let @output = @closing ? [] : @window.output
+  let @reply = { output: @output, status: @window.status }
+  let @turn = @output.length ? { ...@batch, reply: @reply } : @batch
+  >> Replacements can contain a mid-turn edit anywhere before the new results. Never apply the old
+  >> prefix length to such an edit. A delta, on the other hand, has an exact number of output slots.
+  let @end = @window.outputSize + @batch.calls.length
+  if !@pending && !@replace && @window.rows.length < @end => bail "Missing accepted transcript rows"
+  let @tail = @pending || @replace ? [] : @window.rows.slice(@end)
+  let @notes = @canonical(@provider, @tail)
+  let @base = @replace ? @canonical(@provider, @window.rows) : null
+  let @snapshot = @pending && @replace ? @advance(@base, @output, [], { append: [] }, []) : @base
+  let @saved = @canonical(@provider, @rollback)
+  let @model = @batch.selection.model || @provider
+  let @records = @checkpoint(@turn, @model, @notes, @snapshot, @account, @pending, @saved)
+  let @last = @records.at(-1)
+  let @data = { ...@last["data"], "withheld"?: @hidden.length ? @hidden : null, "view_sha"?: @digest }
+  => [...@users, ...@records.slice(0, -1), { ...@last, data: @data }]
+]
+
+export { @convertView, @resumeView, @canonical, @projectContext, @viewCheckpoint }

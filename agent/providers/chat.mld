@@ -1,0 +1,356 @@
+import { @display, @event, @readBlock, @progress } from "./sse.mld"
+import { @mlldTool } from "../tools.mld"
+import { @chatOptions, @chatExtra } from "./chat_options.mld"
+import { @failure, @deployment, @inputText, @messageText, @pick } from "./openai.mld"
+
+exe @part(block) = [
+  if @block.type == "input_image" [ => { type: "image_url", image_url: { url: @block.image_url } } ]
+  if @block.type == "input_text" || @block.type == "output_text" [ => { type: "text", text: @block.text } ]
+  => @block
+]
+
+exe @cache(message) = [
+  let @c = @message.content
+  if !@c [ => @message ]
+  let @parts = @c.isString() ? [{ type: "text", text: @c }] : @c
+  let @end = @parts.length - 1
+  let @last = @parts[@end]
+  if @last.cache_control [ => @message ]
+  let @mark = { ...@last, cache_control: { type: "ephemeral" } }
+  => { ...@message, content: [...@parts.slice(0, @end), @mark] }
+]
+
+exe @ids(mapping, raw) = [
+  if @mapping[@raw] [ => @mapping ]
+  let @clean = @raw.replaceAll(/[^a-zA-Z0-9]/, "")
+  let @seed = `${@clean}${@hash.sha256(@raw)}`
+  let @first = @seed.slice(0, 9)
+  let @id = loop(endless) [
+    let @candidate = @input ?? @first
+    if !@mapping.mx.keys.some(@mapping[@item] == @candidate) => done @candidate
+    continue @hash.sha256(`${@candidate}x`, 9)
+  ]
+  => { ...@mapping, [@raw]: @id }
+]
+
+exe @add(messages, it, opt, mapping) = [
+  let @end = @messages.length - 1
+  let @last = @messages[@end]
+  let @id = @mapping[@it.call_id] ?? @it.call_id
+  if @it.type == "function_call" [
+    let @fn = { name: @it.name, arguments: @it.arguments }
+    let @vendor = @it.vendor ?? {}
+    let @call = { ...@vendor, id: @id, type: "function", function: @fn }
+    let @join = @last.role == "assistant"
+    let @msg = @join ? @last : { role: "assistant", content: "" }
+    let @fill = @opt.fill && @msg.reasoning_content == null ? { reasoning_content: @msg.reasoning ?? "" } : {}
+    let @calls = @msg.tool_calls ?? []
+    let @out = { ...@msg, ...@fill, tool_calls: [...@calls, @call] }
+    let @prefix = @join ? @messages.slice(0, @end) : @messages
+    => [...@prefix, @out]
+  ]
+  if @it.type == "function_call_output" [
+    let @text = @it.output.isString() ? @it.output : @messageText(@it.output)
+    => [...@messages, { role: "tool", tool_call_id: @id, content: @text }]
+  ]
+  if @it.role == "assistant" [
+    let @reason = @opt.send ? @pick(@it.vendor ?? {}, ["reasoning_content", "reasoning_details", "reasoning"]) : {}
+    let @text = @messageText(@it.content)
+    if !@reason && !@text [ => @messages ]
+    => [...@messages, { role: "assistant", content: @text, ...@reason }]
+  ]
+  if @it.role != "user" && @it.role != "developer" [ => @messages ]
+  let @parts = @it.content
+  let @content = @parts.isArray() && @parts.some(@item.type == "input_image" || @item.type == "image_url")
+    ? @parts.map(@part(@item)) : @inputText(@parts)
+  let @gap = @opt.mistral && @last.role == "tool" ? [{ role: "assistant", content: "Done." }] : []
+  => [...@messages, ...@gap, { role: "user", content: @content }]
+]
+
+exe @chatMessages(items, opt) = [
+  let @idsList = @items.filter(@item.call_id).map(@item.call_id)
+  let @mapping = @opt.mistral ? @idsList.reduce(@ids(@acc, @item), {}) : {}
+  => @items.reduce(@add(@acc, @item, @opt, @mapping), [])
+]
+
+>> Streaming clients edit Chat messages directly, including extension fields signed by the gateway.
+>> A round trip through the normalized transcript would lose those fields and merge adjacent turns.
+exe @imageUrl(block) = [
+  if @block.type == "image" [
+    let @src = @block.source
+    if !@src.isObject() [ => {} ]
+    if @src.type == "url" [ => { url: @src.url, detail: @block.detail } ]
+    let @types = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+    if @src.type != "base64" || !@types.includes(@src.media_type) || !@src.data.isString() || !@src.data [ => {} ]
+    => { url: `data:${@src.media_type};base64,${@src.data}`, detail: @block.detail }
+  ]
+  >> Edited content can wrap an entire image block inside another image_url.
+  let @resolved = loop(endless) [
+    let @current = @input ?? { url: @block.image_url, detail: @block.detail }
+    let @raw = @current.url
+    if !@raw.isObject() => done @current
+    let @url = @raw.url.isString() && @raw.url ? @raw.url : @raw.image_url
+    continue { url: @url, detail: @raw.detail ?? @current.detail }
+  ]
+  => @resolved
+]
+
+exe @nativePart(block) = [
+  if !@block.isObject() [ => @block ]
+  let @mark = @pick(@block, ["cache_control"])
+  if ["input_text", "output_text"].includes(@block.type) && @block.text.isString() [
+    => { type: "text", text: @block.text, ...@mark }
+  ]
+  if !["image_url", "input_image", "image"].includes(@block.type) [ => @block ]
+  if @block.type == "image_url" && @block.image_url.isObject() [
+    if @block.image_url.url.isString() && @block.image_url.url [ => @block ]
+  ]
+  let @image = @imageUrl(@block)
+  if !@image.url.isString() || !@image.url [
+    => { type: "text", text: "[harness] image not sent: missing or invalid image URL or source.", ...@mark }
+  ]
+  let @level = ["auto", "low", "high"].includes(@image.detail) ? @image.detail : null
+  => { type: "image_url", image_url: { url: @image.url, "detail"?: @level }, ...@mark }
+]
+
+exe @nativeMessage(it, opt, mapping) = [
+  let @msg = @it.content.isArray() ? { ...@it, content: @it.content.map(@nativePart(@item)) } : @it
+  if @msg.role == "tool" [
+    if @opt.mistral [ => { ...@msg, tool_call_id: @mapping[@msg.tool_call_id] } ]
+    => { ...@msg, content: @messageText(@msg.content ?? []) }
+  ]
+  if @msg.role != "assistant" [ => @msg ]
+  let @fields = ["reasoning", "reasoning_content", "reasoning_details"]
+  let @thinking = @opt.send && @fields.some(@msg[@item])
+  if !@msg.content && !@msg.tool_calls && !@thinking [ => null ]
+  let @base = @opt.send ? @msg : @pick(@msg, @msg.mx.keys.filter(!@fields.includes(@item)))
+  let @fill = @opt.fill && @msg.tool_calls && !@msg.mx.keys.includes("reasoning_content")
+  let @calls = @opt.mistral && @msg.tool_calls ? @msg.tool_calls.map({ ...@item, id: @mapping[@item.id] }) : null
+  >> Empty reasoning is required on some gateways; an optional key would drop the empty string.
+  let @required = @fill ? { reasoning_content: @msg.reasoning ?? "" } : {}
+  => { ...@base, content: @msg.content ?? "", "tool_calls"?: @calls, ...@required }
+]
+
+exe @nativeMessages(items, opt) = [
+  let @links = for @it in @items => match @it.role [
+    "assistant" => (@it.tool_calls ?? []).map(@item.id)
+    "tool" => ([@it.tool_call_id])
+    * => ([])
+  ]
+  let @mapping = @opt.mistral ? @links.flat().reduce(@ids(@acc, @item), {}) : {}
+  let @rows = @items.map(@nativeMessage(@item, @opt, @mapping)).filter(@item != null)
+  if !@opt.mistral [ => @rows ]
+  let @separated = for @row in @rows [
+    let @i = @mx.for.index - 1
+    let @gap = @i >= 0 && @row.role == "user" && @rows[@i].role == "tool"
+    => @gap ? [{ role: "assistant", content: "Done." }, @row] : [@row]
+  ]
+  => @separated.flat()
+]
+
+exe @chatBody(cfg, items) = [
+  let @fields = @chatExtra(@cfg.request_extra)
+  let @opt = @chatOptions(@cfg, @items)
+  let @history = @cfg.provider_history ? @nativeMessages(@items, @opt) : @chatMessages(@items, @opt)
+  let @messages = [{ role: "system", content: @cfg.prompt }, ...@history]
+  let @wire = for @msg in @messages [
+    let @edge = @mx.for.index == 0 || @mx.for.index == @messages.length - 1
+    => @opt.cache && @edge ? @cache(@msg) : @msg
+  ]
+  let @tool = @pick(@mlldTool(@cfg.user), ["name", "description", "parameters"])
+  let @stream = @cfg.stream ?? true
+  let @extra = @cfg.no_options ? @pick(@fields, @fields.mx.keys.filter(@item != "stream_options")) : @fields
+  let @include = @stream && !@cfg.no_options ? { stream_options: { include_usage: true } } : {}
+  => {
+    model: @deployment(@cfg.model, @cfg.accounts), messages: @wire, stream: @stream,
+    tools: @cfg.auxiliary ? [] : [{ type: "function", function: @tool }], ...@include, ...@opt.options, ...@extra
+  }
+]
+
+exe @chatUsage(u) = [
+  let @d = @u.prompt_tokens_details
+  let @cached = @d.cached_tokens ? @d.cached_tokens : (@u.prompt_cache_hit_tokens ?? 0)
+  => {
+    input_tokens: @u.prompt_tokens ?? 0, output_tokens: @u.completion_tokens ?? 0,
+    input_tokens_details: { cached_tokens: @cached, cache_write_tokens: @d.cache_write_tokens ?? 0 },
+    output_tokens_details: { reasoning_tokens: @u.completion_tokens_details.reasoning_tokens ?? 0 },
+    "cost_usd"?: @u.cost.isNumber() ? @u.cost : null
+  }
+]
+
+>> Reserve later wire IDs before filling gaps. The slot prefix keeps generated IDs distinct from one another.
+exe @slotId(index, reserved) = [
+  let @base = `call_${@index}`
+  if !@reserved.includes(@base) [ => @base ]
+  let @free = loop(endless) [
+    let @n = @input ?? 1
+    let @candidate = `${@base}_${@n}`
+    if !@reserved.includes(@candidate) => done @candidate
+    continue @n + 1
+  ]
+  => @free
+]
+
+exe @missingId(id) = [ => @id == null || (@id.isString() && !@id.trim().length) ]
+
+exe @chatIds(msg) = [
+  let @tools = @msg.tool_calls ?? []
+  if !@tools.some(@missingId(@item.id)) [ => @msg ]
+  let @reserved = @tools.map(@item.id)
+  let @filled = for @call in @tools [
+    let @id = @missingId(@call.id) ? @slotId(@mx.for.index, @reserved) : @call.id
+    => { ...@call, id: @id }
+  ]
+  => { ...@msg, tool_calls: @filled }
+]
+
+>> Keep provider-specific reasoning and signatures alongside, not inside, the editable tool arguments.
+exe @chatOutput(msg) = [
+  let @reason = @pick(@msg, ["reasoning_content", "reasoning_details", "reasoning"])
+  let @text = @messageText(@msg.content ?? "")
+  let @message = {
+    type: "message", role: "assistant", content: [{ type: "output_text", text: @text }], "vendor"?: @reason
+  }
+  let @tools = @msg.tool_calls ?? []
+  let @calls = for @tc in @tools [
+    let @keys = @tc.mx.keys.filter(@item != "index" && @item != "id" && @item != "type" && @item != "function")
+    let @args = @tc.function.arguments
+    => {
+      type: "function_call", call_id: @tc.id, name: @tc.function.name,
+      arguments: @args ? @args : "{}", "vendor"?: @keys.length ? @pick(@tc, @keys) : null
+    }
+  ]
+  => [@message, ...@calls]
+]
+
+exe @chatReply(msg, finish, model, usage) = [
+  let @cut = @finish == "length"
+  let @refused = @msg.refusal || @finish == "content_filter"
+  if !@refused && @cut && @msg.tool_calls [ => { status: "interrupted" } ]
+  => {
+    status: @cut ? "incomplete" : "completed", model: @model, usage: @chatUsage(@usage),
+    output: @refused ? [] : @chatOutput(@chatIds(@msg)), refusal: @refused ? { type: "refusal" } : null,
+    incomplete_details: @cut ? { reason: "length" } : null
+  }
+]
+
+exe @mergeCall(slots, part) = [
+  let @index = @part.index ?? @slots.mx.keys.length
+  let @key = `slot${@index}`
+  let @old = @slots[@key]
+  let @name = `${@old.function.name ?? ""}${@part.function.name ?? ""}`
+  let @args = `${@old.function.arguments ?? ""}${@part.function.arguments ?? ""}`
+  let @extra = @part.extra_content ? { extra_content: { ...@old.extra_content, ...@part.extra_content } } : {}
+  let @fn = { name: @name, arguments: @args }
+  let @id = @missingId(@part.id) ? @old.id : @part.id
+  let @call = { ...@old, ...@part, ...@extra, id: @id, index: @index * 1, function: @fn }
+  => { ...@slots, [@key]: @call }
+]
+
+exe @mergeDetail(list, part) = [
+  let @i = @part.index
+  if !@i.isNumber() || @i < 0 || @i >= @list.length || @list[@i].type != @part.type [ => [...@list, @part] ]
+  let @prev = @list[@i]
+  let @fields = ["text", "summary", "data", "signature"]
+  let @keys = @fields.filter(@part[@item].isString())
+  let @joined = @keys.reduce({ ...@acc, [@item]: `${@prev[@item] ?? ""}${@part[@item]}` }, {})
+  => [...@list.slice(0, @i), { ...@prev, ...@part, ...@joined }, ...@list.slice(@i + 1)]
+]
+
+>> The GUI transcript keeps Chat messages as-is, including vendor fields on tool calls and reasoning.
+exe @wireChat(state, calls, reply) = [
+  let @tools = for @call in @calls [
+    let @keys = @call.mx.keys.filter(@item != "index")
+    let @fields = @pick(@call, @keys)
+    => { type: "function", ...@fields }
+  ]
+  let @msg = {
+    role: "assistant", content: @state.text || @tools.length ? @state.text : null,
+    "tool_calls"?: @tools.length ? @tools : null, "reasoning_content"?: @state.reason ? @state.reason : null,
+    "reasoning_details"?: @state.details.length ? @state.details : null
+  }
+  => { ...@reply, output: @reply.refusal ? {} : @msg }
+]
+
+exe @finishChat(state, done, diagnostic, live) = [
+  >> Some compatible servers omit [DONE]; a tool call always needs an explicit finish reason.
+  let @calls = @state.slots.mx.keys.map(@state.slots[@item]).sortBy(@item.index)
+  if !@state.finish && (!@done || @calls.length) [ => { status: "interrupted" } ]
+  let @msg = {
+    content: @state.text, refusal: @state.refused, tool_calls: @calls,
+    "reasoning_content"?: @state.reason, "reasoning_details"?: @state.details.length ? @state.details : null
+  }
+  let @reply = @chatReply(@msg, @state.finish, @state.model, @state.usage)
+  if @reply.status == "interrupted" [ => @reply ]
+  if @live [
+    if @state.reason [ @display(@live, "response.reasoning_summary_part.done") ]
+    @display(@live, "response.output_item.done")
+    @display(@live, "response.completed")
+  ]
+  if @live.wire [ => @wireChat(@state, @calls, @reply) ]
+  if !@diagnostic [ => @reply ]
+  let @counts = { completed: @reply.status == "completed" ? 1 : 0,
+                  items: @reply.output.length, count: @state.count + (@done ? 1 : 0) }
+  => { ...@reply, _events: @counts }
+]
+
+>> Usage and errors may follow finish_reason. Keep reducing until [DONE] or clean EOF, not the last choice.
+exe @readChat(stream, blocks, diagnostic, live) = [
+  let @reply = loop(endless) [
+    let @prior = @input ?? { index: 0, count: 0, text: "", reason: "", details: [], slots: {},
+                             refused: false }
+    let @block = @stream == null ? @blocks[@prior.index] : @readBlock(@stream)
+    if @block == null => done @finishChat(@prior, false, @diagnostic, @live)
+    >> Dropping a malformed delta could turn two unrelated fragments into a valid tool argument.
+    let @frame = @event(@block, @prior.index, { type: "invalid" })
+    if !@frame => continue { ...@prior, index: @prior.index + 1 }
+    if @frame.type == "[DONE]" => done @finishChat(@prior, true, @diagnostic, @live)
+    if @frame.error || @frame.type == "error" => done @failure(@frame, null, null)
+    if @frame.type == "invalid" => done { status: "interrupted" }
+    let @choice = @frame.choices[0]
+    let @delta = @choice.delta ?? {}
+    let @pieces = @delta.tool_calls ?? []
+    if @prior.finish && @pieces.length => done { status: "interrupted" }
+    if @choice.finish_reason == "error" => done { status: "interrupted" }
+    let @details = @delta.reasoning_details ?? []
+    let @thinking = @delta.reasoning_content ?? @delta.reasoning ?? ""
+    if @live [
+      if @pieces.length || @details.length [
+        let @parts = @pieces.map(@item.function.arguments).filter(@item.isString())
+        @progress(@live, @pieces.length ? "writing" : "thinking", @parts.reduce(@acc + @item.length, 0))
+      ]
+      @display(@live, "response.reasoning_summary_text.delta", @thinking)
+      @display(@live, "response.output_text.delta", @delta.content)
+    ]
+    continue {
+      index: @prior.index + 1, count: @prior.count + 1,
+      text: `${@prior.text}${@delta.content ?? ""}`, reason: `${@prior.reason}${@thinking}`,
+      details: @details.reduce(@mergeDetail(@acc, @item), @prior.details),
+      slots: @pieces.reduce(@mergeCall(@acc, @item), @prior.slots),
+      refused: @prior.refused || @delta.refusal || @choice.finish_reason == "content_filter",
+      finish: @prior.finish ? @prior.finish : @choice.finish_reason,
+      model: @frame.model ?? @prior.model, usage: @frame.usage ?? @prior.usage
+    }
+  ]
+  => @reply
+]
+
+exe @assembleChat(body, diagnostic = false, wire = false) = [
+  if @body.isObject() [
+    if @body.error [ => @failure(@body, null, null) ]
+    let @choice = @body.choices[0]
+    if !@choice.message.isObject() || @choice.finish_reason == null [ => { status: "interrupted" } ]
+    let @msg = @choice.message
+    let @reply = @chatReply(@msg, @choice.finish_reason, @body.model, @body.usage)
+    if !@wire || @reply.status == "interrupted" [ => @reply ]
+    let @output = {
+      role: "assistant", content: @msg.content ?? "", "tool_calls"?: @msg.tool_calls,
+      "reasoning_content"?: @msg.reasoning_content ?? @msg.reasoning, "reasoning_details"?: @msg.reasoning_details
+    }
+    => { ...@reply, output: @reply.refusal ? {} : @output }
+  ]
+  let @blocks = @body.replaceAll("\r\n", "\n").split("\n\n")
+  => @readChat(null, @blocks, @diagnostic, null)
+]
+
+export { @chatIds, @chatBody, @assembleChat, @readChat, @chatMessages, @chatOutput }

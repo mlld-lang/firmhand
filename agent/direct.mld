@@ -1,0 +1,36 @@
+import { @persist } from "./session.mld"
+
+exe @executeCall(direct, action, hidden) = [
+  @persist(@direct.save, { records: @action.records })
+  if @action.error [ => { status: "error", withheld: @hidden } ]
+  let @harness = @direct.harness
+  let @args = { source: @action.args.source, timeout_s: @action.timeout, description: @action.args.description ?? "" }
+  let @before = @now.parseTime()
+  let @dispatch = @harness.dispatch("mlld", @args, { toolUseId: @action.call_id })
+  let @after = @now.parseTime()
+  if !@dispatch.ok [
+    let @error = @dispatch.denied ? "mlld: policy denied; the script was not run" : "mlld: tool dispatch failed"
+    => { status: "error", error: @error, withheld: @hidden }
+  ]
+  let @run = @dispatch.value
+  let @security = @run.outputSecurity
+  if !@security.labels.isArray() [ bail "Missing workspace output security" ]
+  let @status = @run.ok ? "ok" : "error"
+  if @hidden || @security.secret || @security.labels.some(@item == ".secret" || @item.startsWith(".secret:")) [
+    => { status: @status, security: @security, withheld: true }
+  ]
+  let @elapsed = (@after.seconds - @before.seconds) * 10 + (@after.nanos - @before.nanos) / 100000000 + 0.5
+  let @tenths = @elapsed - (@elapsed % 1)
+  let @duration = `${(@tenths - (@tenths % 10)) / 10}.${@tenths % 10}`
+  >> Failure messages may include child data without the output labels of a successful run.
+  let @timeout = @run.error.code == "TIMEOUT" ? @action.timeout : null
+  let @text = @run.ok || @timeout ? @run.output : `mlld: ${@run.error.code}`
+  let @chars = @text.match(/[\u{10000}-\u{10ffff}]/u) ? @text.match(/[\s\S]/gu).length : @text.length
+  let @output = {
+    text: @text, last: @text, chars: @chars, limit: @direct.limit,
+    exit: @run.ok ? 0 : 1, duration: @duration, timeout: @timeout
+  }
+  => { status: @status, output: @output, security: @security, withheld: false }
+]
+
+export { @executeCall }

@@ -1,10 +1,14 @@
 # Firmhand desktop
 
-A window around `firmhand web`. The Electron shell has no agent logic: released builds include the CLI, while a
-development checkout prefers its own `.venv` CLI, then an installed `firmhand`. It asks for the background server
-(`firmhand web --background`, which starts one when there
-is none) and shows its page. Sessions, settings and credentials are the ones the terminal uses (`~/.firmhand`), so
-a session started in one can be continued in the other.
+The Electron shell runs `firmhand web --background` and displays the local page. Packaged builds include the
+Python CLI. A development checkout prefers its own `.venv` CLI, then an installed `firmhand`. Sessions, settings
+and credentials live in the same Firmhand home as the terminal.
+
+**Install [mlld separately](../README.md#running)**, even for packaged builds. Make sure the background service
+can find it on `PATH` or set `FIRMHAND_MLLD_BIN` to its absolute path in the service environment.
+
+**Use a trusted source checkout.** Local and artifact-only builds do not check for updates. Only builds for
+publication from `mlld-lang/firmhand` enable the updater. See the [release checklist](../docs/releasing.md).
 
 The server outlives the app: quitting the app, or closing its window, leaves running turns running, and opening it
 again shows them where they are. It is found through `~/.firmhand/web.json` (address and token, readable by your
@@ -30,16 +34,14 @@ These actions use the shared local server API, so they also work in `firmhand we
 Desktop builds target **macOS (Apple Silicon and Intel)** and **Linux x64**. The release workflow builds on native
 macOS runners and Ubuntu 24.04; Linux packaging produces AppImage, deb and x86_64 RPM files.
 RPM packages are intended for Fedora users; the build matrix does not test every Linux distribution.
-Linux ARM64 desktop builds are not covered by the release matrix. **Native Windows: coming soon.**
+Linux ARM64 desktop builds are not covered by the release matrix. Native Windows is not supported.
 The CLI and web interface support macOS and Linux, including Linux under WSL2; WSL2 desktop GUI builds are not a
-release target. The published 0.1.1 macOS previews are ad-hoc signed, not Developer ID signed/notarized;
-install them manually. See the update and release requirements below.
+release target. Build targets do not imply published installers.
 
 ## Install the RPM on Fedora
 
-Download the `firmhand-desktop-VERSION.x86_64.rpm` asset from
-[GitHub Releases](https://github.com/microsoft/FreeHand/releases) when available, replacing `VERSION` below with
-that release's version. Install it with dnf so dependencies and installed files are managed by the system:
+To test an RPM you built from this checkout, run the following in the installer output directory. Replace
+`VERSION` with the actual version. Installing with dnf lets the system manage dependencies and installed files:
 
 ```sh
 sudo dnf install ./firmhand-desktop-VERSION.x86_64.rpm
@@ -49,16 +51,17 @@ sudo dnf remove firmhand-desktop         # uninstall the app
 
 Launch **Firmhand** from your desktop's application menu. The package includes the CLI; no separate Python or Node
 installation is needed. A newer downloaded RPM can be installed with the same `dnf install ./...rpm` command.
-These are standalone release assets, not a configured dnf repository. Uninstalling the package does not delete your
+This does not configure a dnf repository. Uninstalling the package does not delete your
 sessions and credentials in `~/.firmhand`.
 
 ## Run from source
 
-Needs Node 22.12 or later and `firmhand` installed (`firmhand --version` works in a terminal).
+Use Node 22.12 or later. From the repository root, prepare the local CLI and install locked dependencies:
 
 ```bash
+uv sync
 cd desktop
-npm install
+npm ci
 npm start          # FIRMHAND_BIN=/path/to/firmhand npm start   uses a particular build
 npm run smoke      # loads the page in a hidden window, prints one JSON line about it, quits
 ```
@@ -97,9 +100,8 @@ icon at 824 of 1024 pixels with a soft shadow, the margin every macOS icon has: 
 larger than its neighbours. Both are generated from `src/firmhand/web/favicon.svg`;
 regenerate them from the repository root with `uv run --no-project desktop/scripts/render-icons.py`.
 
-For signed distribution, supply your Developer ID and notarization credentials and run the explicit release
-workflow described below. Locally built installers default to the preview channel and manual macOS updates;
-merely building an installer does not establish a working public update feed.
+Locally built installers default to the preview channel and manual macOS updates. Building an installer does
+not establish an update feed. Keep builds local until the release blockers have been resolved.
 
 ## What the app adds to the page
 
@@ -117,9 +119,9 @@ On macOS the window has no title bar: its buttons sit over the sidebar and the t
 window. The window's size and place are remembered. Links open in the default browser; the window never navigates
 away from the local page.
 
-## Self-contained workbench builds
+## Bundled CLI builds
 
-Release packages include a frozen Python CLI under `Resources/firmhand/`; end users do not need Python, uv,
+Packaged builds include a frozen Python CLI under `Resources/firmhand/`; end users do not need Python, uv,
 Node or a separately installed `firmhand`. `FIRMHAND_BIN` still overrides it for development. Building from source
 requires uv, Node and the target OS/architecture:
 
@@ -157,13 +159,12 @@ builds succeed. The publishing job checks file hashes/sizes, combines both macOS
 keeps AppImage, deb and RPM entries in `latest-linux.yml`, and uploads installers, ZIPs, blockmaps, metadata and desktop
 checksums together. It refuses to overwrite an existing release or a tag on another commit. Review the draft, keep its
 prerelease flag consistent with `channel`, and test it before publishing. See [releasing](../docs/releasing.md).
-The official repository is fixed in `updates.js` and `scripts/release-updates.js`; forks must change these as well as
-`package.json` before distributing their own installers.
+The publisher takes its destination from `build.publish` in `package.json`. The updater uses the package
+homepage. Both must point to `mlld-lang/firmhand`.
 
 ### Checking and installing updates
 
-Use **Settings → Help → Check for updates** in an installed release. Installed builds also check once shortly after
-startup; development windows do not check.
+On a published build, verify **Settings → Help → Check for updates** and the startup check. Expected behavior:
 
 - Signed Mac applications use the ZIP for Apple Silicon or Intel (including Apple Silicon running under Rosetta).
   The current app and the target must be marked signed. Native macOS validation is completed **before** the local
@@ -179,10 +180,8 @@ startup; development windows do not check.
   errors leave the app open. An installer rejection after shutdown attempts to reconnect the local service, with
   **Service Health & Recovery** available if that fails. Discovery failures are not reported as “up to date”.
 
-**Bootstrapping old previews:** 0.1.0/0.1.1 already shipped with the old updater. Install the first release containing
-this update-chain fix manually; changing the workflow cannot repair code in those installed copies. Developer ID
-credentials and a signed-to-signed upgrade test on clean target machines are still required before claiming that
-macOS automatic updates have shipped successfully. The offline checks do not substitute for that test.
+Test signed-to-signed upgrades on clean target machines before advertising macOS automatic updates.
+The offline checks do not substitute for that test.
 
 The app offers startup retry, a development CLI picker, data-folder access, and **Help → Service Health & Recovery**.
 The server stores drafts/preferences independently of the HTTP port. Desktop changes also have a private local

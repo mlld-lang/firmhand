@@ -287,10 +287,19 @@ def stop_shell(proc: Any) -> None:
     import signal
     try:
         os.killpg(proc.pid, signal.SIGTERM)
+        # Bash can exit first while a child ignores TERM and still holds our output pipe open.
+        deadline = time.monotonic() + 2
         proc.wait(2)
-    except (OSError, subprocess.TimeoutExpired):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(0.02)
+    except ProcessLookupError:
+        proc.wait()
+        return
+    except (PermissionError, subprocess.TimeoutExpired):
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
     proc.wait()

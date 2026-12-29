@@ -1,0 +1,24 @@
+>> Compile the finite transitions once. The editor must be able to interrupt a pending host call
+>> without calling the interpreter or waiting for the main thread to process another event.
+exe @lifecycle(resuming, first) = [
+  let @start = @first ? "pending" : "idle"
+  let @draft = { submit: "pending", send: "busy", leave: "between" }
+  let @turn = { ready: "idle", failed: "recovery", interrupted: "interrupted" }
+  let @recover = { ...@draft, ready: "idle" }
+  let @states = {
+    restoring: { loading: true, on: { reveal: @start } },
+    idle: { waiting: true, share: "next", on: { ...@draft, local: "local", switch: "switching" } },
+    pending: { share: "next", on: @draft },
+    local: { loading: true, on: { done: "idle", leave: "between" } },
+    busy: { busy: true, steer: true, share: "boundary", on: { ...@turn, submit: "busy", interrupt: "stopping" } },
+    stopping: { busy: true, stopping: true, on: @turn },
+    interrupted: { discard: true, reportCut: true, on: @recover },
+    recovery: { discard: true, on: @recover },
+    switching: { loading: true, on: { leave: "ended" } },
+    between: { on: @recover },
+    ended: { on: {} }
+  }
+  => { initial: @resuming ? "restoring" : @start, shutdown: "ended", states: @states }
+]
+
+export { @lifecycle }

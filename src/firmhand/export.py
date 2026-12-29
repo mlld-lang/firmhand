@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from firmhand import __version__, session
+from firmhand.runtime import mlldlive
 from firmhand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
@@ -92,6 +93,17 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
     changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
+        if e["kind"] == "unaccepted":
+            # A failed request may include several queued messages. Their journal entries (including images)
+            # still belong to the person, but none may be used to construct another model request.
+            left = e["count"]
+            for entry in reversed(out):
+                if entry["kind"] == "user":
+                    entry["unaccepted"] = True
+                    left -= 1
+                    if not left:
+                        break
+            continue
         if e["kind"] != "rewind":
             out.append(e)
             continue
@@ -154,6 +166,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             yield {"kind": "rewind", "users": ev.get("users")}
         elif kind == "refusal":
             yield {"kind": "refusal", "details": ev.get("details")}
+        elif kind == "unaccepted" and type(ev.get("count")) is int and ev["count"] > 0:
+            yield {"kind": kind, "count": ev["count"]}
         elif kind == "turn_end":
             yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
                    "ts": ev.get("ts")}
@@ -163,9 +177,19 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
         yield pending
 
 
+def command_warning(codes: list[int] | None) -> str:
+    if not codes:
+        return ""
+    if len(codes) == 1:
+        return f" · 1 command failed (exit {codes[0]})"
+    return f" · {len(codes)} commands failed"
+
+
 def bash_output(entry: dict[str, Any]) -> str:
     """The command's full output from its output file, without the "$ command" line the file starts with."""
     result = entry.get("result") or {}
+    if mlldlive._secret(result.get("security") or {}):
+        return "[withheld: secret]"
     try:
         text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
@@ -276,12 +300,10 @@ def _diff(patch: str) -> str:
 
 def export_html(d: Path) -> str:
     s = session.info(d)
-    meta = s.get("meta") or {}
     try:
         cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cfg = {}
-    title = s.get("title") or d.name
     images = iter(stored_images(d))
     cwd = Path(str(s.get("cwd") or "/"))
 
@@ -308,6 +330,7 @@ def export_html(d: Path) -> str:
             ok = r.get("exit_code") == 0 and not r.get("killed")
             side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
+            side += command_warning(r.get("command_failures"))
             lines = bash_output(e).rstrip("\n").splitlines()
             if len(lines) > MAX_OUTPUT_LINES:
                 half = MAX_OUTPUT_LINES // 2
@@ -351,6 +374,13 @@ def export_html(d: Path) -> str:
             out.append('<div class="note">Interrupted</div>')
         elif k == "refusal":
             out.append('<div class="note">The model declined to continue</div>')
+    return html_document(d, s, cfg, out)
+
+
+def html_document(d: Path, s: dict[str, Any], cfg: dict[str, Any], out: list[str]) -> str:
+    """Frame rendered entries from either a legacy journal or a conversation tape."""
+    title = s.get("title") or d.name
+    meta = s.get("meta") or {}
     stats = []
     if meta:
         inp = int(meta.get("input_tokens") or 0)
