@@ -5,7 +5,8 @@ The release workflows reuse it **on the release commit**, not on an unrelated gr
 
 ```text
 change scope ──┐
-quick checks ──┴─► core + browser + runtime/install/dependencies ──► CI result
+quick checks ──┴─► minimum mlld ──► core + browser ──┐
+                 └► runtime/install/dependencies ────┴─► CI result
 ```
 
 ## What runs
@@ -13,6 +14,7 @@ quick checks ──┴─► core + browser + runtime/install/dependencies ─�
 | Check | Coverage |
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
+| Minimum mlld | Build `mlld-cli` at the pinned revision on Linux and macOS for the core and browser jobs |
 | Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
 | Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
 | Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
@@ -44,11 +46,17 @@ cancellation, missing scope output or missing job result cannot pass the gate. R
 
 ## Reproduce locally
 
+Put the [minimum supported mlld](../README.md#running) or a newer compatible build on `PATH`. The native
+agent tests use the installed interpreter with local fake providers. Other tests can substitute a stand-in for
+workspace scripts. `--real-mlld` requires the real executable instead of that stand-in. Browser tests also need
+Chrome or Chromium.
+
 ```sh
 uv sync --locked --extra dev
 uv run pyflakes src tests .github/scripts
-uv run pytest -q                                  # everything, as before
-uv run pytest -q --suite=core --durations=20       # no Chrome needed
+uv run pytest -q --real-mlld tests/agent/test_entrypoints.py
+uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- \
+  uv run --no-sync pytest -q --suite=core --durations=20
 uv run pytest -q --suite=browser --require-browser --shard=2/3 --durations=20
 uv run pytest -q tests/test_ci.py tests/test_release_workflows.py
 ```

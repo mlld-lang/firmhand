@@ -1,5 +1,11 @@
 # Firmhand agent
 
+[Terminal](#terminal) · [Providers](#providers) · [Implementation](#implementation) ·
+[Streaming clients](#streaming-clients) · [Direct headless mode](#direct-headless-mode) ·
+[Standalone workspace execution](#standalone-workspace-execution)
+
+## Terminal
+
 Use Python 3.10+ and [mlld #719](https://github.com/mlld-lang/mlld/pull/719) as merged (`a7713618cf`)
 or later. The 2.2.0 version string alone is insufficient: Firmhand requires live stdio, `howto`,
 `host_session.author`, `hostModules` and `@http.stream`. Put mlld on PATH or set `FIRMHAND_MLLD_BIN`.
@@ -34,7 +40,7 @@ to reconstruct a native conversation, not `trace --verify`, which expects stream
 The old REPL is a test-only reference in `tests/reference_repl.py` for historical behavior including rewind and
 snapshot undo. Its tests do not establish native terminal parity. Add launcher tests under `tests/agent/`.
 
-For the full-screen client, use the project's existing prompt_toolkit and Rich dependencies:
+### Full-screen terminal
 
 ```sh
 uv run firmhand
@@ -142,6 +148,8 @@ steers a batch or sends a message. In `--chat` and `-p` the same text remains an
   remaining unsent drafts in order, with their paste and image placeholders. Nothing is sent until you press Enter.
   Ctrl-D at an empty idle prompt quits.
 
+### Line input and interruption
+
 `--chat` reads one prompt per line until EOF (Ctrl-D) or Ctrl-C at the prompt. Blank lines are ignored. It also
 accepts `--resume SESSION` and `--allow-account-change`. The launcher prints each answer to stdout immediately
 after its checkpoint. With all three streams on a POSIX terminal, it also previews the answer on stderr.
@@ -228,12 +236,24 @@ Use `--provider`, `--model` and `--effort` with the TUI, `--chat` or `-p`. For e
     uv run firmhand --model gpt-6.1-sol --effort high
     uv run firmhand --resume SESSION --provider anthropic --model claude-opus-4-8 --allow-account-change
 
-The editable transcript stays in Responses item format. Checkpoints remember the model and effort, not credentials
-or endpoints. Resume with the same connection (repeat `--provider` if it was an override) to restore those choices.
+The terminal and headless CLI keep the editable transcript in Responses item format. Checkpoints remember
+the model and effort, not credentials or endpoints. Resume with the same connection (repeat `--provider` if it
+was an override) to restore those choices.
 Changing provider, endpoint, gateway account or credential requires `--allow-account-change` for that resume only.
 The gateway check uses the first matching account prefix for the selected model, not the whole account map.
 Older gateway checkpoints need confirmation once because their tags did not include the account.
 The new connection uses its own model defaults unless overridden. A saved session cannot redirect credentials.
+
+### Which settings apply to terminal and headless sessions?
+
+The launcher reads the connection from the current Firmhand home. Command-line options override the selection
+for this invocation. An explicit `--provider` bypasses gateway routing. When changing `--api-base`, supply
+`--api-key-env` explicitly for a keyed custom endpoint. `--check` verifies local setup, not model access.
+
+`FIRMHAND_MLLD_BIN` or `PATH` selects the executable. The host pins the workspace box on and passes a core
+set of environment variables to the script process. Editing the session's `mlld_bin`, `mlld_box` or
+`shell_environment_policy` does not override those choices. These are not universal defaults: see the
+[security guide](../docs/security.md) for other clients and the standalone launcher.
 
 ## Implementation
 
@@ -353,12 +373,12 @@ The new connection uses its own model defaults unless overridden. A saved sessio
   credential-free history process. Only the host writes the returned batch, in one `tape:record` operation.
 - The host driver mirrors the transcript to disk, records the journal and handles OAuth, images and workspace execution.
   The trusted driver and workspace use separate live processes. Only the driver gets the access credential.
-  The tool process uses the workspace box, core environment and existing project policy checks. This is not isolation
+  In the terminal and headless CLI, the tool process uses the workspace box and core environment. This is not isolation
   from all files readable by your account. The driver requests no run tape.
 
 The hosted runner still uses live `process` to capture stderr and output before errors. Native `@mlld/run`
-currently loses those effects ([mlld #726](https://github.com/mlld-lang/mlld/issues/726)). Replaying a script
-for missing diagnostics could repeat writes.
+in the minimum supported build loses those effects ([mlld #726](https://github.com/mlld-lang/mlld/issues/726)).
+Replaying a script for missing diagnostics could repeat writes.
 
 All hosted clients use `Project.execute` in `host/workspace.py`. In an mlld project, the normal write gate
 and the workspace script share a file-backed policy session, even when resuming through a different client.
@@ -366,7 +386,7 @@ The host closes its handle before a model-authored launch and reopens it to reco
 mlld writes native run records under the project’s `.llm/tapes/firmhand/`; these may contain commands and
 outputs. Keep them private and preserve them for resumes and forks. Previous classification-only policy
 records migrate on first use. A missing or invalid policy tape or a failed result recording stops the batch;
-an unsupported launcher is never retried as human-authored. Outside projects the existing standalone mode still applies.
+an unsupported launcher is never retried as human-authored. Outside projects the host normally skips the project gate.
 
 `transcript.json` is editable working context, not a deletion mechanism. A separate, credential-free mlld process
 records the session under `.llm/tapes/history/` in the session directory, never the workspace. It records the initial
