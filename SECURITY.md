@@ -1,33 +1,24 @@
-<!-- BEGIN MICROSOFT SECURITY.MD V1.0.0 BLOCK -->
+# Security
 
-## Security
+**Do not post vulnerability details in public issues, pull requests or discussions.** Firmhand is an independent
+fork of [Microsoft Freehand](https://github.com/microsoft/FreeHand). Microsoft's reporting process is for
+vulnerabilities affecting its products, not for issues specific to this fork.
 
-Microsoft takes the security of our software products and services seriously, which
-includes all source code repositories in our GitHub organizations.
+This repository does not currently list a dedicated private reporting address. If you do not already have a
+private way to reach the maintainer, ask for a private contact method without describing the vulnerability.
+Do not share credentials, session files, logs or private project contents.
 
-**Please do not report security vulnerabilities through public GitHub issues.**
+## What to report
 
-For security reporting information, locations, contact information, and policies,
-please review the latest guidance for Microsoft repositories at
-[https://aka.ms/SECURITY.md](https://aka.ms/SECURITY.md).
+See the [security model](docs/security.md) for the boundaries of each client. Examples of issues to report:
 
-<!-- END MICROSOFT SECURITY.MD BLOCK -->
+- A script can bypass an enabled workspace restriction or a project policy denial.
+- Firmhand sends existing context to a changed account without the required authorization.
+- An untrusted project supplies instructions or skills automatically, or opening a folder runs repository code.
+- The web service accepts unauthorized access or requests from an untrusted origin.
+- Firmhand exposes provider credentials in logs, exports or model input, or fails to withhold a protected result.
 
-## What counts as a vulnerability in Firmhand
-
-Firmhand has no sandbox: the model's commands run with the permissions of the person who started it, and nothing
-asks before one runs (see the [security model](docs/security.md)). The following are by design and out of
-scope:
-
-- anything a command the model runs does, including reading, changing or sending any file the account can reach;
-- the model being steered by hostile content (prompt injection) into running such a command;
-- what an MCP server or hook the person configured does.
-
-In scope, for example:
-
-- Firmhand itself running code from a folder before the model runs a command there, such as a command named in a
-  repository's `.git/config`, or a hook, setting or MCP server taken from a repository;
-- `AGENTS.md`, `CLAUDE.md` or project skills from a folder the person has not trusted reaching the model;
-- a request to `firmhand web` answered without the token, or from another origin or host;
-- credentials or tokens written to a log, transcript, trace or export by Firmhand itself;
-- a flaw in the sign-in flow.
+The model can run scripts without per-command approval. An allowed script can change files, and unboxed commands
+can access resources available to your account. A folder trust decision controls automatic context loading, not
+which files a script may read. When reporting an unexpected effect, identify the client and the restriction you
+expected to prevent it.

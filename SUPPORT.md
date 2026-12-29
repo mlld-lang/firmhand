@@ -10,6 +10,5 @@ For help and questions about using this project, open an issue with the question
 
 Security problems are not reported in issues: see [SECURITY.md](SECURITY.md).
 
-## Microsoft Support Policy
-
-Support for this project is limited to the resources listed above.
+Firmhand is an independent fork. Please use [this repository's issue tracker](https://github.com/nlf/firmhand/issues)
+for Firmhand questions rather than contacting Microsoft support.
