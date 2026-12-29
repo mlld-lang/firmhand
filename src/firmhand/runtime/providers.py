@@ -18,7 +18,10 @@ import urllib.parse
 import uuid
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
+
+if TYPE_CHECKING:
+    from .agent import PendingMessage
 
 try:                                   # imported as firmhand.runtime.providers
     from . import auth as _auth, imagefiles
@@ -175,7 +178,7 @@ class Responses:
         return host == "api.openai.com" and bool(re.match(r"gpt-(?:[6-9]|\d{2,})(?:[.\-]|$)", slug))
 
     def ws_responses(self, agent: Any, url: str, headers: dict[str, str], body: dict[str, Any]
-                     ) -> Iterator[tuple[dict[str, Any], list[str]]]:
+                     ) -> Iterator[tuple[dict[str, Any], list[PendingMessage]]]:
         """Pause at each response boundary with the messages accepted for the continuation, if any."""
         ws_mod = _wsclient()
         with _SocketTracker(agent) as tracker:
@@ -188,22 +191,23 @@ class Responses:
             lock = threading.Lock()
             state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
 
-            def send_steer(text: str) -> bool:        # with the lock held
+            def send_steer(message: PendingMessage) -> bool:        # with the lock held
                 try:
-                    ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
+                    ws.send_json({"type": "response.steer", "previous_response_id": state["current"],
+                                  "input": message.text})
                 except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
                     return False
-                state["pending"].append(text)
+                state["pending"].append(message)
                 return True
 
-            def steer(text: str) -> bool:
+            def steer(message: PendingMessage) -> bool:
                 with lock:
                     if not state["open"]:
                         return False
                     if state["current"] is None:      # before the response has an id: sent as soon as it has one
-                        state["early"].append(text)
+                        state["early"].append(message)
                         return True
-                    return send_steer(text)
+                    return send_steer(message)
 
             items: list[tuple[int, dict[str, Any]]] = []
             final = None
@@ -245,8 +249,8 @@ class Responses:
                             with lock:
                                 state["current"] = (d.get("response") or {}).get("id")
                                 early, state["early"] = state["early"], []
-                                for text in early:
-                                    send_steer(text)
+                                for message in early:
+                                    send_steer(message)
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
                             items.append((int(d.get("output_index", len(items))), d["item"]))

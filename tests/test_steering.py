@@ -113,9 +113,9 @@ def test_image_messages_wait_whole_and_later_text_does_not_overtake_them(tmp_pat
     image = image_part(b"\x89PNG\r\n\x1a\nqueued")
     agent.queue_message("same")
     agent.queue_message("same", [image])
-    agent.steered(["same"])
+    agent.steered(sent)
     agent.queue_message("after the screenshot")
-    assert sent == ["same"]
+    assert [message.text for message in sent] == ["same"]
     assert agent.take_pending() == [("same", [image]), ("after the screenshot", [])]
     agent.queue_message("withdraw", [image])
     assert agent.unqueue("withdraw")  # an image was never handed to the live transport

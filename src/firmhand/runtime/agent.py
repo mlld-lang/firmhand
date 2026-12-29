@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 try:
     import fcntl
@@ -1025,6 +1025,12 @@ class SessionHost:
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
 
+class PendingMessage(NamedTuple):
+    text: str
+    images: list[dict[str, Any]]
+    queue_id: str | None
+
+
 class StreamHost(SessionHost):
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"firmhand/{VERSION}"
@@ -1038,7 +1044,7 @@ class StreamHost(SessionHost):
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
-        self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
+        self._inbox: list[PendingMessage] = []
         self._inbox_lock = threading.Lock()
         self._summary = ""                              # the reasoning summary part being streamed
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
@@ -1091,43 +1097,49 @@ class StreamHost(SessionHost):
         if self._cancel.wait(seconds):
             raise Cancelled()
 
-    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
-        """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
+    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None, *,
+                      queue_id: str | None = None) -> None:
+        """Keep each attachment and its local receipt together, including across WebSocket acknowledgements."""
+        message = PendingMessage(text, list(images or []), queue_id)
         with self._inbox_lock:
-            self._inbox.append((text, list(images or [])))
+            self._inbox.append(message)
             # Do not let a later text steer overtake an image waiting for the next call.
-            steer = self._steer if not any(parts for _, parts in self._inbox) else None
+            steer = self._steer if not any(row.images for row in self._inbox) else None
         if steer is not None:
-            steer(text)
+            steer(message)
 
-    def steered(self, texts: list[str]) -> None:
-        """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
+    def steered(self, accepted: list[PendingMessage]) -> None:
+        # The service can decline one steer and accept an identical one. Preserve the exact local receipt.
         with self._inbox_lock:
-            for text in texts:
-                if (text, []) in self._inbox:
-                    self._inbox.remove((text, []))
-        for text in texts:
-            self.journal("user", text=text, queued=True, steered=True)
-            self.observe("delivered", text=text, steered=True)
+            for message in accepted:
+                for i, row in enumerate(self._inbox):
+                    if row is message:
+                        del self._inbox[i]
+                        break
+        for message in accepted:
+            self.journal("user", text=message.text, queued=True, steered=True)
+            self.observe("delivered", text=message.text, steered=True, queue_id=message.queue_id)
 
-    def unqueue(self, text: str) -> bool:
-        """Take back the latest matching message, unless the live transport may already have it."""
+    def unqueue(self, text: str, queue_id: str | None = None) -> bool:
+        """Do not withdraw a message the live transport may already have."""
         with self._inbox_lock:
             for i in range(len(self._inbox) - 1, -1, -1):
-                queued, images = self._inbox[i]
-                if queued == text:
-                    if self._steer is not None and not images:
+                row = self._inbox[i]
+                if row.text == text and (queue_id is None or row.queue_id == queue_id):
+                    if self._steer is not None and not row.images:
                         return False
                     del self._inbox[i]
                     return True
             return False
 
-    def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
-        """Take queued messages with their image parts, in delivery order."""
+    def take_queued(self, limit: int | None = None) -> list[PendingMessage]:
         with self._inbox_lock:
             taken = self._inbox[:limit]
             del self._inbox[:limit]
             return taken
+
+    def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
+        return [(row.text, row.images) for row in self.take_queued(limit)]
 
     def take_inbox(self) -> list[str]:
         """The terminal interface's text-only inbox."""
@@ -1426,10 +1438,10 @@ class StreamHost(SessionHost):
             self.items = frozen
             self.save_transcript()
         self.flush_notes()
-        for text, images in self.take_pending():
+        for text, images, queue_id in self.take_queued():
             self.append_prompt(text, images)
             self.journal("user", text=text, queued=True, images=len(images))
-            self.observe("delivered", text=text, images=images)
+            self.observe("delivered", text=text, images=images, queue_id=queue_id)
 
     def start_stream(self, progress):
         m = self.meta

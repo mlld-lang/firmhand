@@ -14,4 +14,14 @@ exe @inbox() = {
   restore: ["draft"]
 }
 
-export { @inbox }
+>> Live text steering may be accepted before the response ends. Unclaimed steers still precede
+>> separate follow-up turns. ACP has one outstanding request and no outbox.
+exe @streamInbox(client) = [
+  let @web = @client == "web"
+  => {
+    accept: @web ? { steer: "steer", queue: "defer" } : { steer: "reject", queue: "reject" },
+    follow: @web ? ["steer", "queue"] : [], withdraw: @web ? ["queue", "steer"] : []
+  }
+]
+
+export { @inbox, @streamInbox }

@@ -8,6 +8,7 @@ import os
 import shutil
 import ssl
 import time
+from functools import cache
 from urllib.parse import urlsplit
 
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, progress, providers
@@ -27,6 +28,29 @@ def interpreter():
     if not binary:
         raise HistoryError("mlld is not installed")
     return binary
+
+
+@cache
+def stream_lifecycle(client):
+    # The table is fixed for the lifetime of this server, like its imported host code. No user data
+    # or session files enter this call, and no interpreter is needed while holding the inbox lock.
+    with pinned_project(AGENT_DIR), contextlib.closing(History(interpreter(), project())) as planner:
+        plan = planner.pure("app/stream.mld", "streamLifecycle", client=client)
+    try:
+        states = plan["states"]
+        applying = states["applying"]
+        valid = (plan["initial"] in states and not states[plan["initial"]].get("busy")
+                 and applying["busy"] and applying["applyPending"] and applying["on"]["ready"] == plan["initial"]
+                 and all(states[name]["on"]["apply"] == "applying" for name in ("idle", "busy", "stopping"))
+                 and all(not states[name]["after"][event]["follow"] for name in ("busy", "stopping")
+                         for event in ("failed", "interrupted"))
+                 and all(target in states for row in states.values() for target in row["on"].values())
+                 and set(plan["settings"]) == {"model", "reasoning_effort", "progress_updates", "next_question"})
+    except (KeyError, TypeError, AttributeError):
+        valid = False
+    if not valid:
+        raise HistoryError("Invalid streaming lifecycle.")
+    return plan
 
 
 def rejection_diagnostic(error):
@@ -888,7 +912,7 @@ class StreamTurn(WorkspaceTools):
                 plan = planner.pure("response.mld", "streamDigest", provider=host.provider.name,
                                     output=self.response.get("output"), stop=self.response.get("stop_reason"),
                                     keep=bool(host.cfg.get("keep_reasoning_items", True)), incomplete=incomplete,
-                                    steers=self.steers)
+                                    steers=[row.text for row in self.steers])
         if plan["disposition"] == "refused":
             raise HistoryError("Unexpected refusal during replay planning")
         self.output = plan["items"]

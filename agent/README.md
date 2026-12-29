@@ -256,6 +256,11 @@ The new connection uses its own model defaults unless overridden. A saved sessio
   reclaimed, or are discarded on interruption. The terminal loads the table once before reading the first
   prompt. Both threads can then claim entries atomically without waiting for mlld under a queue lock. The
   prompt reader holds shared shell output only for the current chat; it never opens a model turn by itself.
+- `app/stream.mld` specializes the same lifecycle for the web/desktop and ACP controllers. They cache the
+  pure table per client type. Web accepts steering and separate follow-up turns; ACP rejects a second prompt.
+  Live WebSocket receipts and boundary delivery carry the local draft ID, never sent to the provider. A failed
+  or stopped turn drains the transport inbox and returns unclaimed drafts with their images. The host reserves
+  the session while applying settings in the planned order, without holding the inbox lock during conversion.
 - `app/controller.mld` dispatches terminal events in a separate, credential-free interpreter. `navigation.mld`
   plans session changes. `targets.mld` selects the model, provider and effort menus from displayable catalog data.
   `preferences.mld` plans display and input changes, including toggles and their persistent values.
