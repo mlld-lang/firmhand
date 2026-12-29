@@ -108,14 +108,16 @@ def test_a_task_after_firmhand_is_the_first_message(tmp_path, isolated_home):
     assert sent.rstrip().endswith("fix the failing test") and srv.requests[0]["reasoning"]["effort"] == "low"
 
 
-@pytest.mark.parametrize("argv, rest, first", [
-    (["fix it"], [], "fix it"),
-    (["--model", "m", "fix it"], ["--model", "m"], "fix it"),
-    (["-c", "go on"], ["-c"], "go on"),
-    (["sessions", "--all"], ["sessions", "--all"], None),
-    (["--resume", "2026"], ["--resume", "2026"], None),
-    (["-p", "task"], ["-p", "task"], None),
+@pytest.mark.parametrize("argv, management", [
+    (["fix it"], False),
+    (["--model", "m", "fix it"], False),
+    (["--model", "m", "check"], True),
+    (["-c", "go on"], False),
+    (["sessions", "--all"], True),
+    (["--resume", "2026"], False),
+    (["-p", "check"], False),
+    (["--", "check"], False),
 ])
-def test_the_first_word_that_is_no_command_is_the_message(argv, rest, first):
+def test_only_management_commands_bypass_the_launcher(argv, management):
     from firmhand import cli
-    assert cli.first_message(argv, {"sessions", "login", "web"}) == (rest, first)
+    assert cli.management_command(argv, {"sessions", "login", "check"}) is management

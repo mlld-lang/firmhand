@@ -24,7 +24,43 @@ def test_console_and_module_share_driver(tmp_path):
     commands.append([sys.executable, "-I", "-m", "firmhand.cli"])
     for command in commands:
         help_text = subprocess.check_output([*command, "--help"], cwd=tmp_path, env=env, text=True)
-        assert all(flag in help_text for flag in ("--tui", "--chat", "--history", "--allow-account-change"))
+        assert all(flag in help_text for flag in ("--tui", "--chat", "--history", "--allow-account-change",
+                                                 "--print", "--json", "--continue", "--api-base"))
+
+
+def test_installed_print_reads_stdin_once_and_rejects_empty_tasks(tmp_path, agent_mlld):
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    env = dict(HOME=str(home), PATH=os.environ["PATH"], FIRMHAND_MLLD_BIN=agent_mlld)
+    console = Path(sys.executable).with_name("firmhand")
+
+    def invoke(*args, stdin=""):
+        return subprocess.run([console, *args], input=stdin, text=True, capture_output=True,
+                              cwd=work, env=env, timeout=30)
+
+    with contextlib.closing(fakes.FakeResponses([[fakes.say("First.")], [fakes.say("Second.")]])) as server:
+        root = home / ".firmhand"
+        root.mkdir()
+        cfg = dict(provider="openai-responses", auth="none", api_base=server.url + "/v1", model="local")
+        (root / "config.json").write_text(json.dumps(cfg))
+        for task in ("", "  ", "-"):
+            result = invoke("-p", task, "--json", stdin="  \n")
+            assert result.returncode == 2 and "No task" in result.stderr
+            assert json.loads(result.stdout)["status"] == "error"
+        assert not server.requests and not (root / "sessions").exists()
+        task = "explain this diff:\n--- a/file\n+++ b/file"
+        result = invoke("--print", "-", "--api-base", cfg["api_base"], "--json", stdin=task + "\n")
+        assert result.returncode == 0, result.stderr
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        assert events[0]["type"] == "session" and events[-1]["summary"] == "First."
+        result = invoke("-c", "-p", "continue")
+        assert result.returncode == 0 and result.stdout == "Second.\n", result.stderr
+        first, second = server.requests
+        assert first["input"][-1]["content"][0]["text"].endswith(task + "\n")
+        assert "First." in json.dumps(second["input"])
+        assert second["input"][-1]["content"][0]["text"] == "continue"
 
 
 def test_resume_from_other_entrypoint(tmp_path, agent_mlld):
@@ -109,6 +145,17 @@ def test_positional_prompt_uses_native_terminal_once(launch, tmp_path, monkeypat
     assert run.has_history(directory)
 
 
+def test_management_command_keeps_connection_options_on_either_side(monkeypatch, tmp_path):
+    from firmhand import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    seen = []
+    monkeypatch.setattr(cli, "cmd_check", lambda args: seen.append((args.model, args.effort)) or 0)
+    flags = ["--model", "test-model", "--effort=high"]
+    assert cli.main([*flags, "check"]) == cli.main(["check", *flags]) == 0
+    assert seen == [("test-model", "high")] * 2
+
+
 def test_in_process_native_mode_after_shared_options(launch, monkeypatch):
     from firmhand import cli
 
@@ -117,7 +164,7 @@ def test_in_process_native_mode_after_shared_options(launch, monkeypatch):
     for argv in (["--model", "some-model", "--chat"], ["--resume", "some-id", "--allow-account-change", "--tui"]):
         assert cli.main(argv) == 0
         assert calls.pop() == (argv, {"default_tui": True})
-    assert cli.first_message(["mcp", "add", "helper", "--", "helper", "--chat"], {"mcp"})[1] is None
+    assert cli.management_command(["mcp", "add", "helper", "--", "helper", "--chat"], {"mcp"})
 
 
 def test_in_process_print_and_terminal_fork_share_verified_history(launch, tmp_path, monkeypatch, capsys):

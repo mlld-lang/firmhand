@@ -978,45 +978,117 @@ def project_ready(cwd, tui, store):
     return True
 
 
-def main(argv=None, *, default_tui=False, preset=None, printing=None, branch=False):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, default_tui=False):
+    from firmhand import cli
+    from .printing import PrintOutput
+
+    parser = argparse.ArgumentParser(prog="firmhand", description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=not default_tui)
-    mode.add_argument("-p", metavar="TASK")
+    mode.add_argument("-p", "--print", dest="p", metavar="TASK", help="run one task; - reads it from standard input")
     mode.add_argument("--chat", action="store_true", help="read one prompt per line until EOF")
     mode.add_argument("--tui", action="store_true", help="open the interactive terminal client (default for firmhand)")
     mode.add_argument("--check", action="store_true", help="check provider configuration and mlld availability offline")
     mode.add_argument("--sessions", action="store_true", help="list local sessions for this workspace offline")
-    mode.add_argument("--fork", metavar="SESSION", help="branch a completed conversation without changing files")
+    mode.add_argument("--fork", nargs="?", const="", metavar="SESSION",
+                      help="branch SESSION offline; without an ID, fork the selected session in the terminal")
     mode.add_argument("--history", metavar="SESSION", help="reconstruct working context from the local tape")
-    parser.add_argument("--model", help="model ID for this session")
-    parser.add_argument("--provider", choices=list(providers.PROVIDERS), help="provider for this invocation")
-    parser.add_argument("--effort", help="reasoning effort supported by the selected model")
-    parser.add_argument("--resume", metavar="SESSION", help="continue a session with -p, --chat or --tui")
+    parser.add_argument("--fork-session", action="store_true", help="open a copy with --resume or -c")
+    parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line")
+    selectors = parser.add_mutually_exclusive_group()
+    selectors.add_argument("-c", "--continue", dest="cont", action="store_true",
+                           help="continue the latest session here")
+    selectors.add_argument("--resume", nargs="?", const="", metavar="SESSION", help="resume by ID or pick a session")
+    cli.connection_arguments(parser)
     parser.add_argument("--allow-account-change", action="store_true",
                         help="allow --resume to send existing context to a different account or provider")
     parser.add_argument("--turn", type=int, help="completed turn to reconstruct (default: latest)")
     parser.add_argument("first", nargs="?", help="initial message for the interactive terminal")
     args = parser.parse_args(argv)
-    args.preset, args.printing = preset, printing
+    if args.fork == "":
+        args.fork_session, args.fork = True, None
     if default_tui and not any((args.chat, args.p is not None, args.check, args.sessions,
                                 args.fork is not None, args.history is not None)):
         args.tui = True
     if args.first is not None and (not args.tui or not args.first.strip()):
         parser.error("an initial message requires the TUI and non-empty text")
-    if args.tui and (os.name != "posix" or not sys.stdin.isatty() or not sys.stdout.isatty()):
-        parser.error("--tui requires a POSIX terminal; use --chat for line input")
-    if args.allow_account_change and args.resume is None:
-        parser.error("--allow-account-change requires --resume")
-    args.chat = args.chat or args.tui
-    if args.resume is not None and not (args.chat or (args.p and args.p.strip())):
-        parser.error("--resume requires --chat, --tui or a non-empty -p message")
+    if args.json and args.p is None:
+        parser.error("--json requires -p")
+    if args.allow_account_change and not args.resume:
+        parser.error("--allow-account-change requires --resume SESSION")
+    if args.fork_session and (not args.tui or not (args.cont or args.resume is not None)):
+        parser.error("--fork-session requires --resume or -c in the terminal")
     if args.turn is not None and (not (args.history or args.fork) or args.turn < 1):
         parser.error("--turn requires --history or --fork and a positive turn number")
+    if args.tui and (os.name != "posix" or not sys.stdin.isatty() or not sys.stdout.isatty()):
+        parser.error("--tui requires a POSIX terminal; use --chat for line input or -p for scripts")
+    args.chat = args.chat or args.tui
+    if (args.resume is not None or args.cont) and not (args.chat or args.p is not None):
+        parser.error("--resume requires --chat, --tui or a non-empty -p message")
+    args.printing = None
+    if args.p is not None:
+        output = PrintOutput(args.json)
+        args.p = (sys.stdin.read() if args.p.strip() == "-" else args.p).strip()
+        if not args.p:
+            return output.error("No task: give it after -p, or use `-p -` and write it to standard input.")
+        if default_tui or args.json:
+            args.printing = output
+    if args.cont or args.resume is not None:
+        try:
+            args.resume = select_session(args)
+        except Stop as exc:
+            if args.printing:
+                return args.printing.error(str(exc))
+            raise
+    args.preset = {}
+    if args.api_base or args.api_key_env:
+        # A new address must never inherit a key variable from the saved connection.
+        args.preset["api_key_env"] = args.api_key_env
+        if args.api_base:
+            args.preset["api_base"] = args.api_base
+    if args.printing:
+        cwd = Path.cwd()
+        overrides = dict(args.preset)
+        overrides.update({k: v for k, v in (("model", args.model), ("provider", args.provider)) if v})
+        if args.effort and not args.resume:
+            cfg = session.new_config(cwd, interactive=False, overrides=overrides)
+            offered = session.model_efforts(cfg)
+            if args.effort not in offered:
+                return args.printing.error(f"{cfg['model']} takes the reasoning effort {', '.join(offered)}." if offered
+                                           else f"The reasoning effort of {cfg['model']} cannot be set.")
+            overrides["reasoning_effort"] = args.effort
+        return cli.run_print(args.p, cwd, overrides, args=args)
+    return start(args)
+
+
+def select_session(args):
+    if args.resume:
+        if SESSION_ID.fullmatch(args.resume):
+            return session_directory(args.resume).name
+        directory = session.find(args.resume)
+        if directory is None:
+            raise Stop(f"No single session matches {args.resume!r} (see `firmhand sessions --all`).")
+        return session_directory(directory.name).name
+    rows = session.for_cwd(Path.cwd(), interactive_only=False)
+    choices = [(row["path"].name, row.get("title") or row["path"].name, row["path"].name)
+               for row in rows if SESSION_ID.fullmatch(row["path"].name) and not row["path"].is_symlink()
+               and has_history(row["path"])]
+    if not choices:
+        if args.fork_session:
+            raise Stop("No session to fork in this directory.")
+        print("No earlier session in this directory; starting a new one.", file=sys.stderr)
+        return None
+    if args.cont or not args.tui:
+        return choices[0][0]
+    from .accounts import Dialog
+    return Dialog(auth.Store()).pick("Resume a session", choices, "Esc starts a new session")
+
+
+def start(args):
     binary = shutil.which(os.environ.get("FIRMHAND_MLLD_BIN") or "mlld")
     if not binary:
         raise Stop("mlld is not installed")
     with pinned_project(AGENT_DIR):
-        if branch and args.resume and args.tui:
+        if args.fork_session and args.resume:
             args.resume = fork_session(binary, session_directory(args.resume), None).name
         return run_command(args, binary)
 
@@ -1363,20 +1435,14 @@ def console():
     if args and args[0] in ("login", "logout", "status"):
         from .accounts import command
         return command(args)
-    if args and args[0] in ("sessions", "skills", "mcp"):
-        from firmhand import cli
-        try:
-            if args[0] == "sessions":
-                with pinned_project(AGENT_DIR):
-                    return sessions_command(args[1:])
-            return cli.main(args)
-        except (Stop, HistoryError, OSError) as exc:
-            sys.exit(str(exc))
-    # Delegate only utility commands. Positional prompts belong to the console driver.
-    if args and args[0] in ("--version", "models", "trace", "acp", "web", "stats", "doctor", "gc", "update", "check"):
-        from firmhand.cli import main as command
-        return command(args)
-    return launch(args, default_tui=True)
+    from firmhand import cli
+    try:
+        if args and args[0] == "sessions":
+            with pinned_project(AGENT_DIR):
+                return sessions_command(args[1:])
+        return cli.main(args)
+    except (Stop, HistoryError, OSError) as exc:
+        sys.exit(str(exc))
 
 
 def launch(args, *, default_tui=False):

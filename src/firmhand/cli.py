@@ -1,4 +1,4 @@
-"""Management commands and argument compatibility for in-process callers of main(argv)."""
+"""Management commands and session launch adapters for the Firmhand CLI."""
 from __future__ import annotations
 
 import argparse
@@ -444,7 +444,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"{exc} Pass --api-base with the service's address.", file=sys.stderr)
             return 2
         preset = {k: v for k, v in (sess.SERVICES.get(service) or {}).items() if k != "api_base"}
-    model_arg = getattr(args, "model", None) or getattr(args, "session_model", None)
+    model_arg = getattr(args, "model", None)
     overrides = {k: v for k, v in (
         ("provider", getattr(args, "provider", None) or preset.get("provider")),
         ("api_base", getattr(args, "api_base", None) or preset.get("api_base")),
@@ -550,83 +550,26 @@ def ask_trust(cwd: Path) -> bool | None:
     return pick == 0
 
 
-def session_options(options, directory):
-    argv = []
-    if directory is not None:
-        argv.extend(["--resume", directory.name])
-        for key in ("provider", "api_base", "api_key_env"):
-            if key in options:
-                print(f"Ignored for a resumed session: --{key.replace('_', '-')}", file=sys.stderr)
-                del options[key]
-    for key, flag in (("model", "--model"), ("reasoning_effort", "--effort"), ("provider", "--provider")):
-        if key in options:
-            argv.append(f"{flag}={options.pop(key)}")
-    return argv
+def connection_arguments(parser):
+    parser.add_argument("--model", help="model ID for this session")
+    parser.add_argument("--effort", help="reasoning effort supported by the selected model")
+    parser.add_argument("--provider", choices=list(providers.PROVIDERS), help="provider for this invocation")
+    parser.add_argument("--api-base", help="API base URL for this invocation")
+    parser.add_argument("--api-key-env", help="environment variable that holds the API key")
 
 
-def terminal_args(args, cwd, overrides):
-    """Translate the old in-process session selectors to native history."""
-    from firmhand import session
-    from firmhand.host import driver
-    from firmhand.host.accounts import Dialog
-
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        print('The interactive session needs a terminal; use `firmhand -p "<task>"` for scripts.', file=sys.stderr)
-        return 2
-    directory = None
-    if args.resume:
-        directory = session.find(args.resume)
-        if directory is None:
-            print(f"No single session matches {args.resume!r}.", file=sys.stderr)
-            return 2
-    elif args.resume is not None or args.cont:
-        rows = session.for_cwd(cwd, interactive_only=False)
-        choices = [(r["path"], r.get("title") or r["path"].name, r["path"].name)
-                   for r in rows if driver.has_history(r["path"])]
-        if choices:
-            directory = choices[0][0] if args.cont else Dialog(auth.Store()).pick(
-                "Resume a session", choices, "Esc starts a new session")
-    argv = ["--tui", *session_options(overrides, directory)]
-    if args.first is not None:
-        argv.extend(["--", args.first])
-    try:
-        return driver.main(argv, preset=overrides, branch=args.fork)
-    except (driver.Stop, driver.HistoryError, runtime.SessionBusy, auth.AuthError, OSError) as exc:
-        print(exc, file=sys.stderr)
-        return 1
-
-
-def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None) -> int:
-    """Translate historical print flags, then enter the same locked driver as the console."""
+def run_print(task, cwd, overrides, *, args):
     from firmhand import session, ui, usercommands
     from firmhand.host import driver
-    from firmhand.host.printing import PrintOutput
 
-    output = PrintOutput(as_json)
-    if task.strip() == "-":
-        task = sys.stdin.read()
-    if not task.strip():
-        return output.error("No task: give it after -p, or use `-p -` and write it to standard input.")
-    directory = None
-    if resume:
-        directory = session.find(resume)
-        if directory is None:
-            return output.error(f"No single session matches {resume!r} (see `firmhand sessions --all`).")
-    elif cont or resume is not None:
-        found = session.for_cwd(cwd, interactive_only=False)
-        if found:
-            directory = found[0]["path"]
-        else:
-            print("No earlier session in this directory; starting a new one.", file=sys.stderr)
-    options = dict(overrides)
-    argv = session_options(options, directory)
+    output = args.printing
     trusted = session.trust(cwd) is True
-    if directory is not None:
-        trusted = trusted and runtime.read_json(directory / "config.json", {}).get("project_instructions") is True
-    task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
+    if args.resume and trusted:
+        directory = driver.session_directory(args.resume)
+        trusted = runtime.read_json(directory / "config.json", {}).get("project_instructions") is True
+    args.p = usercommands.expand(cwd, task, project=trusted, taken=ui.COMMANDS) or task
     try:
-        rc = driver.main([*argv, "-p=" + task], preset=options, printing=output)
+        rc = driver.start(args)
     except driver.SetupNeeded as exc:
         problem = session.credentials_problem(session.new_config(cwd, interactive=False, overrides=overrides))
         return output.error(problem or str(exc))
@@ -637,28 +580,15 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return output.error("Interrupted.", rc) if rc == 130 else rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
-
-
-def leading_options(argv: list[str], commands: set[str]):
-    """Stop at the first positional so subcommand arguments are never treated as launcher flags."""
+def management_command(argv, commands):
+    """Only connection options may precede a management command. Never scan inside a task or subcommand."""
     i = 0
-    while i < len(argv) and argv[i].startswith("-") and argv[i] != "--":
-        arg = argv[i]
-        i += 2 if arg in VALUE_OPTIONS else 1
-        if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
-            i += 1
-        yield arg, i
-
-
-def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
-    """Remove a positional first prompt, leaving a management command and its arguments untouched."""
-    i = 0
-    for _, i in leading_options(argv, commands):
-        pass
-    if i < len(argv) and argv[i] not in commands and argv[i] != "--":
-        return argv[:i] + argv[i + 1:], argv[i]
-    return argv, None
+    while i < len(argv):
+        option, sep, _ = argv[i].partition("=")
+        if option not in ("--model", "--effort", "--provider", "--api-base", "--api-key-env"):
+            return argv[i] in commands
+        i += 1 if sep else 2
+    return False
 
 
 def parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
@@ -898,7 +828,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 def cmd_acp(args: argparse.Namespace) -> int:
     from firmhand import acp
-    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
+    overrides = {k: v for k, v in (("model", args.model), ("reasoning_effort", args.effort),
                                   ("provider", args.provider), ("api_base", args.api_base),
                                   ("api_key_env", args.api_key_env)) if v}
     return acp.run(overrides)
@@ -1203,8 +1133,7 @@ def credential_commands(sub: Any, *, google: bool = True) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
-        # Both the frozen launcher and python -m firmhand.cli enter here. The console passes
-        # explicit argv back for management commands only.
+        # The frozen launcher and python -m firmhand.cli share the installed entry point.
         from firmhand.host.driver import console
         return console()
     raw = list(argv)
@@ -1221,25 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="firmhand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"firmhand {__version__}")
-    parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
-                        "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
-    parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
-                        "(text, tool_start, tool_end, context_edit, ..., then result)")
-    parser.add_argument("-c", "--continue", dest="cont", action="store_true",
-                        help="continue the most recent session in this directory (with -p: TASK is its next message)")
-    parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
-                        help="resume a session by ID (prefix), or pick one from this directory")
-    parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
-                        help="with --resume or -c: go on in a copy of the session, leaving it as it was")
-    parser.add_argument("--model", dest="session_model", help="model for this session")
-    parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
-                        help="reasoning effort for this session, among those the model takes (none: thinking off)")
-    parser.add_argument("--provider", choices=list(providers.PROVIDERS),
-                        help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
-                             "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
-                             "(--api-base)")
-    parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
-    parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    connection_arguments(parser)
     sub = parser.add_subparsers(dest="command")
     credential_commands(sub)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
@@ -1316,21 +1227,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
-    p.add_argument("--model", help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
-    p.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="reasoning effort (default low)")
+    p.add_argument("--model", default=argparse.SUPPRESS,
+                   help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
+    p.add_argument("--effort", default=argparse.SUPPRESS, help="reasoning effort (default low)")
     p.set_defaults(func=cmd_check)
     commands = set(sub.choices)
-    native = {"--tui", "--chat", "--history", "--sessions", "--check", "--allow-account-change", "--turn"}
-    for flag, i in leading_options(raw, commands):
-        if flag.split("=", 1)[0] in native or flag.startswith("--fork=") or (
-                flag == "--fork" and i < len(raw) and not raw[i].startswith("-")):
-            from firmhand.host.driver import launch
-            return launch(raw, default_tui=True)
-    rest, first = first_message(raw, commands)
-    args = parse(parser, rest)
-    args.first = first
-    if first is not None and args.task is not None:
-        parser.error(f"give the task once: after -p, or as {first!r} without -p")
+    if not management_command(raw, commands) and raw[:1] != ["--version"]:
+        from firmhand.host.driver import launch
+        return launch(raw, default_tui=True)
+    args = parse(parser, raw)
+    if args.command == "check":
+        args.effort = args.effort or "low"
+        if args.effort not in ("low", "medium", "high"):
+            parser.error("check requires --effort low, medium or high")
     from firmhand import session
     try:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.
@@ -1338,27 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
-    if args.command:
-        return int(args.func(args))
-    cwd = Path.cwd()
-    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
-                                    ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env)) if v}
-    if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
-              "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
-        return 2
-    if args.session_effort and not (args.cont or args.resume is not None):
-        probe = session.new_config(cwd, interactive=False,
-                                   overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
-        offered = session.model_efforts(probe)
-        if args.session_effort not in offered:
-            print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
-                  f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
-            return 2
-    if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
-    return terminal_args(args, cwd, overrides)
+    return int(args.func(args))
 
 
 if __name__ == "__main__":

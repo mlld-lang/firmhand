@@ -1,4 +1,4 @@
-"""Output adapter for callers of cli.main(argv). No session or provider ownership."""
+"""Output adapter for headless tasks. No session or provider ownership."""
 from __future__ import annotations
 
 import json
