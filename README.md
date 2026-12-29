@@ -14,6 +14,8 @@ Anthropic API keys or an unkeyed endpoint.
 Terminal, standalone, web, desktop and ACP share one mlld turn loop and native HTTP stream readers.
 Web, desktop and ACP retain their existing editable session format. Harbor runs the standalone launcher.
 
+For the proposed architecture, see [Native Firmhand](docs/native-application.md) and [Plugins](docs/plugins.md).
+
 ## Running
 
 **Install [mlld](https://github.com/mlld-lang/mlld) separately.** The terminal, headless CLI, browser, desktop
