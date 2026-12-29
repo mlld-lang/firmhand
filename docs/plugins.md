@@ -96,6 +96,10 @@ persists until the user changes it; a temporary availability override does not c
 
 ## Event delivery
 
+[mlld #747](https://github.com/mlld-lang/mlld/pull/747) added ordered effects and redacted output to the
+[runtime baseline](native-application.md#runtime-baseline). The mlld stdio MCP client no longer retries a tool
+call after losing its reply. The outcome is unknown. Redelivering a notification is a separate plugin decision.
+
 Use the application's ordered events and recipient-specific views. All three subscription options default to off:
 
 - **Acknowledgment:** wait for confirmation before advancing past the agreed boundary.
@@ -166,11 +170,12 @@ These opt-in examples come after Opgate and workspace history. Test both offline
 
 ## Dependencies and open decisions
 
-- [mlld #746](https://github.com/mlld-lang/mlld/issues/746): launch-scoped guards and observers for child
-  operations. A parent-only guard does not govern a child write. Do not parse script text or inject wrappers.
-- [mlld #747](https://github.com/mlld-lang/mlld/pull/747) addresses ambiguous MCP outcomes and safe output views,
-  not guard installation or proof of delivery. Decide how to link a projected span to an actual provider input
-  without exposing protected contents. See [#730](https://github.com/mlld-lang/mlld/issues/730).
+- [mlld #746](https://github.com/mlld-lang/mlld/issues/746) remains open. Opgate needs launch-scoped guards and
+  observers for individual child operations. A parent-only guard cannot prevent a child write. Session and turn
+  callbacks do not depend on this feature. Do not parse script text or inject wrappers.
+- The [#730](https://github.com/mlld-lang/mlld/issues/730) redacted view shows what Firmhand may pass on, not
+  what a provider received. Decide how to link permitted text to the actual request after clipping and context
+  edits without exposing protected contents.
 - Agree with Opgate on a Firmhand adapter and trusted session binding. The audited mlld MCP client identifies
   itself as `mlld` and discovers listed tools. `opgate_log_event` is intentionally unlisted. How should a plugin
   bind the recorder across requests and reconnects without publishing that capability to model scripts?

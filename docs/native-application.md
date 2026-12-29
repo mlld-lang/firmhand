@@ -70,6 +70,22 @@ Check access for that reader on each lookup. After a restart, verify that a read
 objection and its later correction offline. If the original body was pruned, report it unavailable rather than
 presenting the summary as a quotation. Local recall should not require a graph service.
 
+## Runtime baseline
+
+[mlld #747](https://github.com/mlld-lang/mlld/pull/747) merged as `66d63d5043`. The two-host handoff test can
+proceed on a build containing that merge. Firmhand still needs to integrate and verify the shared execution path.
+
+- **Working directory:** use `commandCwd: "invocation"` for live requests and `workspaceRun.invocationDirectory`
+  for child files and commands. Neither moves the project policy root. The outer setting does not configure the child.
+- **Output:** `@mlld/run` supports `{ effects: true }` for ordered output and stderr, including output before failure,
+  or `{ redacted: true }` for a restricted view. Choose one per launch. A withheld view is not proof of failure.
+- **Policy:** [#744](https://github.com/mlld-lang/mlld/issues/744) confirms that a constant outcome marker can pair
+  a call with a successful child run already accounted for on the same project session. It cannot replace classification
+  of actual result data. Test both clean and explicitly `.untrusted` output.
+- **MCP:** mlld no longer replays a stdio `tools/call` after a lost reply. The outcome remains unknown.
+- **Terminal tests:** on macOS, `"box": { "pty": true }` lets workspace commands allocate fresh pseudo-terminals.
+  This is opt-in and not required for the headless test.
+
 ## One governed execution path
 
 Today [dispatch.mld](../agent/dispatch.mld) chooses between the host workspace service and
@@ -86,8 +102,8 @@ For each tool call, in batch order:
    Use one policy session for preflight, model-authored execution and outcome recording. Release the project tape
    handle while the child owns it; retain exclusive ownership of the conversation.
 3. Only an allowed call may start. Execute once in the bound `@mlld/run` child. The child must not inherit parent
-   service connections, provider authority or host callbacks. Operation-level guards may narrow what can run.
-   Admission, actual start and a witnessed effect are different facts.
+   service connections, provider authority or host callbacks. Admission, actual start and a witnessed effect
+   are different facts. [Plugin guards](plugins.md#dependencies-and-open-decisions) are not required for handoff.
 4. Preserve ordered output and diagnostics even on failure. Project only permitted data before formatting it.
    Keep project classifications distinct from restrictions applied when returning child data to the parent.
    Never strip a label by name. Record the actual result prepared for the conversation separately from evidence
@@ -159,13 +175,11 @@ Do not infer non-execution from a missing reply alone. Compare the next provider
 Include a protected result alongside useful public output, a denied operation followed by allowed work, a wrong
 account refused before any request, and a conflicting writer. Repeat in both directions. Keep a non-project control.
 
-## Dependencies and open decisions
+## Remaining Firmhand work
 
-- [mlld #747](https://github.com/mlld-lang/mlld/pull/747) is the integration proposal for nested cwd, ordered
-  effects, recipient projections, policy recording and MCP delivery. Verify the runtime actually in use. Test
-  both clean and explicitly untrusted output against [#744](https://github.com/mlld-lang/mlld/issues/744).
-- Verify child `ask` forwarding and non-blocking delivery. [#743](https://github.com/mlld-lang/mlld/pull/743)
-  is a coordination option, not a durable receipt or a prerequisite for the first headless interaction.
+- Verify child `ask` forwarding and non-blocking delivery. The feature-gated state waits from
+  [#743](https://github.com/mlld-lang/mlld/pull/743) landed in #747. They are optional coordination, not durable
+  receipts or a prerequisite for the first headless interaction.
 - Decide where to wrap [workspace.mld](../agent/workspace.mld), how a host binds continuations and how it records
   attempts across crashes. Compare traces before publishing the interface or retiring either working path.
 
