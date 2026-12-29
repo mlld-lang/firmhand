@@ -33,7 +33,7 @@ def test_tui_export_and_copy_from_tape(launch, tmp_path):
     setup = "from firmhand import tui; tui.copy_to_clipboard = lambda text, out: Path('copied').write_text(text)"
     with terminal_client(setup=setup) as (send, expect):
         send(b"Initial question\r")
-        expect(b"First reply.")
+        expect(b"First reply.", final=True)
         send(b"/copy\r")
         expect(b"Copied last reply")
         assert Path("copied").read_text() == "First reply."
@@ -42,7 +42,7 @@ def test_tui_export_and_copy_from_tape(launch, tmp_path):
         text = Path("my session.md").read_text()
         assert "Initial question" in text and "First reply." in text and "<environment>" not in text
         send(b"Follow up\r")
-        expect(b"Second.")
+        expect(b"Second.", final=True)
         send(b"/export my session.md\r")
         expect(b"/export PATH")
         assert Path("my session.md").read_text() == text
@@ -81,13 +81,13 @@ def test_tui_shell_sharing_and_privacy(launch, tmp_path):
         expect(b"onlyOnScreen")
         assert not server.requests
         send(b"First prompt.\r")
-        expect(b"First answer.")
+        expect(b"First answer.", final=True)
         send(b"!printf shared%s Two\r")
         expect(b"sharedTwo")
         expect(b"The model will see this output")
         assert len(server.requests) == 1
         send(b"Second prompt.\r")
-        expect(b"Blueberry.")
+        expect(b"Blueberry.", final=True)
     assert len(server.requests) == 2
     users = [item["content"][0]["text"] for item in server.requests[-1]["input"] if item.get("role") == "user"]
     assert len(users) == 4
@@ -141,9 +141,9 @@ def test_tui_shell_cancel_and_literal_recall(launch, screen):
     send(b"\x03")
     expect(b"Shell stopped")
     send(b" !touch literal\r")
-    expect(b"Literal answer.")
+    expect(b"Literal answer.", final=True)
     send(b"\x1b[A\r")
-    expect(b"Repeated answer.")
+    expect(b"Repeated answer.", final=True)
     assert not Path("literal").exists() and not Path("leaked").exists()
     assert len(server.requests) == 2 and "partial" not in json.dumps(server.requests)
     assert server.requests[-1]["input"][-1]["content"][0]["text"] == "!touch literal"
@@ -162,7 +162,7 @@ def test_tui_shell_during_batch(launch, screen, private):
     wait_until(lambda: Path("running").exists(), what="the running workspace script")
     send((b"!!" if private else b"!") + b"printf boundary%s Result\r")
     expect(b"boundaryResult")
-    expect(b"Batch complete.")
+    expect(b"Batch complete.", final=True)
     assert Path("finished").exists() and Path("second").exists() == private
     assert len(server.requests) == 2
     body = json.dumps(server.requests[-1]["input"])
@@ -181,7 +181,7 @@ def test_tui_shell_cancel_keeps_model_running(launch, screen):
     expect(b"liveTail")
     send(b"\x1b")
     expect(b"Shell stopped")
-    expect(b"Finished normally.")
+    expect(b"Finished normally.", final=True)
     assert Path("second").exists() and len(server.requests) == 2
     assert "liveTail" not in json.dumps(server.requests)
 
@@ -198,7 +198,7 @@ def test_tui_info_commands_do_not_steer(launch, screen):
     send(b"/theme light\r/mouse off\r/thinking full\r/vim on\r")
     expect(b"Vim keys: on")
     send(b"/status\r/usage\r/copy\r/help\r")
-    expect(b"Completed both.")
+    expect(b"Completed both.", final=True)
     assert not Path("busy.md").exists() and Path("ran").exists()
     assert len(server.requests) == 2
     users = [item for item in server.requests[-1]["input"] if item.get("role") == "user"]
@@ -207,7 +207,8 @@ def test_tui_info_commands_do_not_steer(launch, screen):
 
 def test_tui_inspect_live_and_resumed_tools(launch, tmp_path):
     server, _ = launch
-    Path("first").write_text("firstValue")
+    # The PTY carries only changed cells when switching between results.
+    Path("first").write_text("FIRST-RESULT")
     Path("second").write_text("secondValue")
     first = "run cmd { sleep 1 }\nrun cmd { cat first }"
     second = "run cmd { cat second }"
@@ -217,12 +218,12 @@ def test_tui_inspect_live_and_resumed_tools(launch, tmp_path):
         send(b"Read both.\r")
         assert b"cat first" not in expect(b"Read first file")
         expect(b"Read second file")
-        summary = expect(b"Both read.")
+        summary = expect(b"Both read.", final=True)
         assert b"secondValue" not in summary and b"cat second" not in summary
         send(b"/tool\r")
         expect(b"secondValue")
         send(b"\x1b[D")
-        expect(b"firstValue")
+        expect(b"FIRST-RESULT")
         send(b"q")
 
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
@@ -232,11 +233,11 @@ def test_tui_inspect_live_and_resumed_tools(launch, tmp_path):
     (directory / "transcript.json").unlink()
     with terminal_client("--resume", directory.name) as (send, expect):
         collapsed = expect(b"End of saved history")
-        assert b"firstValue" not in collapsed and b"cat first" not in collapsed
+        assert b"FIRST-RESULT" not in collapsed and b"cat first" not in collapsed
         assert b"secondValue" not in collapsed and b"cat second" not in collapsed
         send(b"/tool 1\r")
         expect(b"cat first")
-        expect(b"firstValue")
+        expect(b"FIRST-RESULT")
         send(b"q/tool 99\r")
         expect(b"Choose /tool")
         send(b"/tool 2\r")
@@ -257,7 +258,7 @@ run.Driver.tool_mlld = tool
 """
     with terminal_client(setup=setup) as (send, expect):
         send(b"Start.\r")
-        assert b"protectedValue" not in expect(b"OK.")
+        assert b"protectedValue" not in expect(b"OK.", final=True)
         send(b"/tool\r")
         output = expect(b"withheld: secret")
         assert b"protectedValue" not in output and b"show 42" in output

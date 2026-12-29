@@ -24,9 +24,9 @@ def test_tui_clipboard_drop_followup_and_fork(launch, tmp_path, monkeypatch):
         expect(b"[Image #2]")
         Path("drag me.gif").unlink()
         send(b"\r")
-        expect(b"Got first.")
+        expect(b"Got first.", final=True)
         send(b"Compare named.gif\r")
-        expect(b"Noted.")
+        expect(b"Noted.", final=True)
     Path("named.gif").unlink()
     first, second = server.requests
     assert first["input"][0]["content"][1:] == [run.agent.image_part(data) for data in (clipboard, dropped)]
@@ -51,7 +51,7 @@ def test_tui_clipboard_drop_followup_and_fork(launch, tmp_path, monkeypatch):
         for data in (clipboard, dropped, named):
             assert run.agent.image_part(data)["image_url"] in page
         send(b"Branch\r")
-        expect(b"Branch answer.")
+        expect(b"Branch answer.", final=True)
     users = [it["content"] for it in server.requests[-1]["input"] if it.get("role") == "user"]
     assert users[:2] == [first["input"][0]["content"], second["input"][-1]["content"]]
     assert users[2] == [{"type": "input_text", "text": "Branch"}]
@@ -95,9 +95,9 @@ def test_tui_image_completion_and_file_recall(launch):
         send(b"\t")
         expect(b"[Image #1]")
         send(b"\r")
-        expect(b"Chart seen.")
+        expect(b"Chart seen.", final=True)
         send(b"\x1b[A\r")
-        expect(b"Second look.")
+        expect(b"Second look.", final=True)
     first, last = [request["input"][-1]["content"] for request in server.requests]
     assert first[1:] == last[1:] == [run.agent.image_part(data)]
     assert "plot test.gif" in last[0]["text"] and "[Image" not in last[0]["text"]
@@ -116,9 +116,9 @@ def test_tui_large_screenshot_on_live_followup(launch):
     assert path.stat().st_size > 4_000_000
     with terminal_client() as (send, expect):
         send(b"Start\r")
-        expect(b"Ready here.")
+        expect(b"Ready here.", final=True)
         send(b"Review large.png\r")
-        expect(b"Saw it.")
+        expect(b"Saw it.", final=True)
     image = server.requests[-1]["input"][-1]["content"][-1]
     raw = base64.b64decode(image["image_url"].split(",", 1)[1])
     assert 0 < len(raw) <= 4_000_000
@@ -137,7 +137,7 @@ def test_tui_image_steering_survives_replay(launch, tmp_path):
         send(b"Start\r")
         expect(b"Working script")
         send(b"Change course\rLook \x16\rAfter\r")
-        expect(b"Redirected.")
+        expect(b"Redirected.", final=True)
     items = server.requests[-1]["input"]
     assert "Not started" in json.dumps(items)
     assert [it["content"][1:] for it in items[-3:]] == [[], [run.agent.image_part(data)], []]

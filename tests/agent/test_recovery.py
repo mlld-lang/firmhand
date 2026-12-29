@@ -265,9 +265,9 @@ def test_clipboard_rejection_does_not_poison_live_followups(launch, tmp_path, mo
         send, expect = client
         send(b"Review \x16\r")
         expect(b"Retrying without images")
-        expect(b"No image.")
+        expect(b"No image.", final=True)
         send(b"Continue\r")
-        expect(b"Next reply.")
+        expect(b"Next reply.", final=True)
     first, retry, next_turn = server.requests
     assert "image_url" in json.dumps(first["input"])
     for request in (retry, next_turn):

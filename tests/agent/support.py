@@ -72,6 +72,26 @@ sys.argv = ['firmhand', '--chat']
     return [sys.executable, "-I", "-c", script, str(Path(run.__file__).parents[2]), str(run.AGENT_DIR)]
 
 
+# The PTY can redraw an old "Worked for" after streaming the next preview. Mark each completed
+# answer once, after the editor has repainted the idle state, without changing the displayed text.
+_TURN_RECEIPT = r"""
+import os
+from firmhand.host.terminal import Terminal
+render_turn = Terminal._render_turn
+def render_with_receipt(self, state, answer):
+    render_turn(self, state, answer)
+    if state == "answered":
+        def mark(app):
+            app.after_render -= mark
+            os.write(1, b"\x00turn-ready\x00")
+        def redraw():
+            self.app.after_render += mark
+            self.app.invalidate()
+        self.app.loop.call_soon_threadsafe(redraw)
+Terminal._render_turn = render_with_receipt
+"""
+
+
 @contextlib.contextmanager
 def terminal_client(*args, setup="", ready=None, exits=False):
     if os.name != "posix":
@@ -87,11 +107,11 @@ def terminal_client(*args, setup="", ready=None, exits=False):
         modes = termios.ECHO | termios.ICANON | termios.ISIG
         before = termios.tcgetattr(slave)[3] & modes
         env = dict(os.environ, TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
-        command = chat_command(setup + f"\nsys.argv[1:] = {['--tui', *args]!r}")
+        command = chat_command(_TURN_RECEIPT + setup + f"\nsys.argv[1:] = {['--tui', *args]!r}")
         with subprocess.Popen(command, stdin=terminal, stdout=terminal, stderr=terminal, env=env) as proc:
             pending = bytearray()
 
-            def expect(text):
+            def expect(text, *, final=False):
                 deadline = time.monotonic() + 12
                 while text not in pending and time.monotonic() < deadline:
                     if select.select([master], [], [], 0.1)[0]:
@@ -102,7 +122,7 @@ def terminal_client(*args, setup="", ready=None, exits=False):
                 end = pending.index(text) + len(text)
                 seen = bytes(pending[:end])
                 del pending[:end]
-                return seen
+                return seen + expect(b"\x00turn-ready\x00") if final else seen
 
             try:
                 expect(ready or (b"Esc to cancel" if "--resume" in args else b"? for shortcuts"))

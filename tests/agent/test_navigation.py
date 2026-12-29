@@ -68,11 +68,11 @@ def test_tui_new_and_switch_sessions(launch, tmp_path):
         send(b"/sessions\r")
         expect(b"No saved sessions")
         send(b"First subject.\r")
-        expect(b"Apricot response.")
+        expect(b"Apricot response.", final=True)
         send(b"/new\r")
         expect(b"Firmhand")
         send(b"\x1b[ASecond subject.\r")
-        expect(b"Berry response.")
+        expect(b"Berry response.", final=True)
         send(b"/sessions\r")
         expect(b"Workspace sessions")
         expect(b"current")
@@ -80,7 +80,7 @@ def test_tui_new_and_switch_sessions(launch, tmp_path):
         expect(b"Apricot response.")
         expect(b"End of saved history")
         send(b"Continue.\r")
-        expect(b"Back again.")
+        expect(b"Back again.", final=True)
     assert len(server.requests) == 3
     first, second, resumed = server.requests
     assert first["prompt_cache_key"] == resumed["prompt_cache_key"] != second["prompt_cache_key"]
@@ -97,9 +97,9 @@ def test_tui_fork_turn(launch, tmp_path):
         send(b"/fork\r")
         expect(b"No completed turn")
         send(b"Start.\r")
-        expect(b"First response.")
+        expect(b"First response.", final=True)
         send(b"Continue.\r")
-        expect(b"Second response.")
+        expect(b"Second response.", final=True)
         parent, = root.iterdir()
         send(b"/fork 3\r")
         # The renderer can leave the existing space between the two fragments in place.
@@ -108,7 +108,7 @@ def test_tui_fork_turn(launch, tmp_path):
         send(b"/fork 1\r")
         expect(b"End of saved history")
         send(b"New direction.\r")
-        expect(b"Branch response.")
+        expect(b"Branch response.", final=True)
     child, = set(root.iterdir()) - {parent}
     assert len(server.requests) == 3
     assert "First response." in json.dumps(server.requests[-1]["input"])
@@ -149,7 +149,7 @@ def test_tui_navigation_never_steers(launch, screen):
     send(b"/fork\r/new\r/sessions\r/rename Not now\r/model other\r/effort high\r/provider anthropic\r")
     expect(b"Switch sessions between prompts.")
     expect(b"Switch models between prompts.")
-    expect(b"Batch finished.")
+    expect(b"Batch finished.", final=True)
     assert Path("last").exists()
     assert len(server.requests) == 2
     assert len([item for item in server.requests[-1]["input"] if item.get("role") == "user"]) == 1
@@ -243,14 +243,14 @@ def test_tui_rename_is_local_and_fork_is_independent(launch, tmp_path):
         send(b"/rename Not yet\r")
         expect(b"Send a message before naming")
         send(b"Review this project.\r")
-        expect(b"Ready to review.")
+        expect(b"Ready to review.", final=True)
         parent, = root.iterdir()
         send(b"/rename\r")
         expect(b"Use /rename TITLE.")
         send(b"/rename Project   review\r")
         expect(b"Renamed: Project review")
         send(b"Continue.\r")
-        expect(b"Review complete.")
+        expect(b"Review complete.", final=True)
     before = history_events(parent)
     with terminal_client("--resume", parent.name) as (send, expect):
         expect(b"End of saved history")

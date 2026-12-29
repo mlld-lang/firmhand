@@ -220,7 +220,7 @@ def test_tui_failed_first_request_waits_for_new_input(launch, tmp_path, monkeypa
         expect(b"HTTP 403")
         assert len(server.requests) == 1
         send(b"Fresh input.\r")
-        expect(b"Recovered.")
+        expect(b"Recovered.", final=True)
     assert len(server.requests) == 2
     before, after = server.requests
     assert before["prompt_cache_key"] == after["prompt_cache_key"]
@@ -246,7 +246,7 @@ run.History.finish_turn = fail_once
         expect(b"Cannot reconcile transcript notes")
         assert len(server.requests) == 1
         send(b"Continue.\r")
-        expect(b"Back in business.")
+        expect(b"Back in business.", final=True)
     assert len(server.requests) == 2
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert sum(row["type"] == "tool_call" for row in history_events(directory)) == 1
@@ -275,9 +275,11 @@ def test_tui_interrupt_retry_after_tool(launch, monkeypatch):
         expect(b"429")
         send(b"\x03")
         expect(b"Interrupted.")
+        # The launcher warns about workspace changes before the inbox discards old submissions.
+        expect(b"tell the model what to do instead")
         assert len(server.requests) == 2
         send(b"Stop here.\r")
-        expect(b"Stopped.")
+        expect(b"Stopped.", final=True)
         assert len(server.requests) == 3
         assert server.requests[-1]["input"][-1]["content"][0]["text"] == "Stop here."
 
@@ -287,14 +289,14 @@ def test_tui_chat_editing_and_rendering(launch, screen):
     send, expect = screen
     server.script = [[fakes.say("**First** answer.\x1b]52;c;bogus\x07")], [fakes.say("Second answer.")]]
     send(b"Delete this\x03First line\x1b\rsecond line\r")
-    output = expect(b"answer.")
+    output = expect(b"answer.", final=True)
     assert b"start: model=" not in output
     assert b"First" in output  # The provisional text can precede the Markdown render.
-    assert b"bogus" not in output + expect(b"Worked for")
+    assert b"bogus" not in output and b"Worked for" in output
     assert "First line\nsecond line" in server.requests[0]["input"][-1]["content"][0]["text"]
     assert "Delete this" not in json.dumps(server.requests[0])
     send(b"\x1b[200~Next\nquestion\x1b[201~\r")
-    expect(b"Second answer.")
+    expect(b"Second answer.", final=True)
     assert server.requests[1]["input"][-1]["content"][0]["text"] == "Next\nquestion"
 
 
@@ -318,7 +320,7 @@ def test_tui_during_tool(launch, screen, interrupt):
         expect(b"Pending messages discarded")
         assert len(server.requests) == 1
     send(b"Explain instead.\r")
-    expect(b"Redirected.")
+    expect(b"Redirected.", final=True)
     assert Path("finished").exists() != interrupt
     assert not Path("unexpected").exists()
     assert len(server.requests) == 2
@@ -531,7 +533,7 @@ def test_tui_resume_from_tape(launch, tmp_path):
     with terminal_client("--resume", directory.name) as (send, expect):
         expect(b"End of saved history")
         send(b"Continue.\r")
-        assert b"resumed at turn" not in expect(b"Resumed.")
+        assert b"resumed at turn" not in expect(b"Resumed.", final=True)
     assert len(server.requests) == 2
     assert "Previous answer." in json.dumps(server.requests[1]["input"])
     assert server.requests[0]["prompt_cache_key"] == server.requests[1]["prompt_cache_key"]
@@ -575,8 +577,7 @@ def test_tui_context_preview_never_sent(launch, screen, tmp_path):
     send, expect = screen
     server.script = [[fakes.say("Initial reply.")], [fakes.say("Resumed.")]]
     send(b"First.\r")
-    expect(b"Initial reply.")
-    expect(b"Worked for")
+    assert b"Worked for" in expect(b"Initial reply.", final=True)
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     edited = [{"type": "message", "role": "user", "content": "Replacement."}]
     (directory / "transcript.json").write_text(json.dumps({"items": edited}))
@@ -585,7 +586,7 @@ def test_tui_context_preview_never_sent(launch, screen, tmp_path):
     assert b"Pending transcript edit" in output
     assert len(server.requests) == 1
     send(b"Continue.\r")
-    expect(b"Resumed.")
+    expect(b"Resumed.", final=True)
     assert len(server.requests) == 2
     assert server.requests[-1]["input"][:-1] == edited
     prompts = [e["payload"]["text"] for e in history_events(directory) if e["type"] == "message"]
@@ -602,7 +603,7 @@ def test_tui_context_does_not_steer(launch, screen):
     send(b"/context\r")
     expect(b"closing")
     send(b"/context\r")
-    expect(b"Both ran.")
+    expect(b"Both ran.", final=True)
     assert Path("second").exists()
     assert len(server.requests) == 2
     prompts = [item for item in server.requests[-1]["input"] if item.get("role") == "user"]
@@ -685,11 +686,13 @@ def test_tui_summary_display_live_and_resumed(launch, tmp_path):
     server.script = [[step, fakes.say("First answer.")], [step, fakes.say("Another answer.")]]
     with terminal_client() as (send, expect):
         send(b"First.\r")
-        assert b"Public summary" not in expect(b"Worked for")
+        hidden = expect(b"First answer.", final=True)
+        assert b"Worked for" in hidden and b"Public summary" not in hidden
         send(b"/thinking full\r")
         expect(b"Reasoning summaries: full")
         send(b"Second.\r")
-        visible = expect(b"Worked for")
+        visible = expect(b"Another answer.", final=True)
+        assert b"Worked for" in visible
         assert b"Public summary" in visible and b"opaqueExample" not in visible and b"unrelatedPayload" not in visible
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     (directory / "transcript.json").unlink()

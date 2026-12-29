@@ -76,7 +76,7 @@ def test_project_trust_precedes_first_prompt(launch, tmp_path, trusted, capsys):
         send(b"\r" if trusted else b"no\r")
         expect(b"? for shortcuts")
         send(b"Hello\r")
-        expect(b"Received.")
+        expect(b"Received.", final=True)
     assert run.session.trust(cwd) is trusted
     assert run.main() == 0
     assert len(server.requests) == 3
@@ -245,7 +245,7 @@ def test_tui_unsupported_commands_dont_steer(launch, screen):
     send(b"\x15/skills\r")
     expect(b"No skills")
     expect(b"Next script")
-    expect(b"Completed.")
+    expect(b"Completed.", final=True)
     assert "secret-argument" not in json.dumps(server.requests)
 
 

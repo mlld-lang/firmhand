@@ -112,7 +112,7 @@ def test_tui_login_cancel_and_in_turn(launch, screen, tmp_path):
     expect(b"Waiting for UI")
     send(b"/login\r/logout\r/accounts\r")
     expect(b"Manage credentials between prompts")
-    expect(b"Both finished.")
+    expect(b"Both finished.", final=True)
     assert Path("second").exists() and len(server.requests) == 2
     assert not (tmp_path / ".firmhand" / "config.json").exists()
     assert "/login" not in json.dumps(server.requests[-1]["input"])
@@ -134,7 +134,7 @@ store.access_token.side_effect = access
 """
     with terminal_client(setup=setup) as (send, expect):
         send(b"First.\r")
-        expect(b"Old identity.")
+        expect(b"Old identity.", final=True)
         send(b"/accounts\r")
         expect(b"Accounts and connections")
         send(b"second\r")
@@ -149,7 +149,7 @@ store.access_token.side_effect = access
         send(b"\x1b[B\r")
         expect(b"Selected ChatGPT")
         send(b"Continue.\r")
-        expect(b"New identity.")
+        expect(b"New identity.", final=True)
     assert len(server.requests) == 2 and "Old identity." in json.dumps(server.requests[1]["input"])
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert "/accounts" not in json.dumps(history_events(directory))
@@ -183,7 +183,7 @@ run.auth.logout = revoke
         send(b"add a chatgpt\r")
         expect(b"? for shortcuts")
         send(b"Try.\r")
-        expect(b"Connected.")
+        expect(b"Connected.", final=True)
         send(b"/logout\r")
         expect(b"Remove which credential")
         send(b"\r")
@@ -233,7 +233,7 @@ def test_tui_local_setup_and_saved_profile(launch, tmp_path):
             send(b"\r")
             expect(b"Selected openai-chat")
             send(b"Test.\r")
-            expect(b"Loopback answer.")
+            expect(b"Loopback answer.", final=True)
         assert len(local.requests) == 1 and local.requests[0]["model"] == "local-only"
     assert not server.requests
     settings = json.loads((tmp_path / ".firmhand" / "config.json").read_text())
@@ -265,13 +265,13 @@ def test_tui_model_and_effort_switch(launch, tmp_path):
     server.script = [[fakes.say(text)] for text in ("Alpha reply", "Beta reply", "Gamma reply")]
     with terminal_client("--model", "gpt-6.1-sol") as (send, expect):
         send(b"First\r")
-        expect(b"Alpha reply")
+        expect(b"Alpha reply", final=True)
         send(b"Second\x1bp")
         expect(b"unlisted model")
         send(b"\x1b[B\r")
         expect(b"Selected")
         send(b"\r")
-        expect(b"Beta reply")
+        expect(b"Beta reply", final=True)
         send(b"/model test-model\r")
         expect(b"Selected ChatGPT \xc2\xb7 test-model")
         send(b"/effort\r")
@@ -279,7 +279,7 @@ def test_tui_model_and_effort_switch(launch, tmp_path):
         send(b"\x1b[A\x1b[A\r")
         expect(b"test-model \xc2\xb7 low")
         send(b"Third\r")
-        expect(b"Gamma reply")
+        expect(b"Gamma reply", final=True)
     first, second, third = server.requests
     assert second["model"] != first["model"] and "Second" in json.dumps(second["input"])
     assert third["model"] == "test-model" and third["reasoning"]["effort"] == "low"
@@ -299,7 +299,7 @@ def test_tui_unlisted_model_before_first_prompt(launch):
         send(b"fixture-mx\x7fodel\r")
         expect(b"Selected ChatGPT")
         send(b"Hello\r")
-        expect(b"Typed choice")
+        expect(b"Typed choice", final=True)
     request, = server.requests
     assert request["model"] == "fixture-model"
 
@@ -313,7 +313,7 @@ def test_tui_transfer_requires_confirmation(launch, tmp_path, monkeypatch):
         configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="local-example")
         with terminal_client() as (send, expect):
             send(b"First chart.gif\r")
-            expect(b"Old answer")
+            expect(b"Old answer", final=True)
             Path("chart.gif").unlink()
             part = api.requests[0]["messages"][-1]["content"][-1]
             assert part == {"type": "image_url", "image_url": {"url": run.agent.image_part(data)["image_url"]}}
@@ -328,7 +328,7 @@ def test_tui_transfer_requires_confirmation(launch, tmp_path, monkeypatch):
             expect(b"Selected")
             assert not server.requests
             send(b"Next\r")
-            expect(b"New answer")
+            expect(b"New answer", final=True)
         assert len(api.requests) == 1
     request, = server.requests
     assert request["input"][0]["content"][-1] == run.agent.image_part(data)
@@ -340,5 +340,5 @@ def test_tui_chat_provider_label(launch, tmp_path, monkeypatch):
         configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="local-example")
         with terminal_client() as (send, expect):
             send(b"Start.\r")
-            expect(b"Chat works.")
+            expect(b"Chat works.", final=True)
             assert api.requests[0]["model"] == "local-example"
