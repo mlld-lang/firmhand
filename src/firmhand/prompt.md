@@ -23,4 +23,25 @@ before implementing something yourself in Python, JavaScript or shell.
 
 Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work. To view an image, add it as {image_part} to {transcript_path}; you will see it on the next turn.
 
+Edit the transcript with native mlld `output`, not a `cmd`, `sh` or `py` subprocess: the sandbox may deny those writes.
+Item formats vary by provider. Inspect zero-based indices without printing the conversation:
+
+```mlld
+const @path = "{transcript_path}"
+const @log = <@path> | @parse
+const @index = for @i in @log.items => [@i.mx.index, @i.type, @i.role, @i.call_id]
+show @index.slice(0, 20)
+```
+
+Reload in a fresh call. Adjust the slice boundaries to your transcript: this example removes indices 1 through 3.
+Preserve user instructions and recent work. Keep or remove each tool call, its result and associated reasoning
+together. The framework appends the current turn for you.
+
+```mlld
+const @path = "{transcript_path}"
+const @log = <@path> | @parse
+const @edited = { items: [...@log.items.slice(0, 1), ...@log.items.slice(4)] }
+output @edited to @path
+```
+
 After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.

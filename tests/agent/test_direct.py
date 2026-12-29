@@ -499,6 +499,30 @@ def test_standalone_withheld_id_survives_resume(standalone, tmp_path):
     assert not any(b"protected marker" in f.read_bytes() for f in folder.rglob("*") if f.is_file())
 
 
+def test_prompt_context_examples_prune_one_exchange(standalone):
+    server, invoke = standalone
+
+    def example(number):
+        def run_example(body):
+            examples = body["instructions"].split("Edit the transcript with native mlld")[1]
+            source = examples.split("```mlld\n")[number].split("```")[0]
+            return [fakes.call("mlld", number + 1, source=source)]
+
+        return run_example
+
+    invoke([fakes.call("mlld", 1, source='show "obsolete detail"')], example(1), example(2), [fakes.say("Done")])
+    before = server.requests[2]["input"]
+    after = server.requests[3]["input"]
+    index, edit = outputs(server)
+    assert "obsolete detail" not in index
+    assert json.JSONDecoder().raw_decode(index)[0][3] == [3, "function_call_output", None, "call_mlld_1"]
+    assert edit.startswith("[exit 0"), edit
+    kept = before[:1] + before[4:]
+    assert after[:len(kept)] == kept
+    assert "obsolete detail" not in str(after)
+    assert any("loaded your edited" in text for text in fakes.developer_texts(after))
+
+
 def edit_script(items):
     def edit(body):
         path = body["instructions"].split("Your editable context is stored in ")[1].split(". The framework")[0]
