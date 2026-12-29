@@ -10,6 +10,7 @@ exe @window(model, base, cached, bundled) = [
 
 >> A published empty string means the effort cannot be changed. Only a missing entry gets defaults.
 exe @offered(model, host, cached, bundled) = [
+  if !@host || !@model [ => @catalog.levels.slice(1) ]
   let @plain = @model.split("@").at(0)
   let @names = [@model, @plain, @plain.split("/").at(-1), `${@plain}@default`]
   let @providers = for @pair in @catalog.hosts if @host == @pair[0] || @host.endsWith(`.${@pair[0]}`) => @pair[1]
@@ -34,4 +35,4 @@ exe @capabilities(model, base, host, cache) = [
   }
 ]
 
-export { @catalog, @capabilities }
+export { @catalog, @capabilities, @offered }

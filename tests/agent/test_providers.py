@@ -68,12 +68,16 @@ def test_effort_ranking_matches_catalog_levels(provider_call):
     from firmhand import modelmetadata
 
     levels = modelmetadata.LEVELS
+    order = provider_call("effortOrder", module="./settings.mld")
+    assert order["fallback"] == run.agent.DEFAULT_CONFIG["reasoning_effort"]
     for offered in ([], ["none"], ["none", "high"], ["max", "high", "low"], ["none", "low", "xhigh"]):
         for value in (*levels, "unknown", None):
             plan = provider_call("resolveEffort", module="./settings.mld", model={"effort": value},
-                                 levels=levels, fallback=run.agent.DEFAULT_CONFIG["reasoning_effort"], offered=offered,
+                                 levels=levels, fallback=order["fallback"], offered=offered,
                                  saved=None, current=None, requested=None)
-            assert plan == {"effort": run.session.fit_effort(value, offered)}, (value, offered)
+            choices = order.get(value, order[order["fallback"]])
+            preview = next((v for v in choices if v in offered), value)
+            assert plan == {"effort": preview}, (value, offered)
 
 
 def test_model_commands_reconcile_against_destination(launch, tmp_path, agent_mlld):

@@ -759,8 +759,8 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
     # A model that does not take the effort set gets the nearest one it does, and the page says so.
     srv = FakeResponses([])
     host = urllib.parse.urlparse(srv.url).hostname
-    monkeypatch.setattr("firmhand.modelmetadata.bundled_efforts",
-                        lambda: {host: {"gpt-sol": "low high max", "gpt-luna": "none high", "gpt-fixed": ""}})
+    efforts = {host: {"gpt-sol": "low high max", "gpt-luna": "none high", "gpt-fixed": ""}}
+    session._atomic_write_json(session.auth.home() / "models.json", {"efforts": efforts})
     monkeypatch.setattr("firmhand.ui._fetch_models", lambda cfg: ["gpt-sol", "gpt-luna", "gpt-fixed", "gpt-other"])
     httpd, hub = serve(tmp_path, srv.url, page)
     seg = "[...document.querySelectorAll('.pop.models .seg button')].map(b => b.textContent)"

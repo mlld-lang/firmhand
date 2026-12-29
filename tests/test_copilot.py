@@ -697,8 +697,8 @@ def test_window_tracks_imported_history_instead_of_disposable_summary(tmp_path, 
     assert agent.meta["input_tokens"] == 6230
 
 
-def test_auto_uses_the_active_window_instead_of_an_unrelated_catalog_default(tmp_path, monkeypatch):
-    monkeypatch.setattr(session, "context_window", lambda slug: 32000)
+def test_auto_uses_the_active_window_instead_of_an_unrelated_catalog_default(tmp_path):
+    session._atomic_write_json(auth.home() / "models.json", {"models": {"auto": {"context_window": 32000}}})
     d = session.create(tmp_path, interactive=True, overrides={"provider": "copilot", "model": "auto"})
     agent = Agent(d)
     agent.start()
@@ -707,8 +707,8 @@ def test_auto_uses_the_active_window_instead_of_an_unrelated_catalog_default(tmp
     assert agent.cfg["context_window"] == 200000
 
 
-def test_auto_keeps_explicit_limit_and_other_providers_keep_the_catalog(monkeypatch):
-    monkeypatch.setattr(session, "context_window", lambda slug: 32000)
+def test_auto_keeps_explicit_limit_and_other_providers_keep_the_catalog():
+    session._atomic_write_json(auth.home() / "models.json", {"models": {"auto": {"context_window": 32000}}})
     cfg = {"provider": providers.COPILOT, "model_defaults": {"context_window": 4096}}
     assert session.model_changes(cfg, "auto")["context_window"] == 4096
     assert session.model_changes({"provider": providers.CHAT}, "auto")["context_window"] == 32000

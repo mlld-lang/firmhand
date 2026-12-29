@@ -223,6 +223,9 @@ class Controller:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
+        # State publication also happens under the queue lock. Never ask an interpreter from there.
+        self._efforts = session.model_efforts(self.agent.cfg)
+        self._preview: tuple[str, list[str]] | None = None
         self.agent.observer = self.observe
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
@@ -340,6 +343,7 @@ class Controller:
         with self.lock:
             queued, waiting = self.queued, [entry.public() for entry in self.waiting]
             busy, stopping, pending = self.busy, self.stopping, dict(self.pending)
+            efforts = list(self._preview[1] if self._preview else self._efforts)
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": busy,
                 "project": session.project_path(info), "stopping": stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -347,7 +351,7 @@ class Controller:
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
-                "efforts": session.model_efforts(cfg, pending.get("model") or cfg.get("model")),
+                "efforts": efforts,
                 "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
@@ -727,11 +731,12 @@ class Controller:
             value = pending[key]
             try:
                 if key == "reasoning_effort":
-                    offered = session.model_efforts(self.agent.cfg)
+                    # Use the applied destination, not a newer selection queued during conversion.
+                    offered = self._efforts
                     value = session.fit_effort(value, offered)
                     if value not in offered:
                         raise ControlError("The reasoning effort of this model cannot be set.")
-                self._write_setting(key, value)
+                self._apply_setting(key, value)
             except (ControlError, OSError, ValueError, HistoryError) as exc:
                 return str(exc)
         return None
@@ -1172,26 +1177,38 @@ class Controller:
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
+        if key in ("progress_updates", "next_question"):
+            if type(value) is not bool:
+                raise ControlError(f"{key} must be true or false.")
+        elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
+            raise ControlError(f"{key} cannot be set here.")
+        preview = (value, session.model_efforts(self.agent.cfg, value)) if key == "model" else None
         with self.lock:
             if key == "reasoning_effort":
-                model = self.pending.get("model") or self.agent.cfg.get("model")
-                offered = session.model_efforts(self.agent.cfg, model)
+                model, offered = self._preview or (self.agent.cfg.get("model"), self._efforts)
                 if value not in offered:
                     raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                        else f"The reasoning effort of {model} cannot be set.")
-            if key in ("progress_updates", "next_question"):
-                if type(value) is not bool:
-                    raise ControlError(f"{key} must be true or false.")
-            elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
-                raise ControlError(f"{key} cannot be set here.")
+            if preview:
+                self._preview = preview
             if self.phase["configure"] == "defer":
                 self.pending[key] = value
                 return
             self._advance("apply")
         try:
-            self._write_setting(key, value)
+            self._apply_setting(key, value)
         finally:
             self._publish_idle(None, announce=False)
+
+    def _apply_setting(self, key: str, value: Any) -> None:
+        try:
+            self._write_setting(key, value)
+        finally:
+            if key == "model":
+                with self.lock:
+                    # A second selection can arrive during a slow API conversion.
+                    if "model" not in self.pending:
+                        self._preview = None
 
     def _write_setting(self, key: str, value: Any) -> None:
         self.suggestions.cancel()
@@ -1199,17 +1216,21 @@ class Controller:
         if key == "model":
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(value, gw) if gw else None
+            choice = session.plan_model(self.agent.cfg, value, route)
             if route and route["provider"] != self.agent.provider.name:
                 try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
                     self.agent.switch_api(value, **route)
                 except ValueError as exc:
                     raise ControlError(str(exc)) from None
                 changes.update(route)
-            changes.update(session.model_changes(self.agent.cfg, value))
+            changes.update(choice["parameters"])
         cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         cfg.update(changes)
         session._atomic_write_json(self.dir / "config.json", cfg)
-        self.agent.cfg.update(changes)
+        with self.lock:
+            self.agent.cfg.update(changes)
+            if key == "model":
+                self._efforts = choice["offered"]
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled

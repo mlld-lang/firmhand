@@ -1,3 +1,10 @@
+>> Select only the adapter. The host binds its configured gateway address and key.
+exe @gatewayProtocol(model) = match [
+  @model.includes("claude-") => "anthropic"
+  @model.includes("gemini-") => "openai-chat"
+  * => "openai-responses"
+]
+
 >> Use the same prefix for the wire name and the account that may receive this history.
 exe @gatewayRoute(model, accounts) = [
   if !@accounts.isObject() [ => { wire: @model } ]
@@ -24,4 +31,4 @@ exe @gatewayTag(base, route) = [
   => @hash.sha256(`firmhand:gateway:${@base}:${@route}`)
 ]
 
-export { @gatewayRoute, @gatewayKey, @gatewayTag }
+export { @gatewayProtocol, @gatewayRoute, @gatewayKey, @gatewayTag }

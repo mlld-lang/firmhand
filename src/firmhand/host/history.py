@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 
 from firmhand.runtime import mlldlive, providers
 
@@ -14,6 +15,13 @@ REPLAY_TIMEOUT_S = 300
 
 class HistoryError(Exception):
     pass
+
+
+def interpreter():
+    binary = shutil.which(os.environ.get("FIRMHAND_MLLD_BIN") or "mlld")
+    if not binary:
+        raise HistoryError("mlld is not installed")
+    return binary
 
 
 def redact_results(items, withheld):

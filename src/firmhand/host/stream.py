@@ -5,7 +5,6 @@ import contextlib
 import json
 import math
 import os
-import shutil
 import ssl
 import time
 from functools import cache
@@ -16,18 +15,11 @@ from firmhand.runtime import agent, auth, imagefiles, mlldlive, progress, provid
 from . import AGENT_DIR, pinned_project, project
 from .connection import Stop, endpoint, provider_project
 from .exchange import DISPLAY, HOSTED, Exchange, HostedBatch, display_event, retry_event
-from .history import History, HistoryError, redact_results
+from .history import History, HistoryError, interpreter, redact_results
 from .sessions import conversation, has_history, native_context, status_facts
 from .stream_history import Recorder, restore
 from .transfer import Destination
 from .workspace import WorkspaceTools
-
-
-def interpreter():
-    binary = shutil.which(os.environ.get("FIRMHAND_MLLD_BIN") or "mlld")
-    if not binary:
-        raise HistoryError("mlld is not installed")
-    return binary
 
 
 @cache

@@ -6,7 +6,7 @@ import json
 import pytest
 
 from browser_ui import review_screenshots
-from firmhand import modelmetadata, session, ui
+from firmhand import session, ui
 import test_web_e2e as e2e
 import test_web_model_settings as settings
 import test_workbench as wb
@@ -20,7 +20,7 @@ chrome_page = e2e.chrome_page
 def catalog(monkeypatch):
     models = {"catalog-one": {"context_window": 96000, "max_output_tokens": 12000},
               "catalog-two": {"context_window": 48000, "max_output_tokens": 6000}}
-    monkeypatch.setattr(modelmetadata, "bundled", lambda: models)
+    session._atomic_write_json(session.auth.home() / "models.json", {"models": models})
     monkeypatch.setattr(ui, "list_models", lambda cfg: [*models, "private-model"])
     monkeypatch.setattr(ui, "models_now", ui.list_models)
     session.write_settings({**session.read_settings(), "provider": "openai-chat",

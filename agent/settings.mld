@@ -1,16 +1,16 @@
-import { @gatewayKey } from "./gateway.mld"
-import { @catalog, @capabilities } from "./catalog.mld"
+import { @gatewayKey, @gatewayProtocol } from "./gateway.mld"
+import { @catalog, @capabilities, @offered } from "./catalog.mld"
 import { @instructions } from "./context.mld"
 
 >> Match prefixed gateway names to the most specific built-in price and window keys.
 exe @baseModel(model, known) = [
   let @slug = @model.split("@").at(0).split("/").at(-1).split(":").at(0)
-  let @lower = @slug.toLowerCase()
-  if @known.includes(@lower) [ => @lower ]
+  let @slugLower = @slug.toLowerCase()
+  if @known.includes(@slugLower) [ => @slugLower ]
   let @families = ["claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"]
-  let @family = @families.find(@lower.includes(@item))
-  if @family [ => @lower.slice(@lower.indexOf(@family)) ]
-  let @matches = @known.filter(@lower.endsWith(`-${@item}`))
+  let @family = @families.find(@slugLower.includes(@item))
+  if @family [ => @slugLower.slice(@slugLower.indexOf(@family)) ]
+  let @matches = @known.filter(@slugLower.endsWith(`-${@item}`))
   => @matches.length ? @matches.reduce(@acc.length > @item.length ? @acc : @item, "") : @slug
 ]
 
@@ -74,15 +74,28 @@ exe @transition(previous, requested, transfer) = [
 
 >> Keep thinking enabled when approximating a saved/configured level. A tie favors the higher level,
 >> regardless of the order in the local catalog.
-exe @fitEffort(value, offered, levels, fallback) = [
-  if !@offered || @offered.includes(@value) [ => @value ]
+exe @preference(value, levels, fallback) = [
   let @at = @levels.indexOf(@levels.includes(@value) ? @value : @fallback)
-  let @choices = for @level in @offered if @level != "none" [
+  let @choices = for @level in @levels if @level != "none" [
     let @delta = @levels.indexOf(@level) - @at
     => { level: @level, distance: @delta < 0 ? 0 - @delta : @delta, delta: @delta }
   ]
-  if !@choices [ => "none" ]
-  => @choices.minBy([@item.distance, 0 - @item.delta]).level
+  let @on = @choices.sortBy([@item.distance, 0 - @item.delta]).map(@item.level)
+  => @value == "none" ? ["none", ...@on] : [...@on, "none"]
+]
+
+>> The new-session picker previews a switch before there is a controller to ask.
+exe @effortOrder() = [
+  let @levels = @catalog.levels
+  let @fallback = @catalog.defaults.reasoning_effort
+  let @order = for @level in @levels => { [@level]: @preference(@level, @levels, @fallback) }
+  => { ...@order, fallback: @fallback }
+]
+
+exe @fitEffort(value, offered, levels, fallback) = [
+  if !@offered || @offered.includes(@value) [ => @value ]
+  let @order = @preference(@value, @levels, @fallback)
+  => @order.find(@offered.includes(@item))
 ]
 
 >> Only /model carries the live choice forward. A provider change or per-model settings reset it.
@@ -106,6 +119,29 @@ exe @resolveEffort(model, offered, levels, fallback, requested, saved, current) 
   => { effort: @fitEffort(@value, @offered, @levels, @fallback) }
 ]
 
+>> The host has already excluded settings from any other connection. A gateway has the Responses
+>> default even if the underlying profile was last used with another adapter.
+exe @selectTarget(provider, configured, requested, gateway) = [
+  let @fallback = @gateway ? @catalog.models["openai-responses"] : @catalog.models[@provider]
+  let @model = @requested ?? @configured ?? @fallback
+  if @gateway [ => { model: @model, protocol: @gatewayProtocol(@model) } ]
+  => { model: @model }
+]
+
+>> Resolve a whole picker with a single snapshot. A gateway can serve Messages at another host.
+exe @effortMenu(models, host, messagesHost, cached) = [
+  let @metadata = <./model-metadata.json>
+  => for @name in @models [
+    let @messages = @messagesHost && @gatewayProtocol(@name) == "anthropic"
+    let @service = @messages ? @messagesHost : @host
+    => @offered(@name, @service, @cached, @metadata.efforts)
+  ]
+]
+
+exe @fitLevel(value, offered) = [
+  => @fitEffort(@value, @offered, @catalog.levels, @catalog.defaults.reasoning_effort)
+]
+
 exe @resolveModel(input) = [
   let @model = @input.model
   let @base = @baseModel(@model, @catalog.pricing.mx.keys)
@@ -120,8 +156,8 @@ exe @resolveModel(input) = [
   if !@input.defer && @fit.error [ => @fit ]
   let @resolved = @input.defer ? @params : { ...@params, reasoning_effort: @fit.effort }
   let @route = @gatewayKey(@model, @input.accounts)
-  => { priceKeys: @priceKeys(@model, @base), parameters: @resolved, "route"?: @route }
+  => { priceKeys: @priceKeys(@model, @base), parameters: @resolved, offered: @caps.offered, "route"?: @route }
 ]
 
-
-export { @resolveModel, @baseModel, @modelParameters, @settings, @transition, @resolveEffort }
+export { @selectTarget, @effortMenu, @effortOrder, @fitLevel, @resolveModel,
+         @baseModel, @modelParameters, @settings, @transition, @resolveEffort }

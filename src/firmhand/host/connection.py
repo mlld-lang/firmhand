@@ -8,10 +8,10 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from firmhand import modelmetadata, session
+from firmhand import session
 from firmhand.runtime import agent, copilot, providers
 
-from . import copy_project, project
+from . import copy_project, models, project
 from .history import History, HistoryError
 
 
@@ -24,38 +24,16 @@ class SetupNeeded(Stop):
 
 
 class Connection:
-    parameters = ("context_window", "max_output_tokens", "image_max_bytes", "request_extra", "service_tier",
-                  "reasoning_effort")
+    parameters = models.PARAMETERS
 
     @classmethod
     def resolve_model(cls, planner, cfg, model, requested, *, current=None, saved=None, defer=False):
-        options = cfg.get("model_options") or {}
-        selected = options.get(model) or {}
-        defaults = cfg["model_defaults"]
-        cache = session.models_cache()
-        window = modelmetadata.clean((cache.get("models") or {}).get(model)).get("context_window")
-        efforts = modelmetadata.clean_efforts(cache.get("efforts"))
-        # The planner needs precedence, not the contents of arbitrary request extensions.
-
-        def facts(source, name):
-            return {k: name if k == "request_extra" and source.get(k) is not None else source.get(k)
-                    for k in cls.parameters}
-
-        choice = planner.pure("settings.mld", "resolveModel", input={
-            "model": model, "provider": cfg["provider"], "host": urlsplit(cfg["api_base"]).hostname or "",
-            "accounts": cfg.get("accounts"),
-            "cache": {"window": window, "efforts": efforts}, "effort": cfg.get("reasoning_effort"),
-            "defaults": facts(defaults, "default"), "selected": facts(selected, "selected"),
-            "enabled": bool(options), "requested": requested, "saved": saved, "current": current, "defer": defer,
-        })
-        if choice.get("error"):
-            raise Stop(choice["error"])
-        plan = choice.get("parameters")
-        if not isinstance(plan, dict) or set(plan).difference(cls.parameters):
-            raise Stop("Invalid model parameter selection.")
-        if "request_extra" in plan:
-            source = selected if plan["request_extra"] == "selected" else defaults
-            plan["request_extra"] = source.get("request_extra")
+        try:
+            choice = models.resolve(cfg, model, session.models_cache(), planner=planner, requested=requested,
+                                    current=current, saved=saved, defer=defer)
+        except ValueError as exc:
+            raise Stop(str(exc)) from None
+        plan = choice["parameters"]
         if cfg["provider"] == providers.CHAT and not defer:
             try:
                 providers.validate_chat_extra(plan.get("request_extra", cfg.get("request_extra")))
@@ -75,14 +53,15 @@ class Connection:
         overrides.update({k: v for k, v in (("provider", provider), ("model", model)) if v})
         try:
             settings = session.read_settings()
-            cfg = session.new_config(cwd or Path.cwd(), interactive=False, overrides=overrides, fit_reasoning=False)
-            cfg["stream"] = settings.get("stream", True)
-            # A gateway still chooses a default account after its last prefix mapping is removed.
-            if cfg.get("gateway") and cfg.get("accounts") is None:
-                cfg["accounts"] = {}
-            if not cfg.get("model") or not cfg.get("api_base"):
-                raise SetupNeeded("Set a model and api_base for this provider in config.json.")
             with contextlib.closing(History(binary, project())) as planner:
+                cfg = session.new_config(cwd or Path.cwd(), interactive=False, overrides=overrides,
+                                         fit_reasoning=False, planner=planner, settings=settings)
+                cfg["stream"] = settings.get("stream", True)
+                # A gateway still chooses a default account after its last prefix mapping is removed.
+                if cfg.get("gateway") and cfg.get("accounts") is None:
+                    cfg["accounts"] = {}
+                if not cfg.get("model") or not cfg.get("api_base"):
+                    raise SetupNeeded("Set a model and api_base for this provider in config.json.")
                 keys, route = cls.resolve_model(planner, cfg, cfg["model"], effort, current=current, defer=resuming)
             target = cls(store, cfg)
         except HistoryError as exc:

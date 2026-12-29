@@ -38,6 +38,7 @@ from typing import Any
 from firmhand import (__version__, attachments, connections, export, mcp, modelicons, session, ui, usercommands,
                       workbench)
 from firmhand.control import IMAGES_MAX, ControlError, Controller, history
+from firmhand.host.models import effort_order
 from firmhand.host.transfer import Confirmation
 from firmhand.html_preview import HTML_FILES, HTMLPreviews
 from firmhand.runtime import auth, providers
@@ -469,6 +470,7 @@ class Hub:
                 "projects": projects, "projects_total": total, "pinned": pinned,
                 "trust": session.trust(cwd) if cwd else None, "project": session.project_key(cwd) if cwd else None,
                 "efforts": session.model_efforts(fresh), "default_efforts": list(ui.EFFORTS),
+                "effort_order": effort_order(),
                 "theme": settings.get("web_theme") or "dark",
                 # not set, the page shows thoughts as text (the terminal, short of room, shows their titles); the
                 # work of a turn is folded into one line either way

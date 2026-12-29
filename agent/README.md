@@ -280,8 +280,11 @@ The new connection uses its own model defaults unless overridden. A saved sessio
   An interpreter rejecting `hostModules` stops the execution. The host never replays it to switch protocols.
 - `settings.mld` restores model choices and reconciles reasoning effort on startup, switches and resume. Explicit
   levels must be supported; saved or configured levels use the nearest offered level, preferring higher on ties.
-  It builds driver settings from model options, pricing and host session facts. The host supplies catalog levels
-  and keeps credentials, endpoint selection and sandbox configuration out of the selection calls.
+  Terminal, web and ACP use the same resolver for provider defaults, gateway protocols, model options and
+  context limits. A picker resolves its whole list against the target service of each model, not the active
+  adapter. The browser previews effort changes using the same ranking. The host binds an allowed protocol
+  to its configured endpoint and supplies only hostnames and source labels in place of URLs and request
+  extensions. Credentials and sandbox configuration stay outside the selection calls.
 - `providers/transport.mld` handles HTTP requests with host-scoped key injection. `providers/completion.mld`
   selects the request builder and reply reader for each HTTP provider. `providers/chat.mld` and
   `providers/chat_options.mld` handle Chat Completions, tool-call fragments, reasoning controls and vendor

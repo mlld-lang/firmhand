@@ -3126,7 +3126,7 @@ def models_reply(cfg: dict[str, Any]) -> dict[str, Any]:
     listed model takes at this service."""
     models = offered_models(cfg)
     return {"models": models, "current": cfg.get("model"), "models_scope": models_scope(cfg),
-            "efforts": {name: session.model_efforts(cfg, name) for name in models if isinstance(name, str)}}
+            "efforts": session.effort_menu(cfg, [name for name in models if isinstance(name, str)])}
 
 
 def models_now(cfg: dict[str, Any]) -> list[str]:

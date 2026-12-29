@@ -22,6 +22,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from firmhand import modelmetadata
+from firmhand.host import models
 from firmhand.runtime import auth, imagefiles, providers
 from firmhand.runtime.agent import CATALOG, DEFAULT_CONFIG, base_model
 
@@ -176,18 +177,17 @@ def gateway() -> dict[str, Any] | None:
 
 
 def gateway_route(model: str, gw: dict[str, Any]) -> dict[str, Any]:
-    """Provider settings for *model* through the gateway: Claude models (a name containing "claude-") take the
-    Messages API at the base without /v1 (the SDK adds it), or at gw["anthropic_api_base"]; Gemini models (a name
-    containing "gemini-") Chat Completions at the base, since some gateways serve them only there; the rest the
-    Responses API. gw["accounts"] (prefix -> account) goes along: the runtime pins those models to that account."""
+    target = models.target(None, None, model, True)
+    return _gateway_settings(target["protocol"], gw)
+
+
+def _gateway_settings(protocol: str, gw: dict[str, Any]) -> dict[str, Any]:
+    # Only the configured gateway can supply an endpoint. The Messages SDK appends /v1 itself.
     base = str(gw["api_base"]).rstrip("/")
-    route = {"api_key_env": gw.get("api_key_env"), "auth": "api_key", "accounts": gw.get("accounts")}
-    if "claude-" in model:
-        return {"provider": providers.ANTHROPIC, **route,
-                "api_base": gw.get("anthropic_api_base") or (base[:-3] if base.endswith("/v1") else base)}
-    if "gemini-" in model:
-        return {"provider": providers.CHAT, "api_base": base, **route}
-    return {"provider": providers.RESPONSES, "api_base": base, **route}
+    if protocol == providers.ANTHROPIC:
+        base = gw.get("anthropic_api_base") or base.removesuffix("/v1")
+    return {"provider": protocol, "api_base": base, "api_key_env": gw.get("api_key_env"), "auth": "api_key",
+            "accounts": gw.get("accounts")}
 
 
 @contextlib.contextmanager
@@ -228,52 +228,32 @@ def sync_connection(data: dict[str, Any]) -> None:
         profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
+def effort_menu(config: dict[str, Any], names: list[str]) -> dict[str, list[str]]:
+    return models.menu(config, names, models_cache().get("efforts"))
+
+
 def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
-    """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
-    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
-    cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
-    found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
-    return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    return effort_menu(config, [name])[name]
 
 
 def fit_effort(effort: Any, efforts: list[str]) -> Any:
-    """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
-    if not efforts or effort in efforts:
-        return effort
-    levels = modelmetadata.LEVELS
-    at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
-    choices = [e for e in efforts if e != "none"] or efforts
-    return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
+    return models.fit(effort, efforts)
 
 
-def model_parameters(config: dict[str, Any], model: str) -> dict[str, Any]:
-    """Read per-model parameters without choosing a supported reasoning level."""
-    # Copilot auto is a router, not the unrelated model named "auto" in a shared catalog.
-    routed = config.get("provider") == providers.COPILOT and model == "auto"
-    options = config.get("model_options") or {}
-    if not options:
-        window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or (None if routed else context_window(model))}
-    else:
-        defaults = config.get("model_defaults") or {}
-        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
-                                                "request_extra", "service_tier")}
-        changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
-        changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-        if not routed and not changed.get("context_window"):
-            changed["context_window"] = context_window(model)
-    return changed
+def plan_model(config: dict[str, Any], model: str, route: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve at the destination before any transcript conversion mutates the live connection."""
+    current = {"provider": config.get("provider"), "effort": config.get("reasoning_effort")}
+    defaults = config.get("model_defaults") or {}
+    target = {**config, **(route or {}), "reasoning_effort": defaults.get("reasoning_effort", current["effort"])}
+    return models.resolve(target, model, models_cache(), current=current)
 
 
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
-    """Legacy clients also reconcile the configured level here; the canonical agent does that in settings.mld."""
-    changed = model_parameters(config, model)
-    effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
-    fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
-    if fitted != effort:
-        changed["reasoning_effort"] = fitted
-    return changed
+    changes = plan_model(config, model)["parameters"]
+    if not config.get("model_options") and changes.get("reasoning_effort") == config.get("reasoning_effort"):
+        changes.pop("reasoning_effort", None)
+    return changes
 
 
 def save_setting(key: str, value: Any) -> None:
@@ -513,45 +493,43 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
-               fit_reasoning: bool = True) -> dict[str, Any]:
+               fit_reasoning: bool = True, planner=None, settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
         gw = None
-    route = None
-    if gw:
-        model = str((overrides or {}).get("model") or settings.get("model") or DEFAULT_MODEL)
-        route = {"model": model, **gateway_route(model, gw)}
-    name = ((route or {}).get("provider") or (overrides or {}).get("provider")
-            or settings.get("provider") or providers.RESPONSES)
+    explicit = overrides or {}
+    name = explicit.get("provider") or settings.get("provider") or providers.RESPONSES
+    same = bool(gw) or (settings.get("provider") or providers.RESPONSES) == name
+    target = models.target(name, settings.get("model") if same else None, explicit.get("model"), bool(gw),
+                           planner=planner)
+    route = _gateway_settings(target["protocol"], gw) if gw else {}
+    name = route.get("provider", name)
     prov = providers.get(name)
-    config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
+    config: dict[str, Any] = {"provider": name,
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
                               "auth": "auto",
                               "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
-    same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
     config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
-    config.update(route or {})
+    config.update(route, model=target["model"])
     if interactive:
         config.update(max_turns=None, reasoning_summary="auto")   # no turn cap: the person can interrupt any time
         # Someone is watching: tell them what is happening unless they said no. Headless runs keep the runtime's off.
         config.setdefault("progress_updates", True)
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
-    config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
-                                ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
-                                 "request_extra", "service_tier")}
-    model = str((overrides or {}).get("model") or config.get("model") or "")
+    config["model_defaults"] = {k: explicit.get(k, config.get(k)) for k in models.PARAMETERS}
+    config.update(explicit)
     if fit_reasoning:
-        config.update(model_changes(config, model))
-    config.update(overrides or {})
-    if fit_reasoning:
-        config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
-        config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+        # Resolve once at the final endpoint. An explicit session override outranks a per-model value.
+        choice = models.resolve(config, str(config.get("model") or ""), models_cache(), planner=planner,
+                                saved=explicit.get("reasoning_effort"))
+        config.update({k: v for k, v in choice["parameters"].items() if k not in explicit or k == "reasoning_effort"})
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config

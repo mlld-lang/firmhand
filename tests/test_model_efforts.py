@@ -49,20 +49,22 @@ def test_levels_are_kept_per_service_and_looked_up_by_the_api_host():
                      "anthropic": {"claude-x": "low max"}, "google-vertex": {"claude-x@default": ""},
                      "twins.example": {"m": "high"}}                # one host, two providers: what both accept
 
+    session._atomic_write_json(auth.home() / "models.json", {"efforts": table})
+
     def look(base, model):
-        return modelmetadata.efforts([table], base, model)
+        return session.model_efforts({"api_base": base}, model)
     assert look(KIMI, "kimi-k3") == ["low", "high", "max"]
     assert look("https://resale.example/v1", "moonshotai/kimi-k3") == ["none", "high"]
     assert look("https://api.anthropic.com", "claude-x") == ["low", "max"]          # a provider without an address
     assert look("https://aiplatform.googleapis.com/v1/projects/p/locations/global", "claude-x") == []
-    assert look("http://127.0.0.1:4000/v1", "kimi-k3") is None                       # a gateway: not known
-    assert look("", "kimi-k3") is None and look(KIMI, "") is None
+    assert look("http://127.0.0.1:4000/v1", "kimi-k3") == list(ui.EFFORTS)  # unknown gateway
+    assert look("", "kimi-k3") == look(KIMI, "") == list(ui.EFFORTS)
     assert modelmetadata.clean_efforts({"h": {"m": "low max", "bad": "loud", "n": 3}, "x": []}) == {"h": {"m": "low max"}}
 
 
 def test_the_bundled_snapshot_has_the_levels_the_services_document():
     def look(base, model):
-        return modelmetadata.efforts([modelmetadata.bundled_efforts()], base, model)
+        return session.model_efforts({"api_base": base}, model)
     assert look(KIMI, "kimi-k3.1-pro") == ["low", "high", "max"]
     assert look("https://open.bigmodel.cn/api/paas/v4", "glm-5.2") == ["none", "high", "max"]
     assert look("https://api.minimax.io/v1", "MiniMax-M3") == ["none", "high"]

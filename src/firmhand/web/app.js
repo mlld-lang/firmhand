@@ -399,16 +399,12 @@ const baseName = (path) => path.split("/").filter(Boolean).pop() || "/";
 const effortName = (effort, offered) => (effort === "none" ? "Off"
   : effort === "high" && offered?.length === 2 && offered[0] === "none" ? "On"
   : ({ xhigh: "Extra high" })[effort] || cap(effort));
-// The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
-// and thinking is never turned off in place of a level.
-const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
+// Before a session exists, preview the same preference order as the live controller.
 function fitEffort(effort, offered) {
-  if (!offered?.length || offered.includes(effort)) return effort;
-  const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
-  const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
-  return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
-    && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
+  const order = view.overview?.effort_order;
+  if (!order || !offered?.length) return effort;
+  const choices = Object.hasOwn(order, effort) && Array.isArray(order[effort]) ? order[effort] : order[order.fallback];
+  return choices.find((level) => offered.includes(level)) ?? effort;
 }
 
 function applyTheme(theme = "dark") {
