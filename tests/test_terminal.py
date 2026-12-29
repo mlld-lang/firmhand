@@ -8,7 +8,6 @@ import stat
 import sys
 import threading
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -592,14 +591,12 @@ def test_logout_removes_the_one_credential_or_asks_which(tmp_path, monkeypatch):
 
 
 # ---- commands ---------------------------------------------------------------------------------------------------- #
-def test_every_command_is_in_a_help_group_and_in_the_usage_document(tmp_path):
+def test_every_command_is_in_a_help_group(tmp_path):
     names = [name for _, group in ui.COMMAND_GROUPS for name in group]
     assert len(names) == len(set(names)) == len(ui.COMMANDS) and {"/mcp", "/diff", "/copy"} <= set(names)
     assert "/sandbox" not in names
     assert [title for title, _ in ui.COMMAND_GROUPS] == ["Conversation", "Session", "Model", "Setup"]
     assert all(about and about[0].islower() and not about.endswith(".") for about in ui.COMMANDS.values())
-    usage = (Path(__file__).resolve().parents[1] / "docs" / "usage.md").read_text(encoding="utf-8")
-    assert not [name for name in names if f"`{name}`" not in usage]
 
     for width in (60, 120):
         app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),

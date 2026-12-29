@@ -215,7 +215,7 @@ def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
                 f"your own computer first (ssh -L {port}:127.0.0.1:{port} <this host>), then open the link there.")
     if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
         return (f"This is a container: the sign-in ends at 127.0.0.1:{port} inside it, which your browser cannot "
-                "reach. Sign in on your own machine instead (see docs/container.md), or publish the port.")
+                "reach. Sign in on your own machine instead.")
     return None
 
 

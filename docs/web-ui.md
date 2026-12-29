@@ -120,8 +120,7 @@ launcher may use a different `PATH` from your terminal.
   suggestion, without another request.
   Escape explicitly dismisses it; attachments and IME composition also dismiss it. Switching sessions preserves
   already-generated suggestions: returning restores the cached result without another model request. Results are
-  cached per completed turn, including failures and cancellations;
-  see [configuration](config.md#optional-next-question-suggestions-web-and-desktop).
+  cached per completed turn, including failures and cancellations.
 
 - Images and text files attach their contents. Other desktop files (including spreadsheets and PDFs) appear as
   removable cards with a filename, type and size; macOS/Windows add a system thumbnail when available. They send

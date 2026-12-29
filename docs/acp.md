@@ -10,7 +10,7 @@ Install [mlld separately](../README.md#running). Make sure your editor can find 
 `FIRMHAND_MLLD_BIN` to its absolute path in the ACP process environment. Then install Firmhand and sign in:
 
 ```bash
-firmhand login                     # or any provider login described in usage.md
+firmhand login                     # see firmhand login --help for other providers
 command -v firmhand                # use this absolute path in your client's configuration
 ```
 
