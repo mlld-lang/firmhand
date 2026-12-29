@@ -342,19 +342,7 @@ class Composer(tui.InputArea):
         picker = Window(FormattedTextControl(self.host._picker))
         current = DynamicContainer(lambda: picker if self.host.picker else preview if self.host.viewing else chat)
         progress = Window(FormattedTextControl(self._shell_progress), dont_extend_height=True, wrap_lines=False)
-        answer = Window(FormattedTextControl(self._answer), dont_extend_height=True, wrap_lines=False)
-        live = Condition(lambda: bool(self.host.provisional and not (
-            self.host.viewing or self.host.picker or self.host.log.offset)))
-        return HSplit([current, ConditionalContainer(answer, filter=live),
-                       ConditionalContainer(progress, filter=Condition(lambda: bool(self.host.shell)))])
-
-    def _answer(self):
-        # Preview outside scrollback: only accepted text is rendered as Markdown, copied or replayed.
-        width = max(1, self._width() - 4)
-        rows = max(1, self.app.output.get_size().rows // 2)
-        tail = self.host.provisional[-width * rows:]
-        lines = Text(tail.expandtabs(4)).wrap(self.host.console, width)
-        return [("", "\n".join("│  " + line.plain for line in lines[-rows:]))]
+        return HSplit([current, ConditionalContainer(progress, filter=Condition(lambda: bool(self.host.shell)))])
 
     def _shell_progress(self):
         job = self.host.shell
@@ -797,6 +785,9 @@ class Terminal(ui.PasteBuffer):
                                     "last_context_tokens", "transcript_edits", "cost_usd"), 0)
         self.renderer = ui.Renderer(self.console, thinking=settings.get("show_thinking"), live=True, theme=theme)
         self.renderer.logc = self.scrollback
+        self.log.preview = self._preview_lines
+        self._preview_cache = None, []
+
         self.messages = Inbox()
         self.application = None
         if first is not None:
@@ -1432,9 +1423,10 @@ class Terminal(ui.PasteBuffer):
 
     def _render_turn(self, state, answer):
         self._wait_stage(cut=not answer)
-        self._clear_preview()
-        if answer:
-            self._message(answer)
+        with self.scrollback.lock:
+            self._clear_preview()
+            if answer:
+                self._message(answer)
         if state == "answered":
             elapsed = tui.duration(time.time() - self.turn_t0)
             self.renderer.close_turn(Text(f"Worked for {elapsed}", style="dim"))
@@ -1499,9 +1491,9 @@ class Terminal(ui.PasteBuffer):
 
     def interrupted(self, event="interrupted"):
         self._wait_stage(cut=True)
-        self._clear_preview()
         self.viewing = False
         with self.scrollback.lock:
+            self._clear_preview()
             if self.tools and self.tools[-1].status == "running":
                 # A cut connection may never deliver an outcome. Match how the incomplete tape replays.
                 entry = self.tools[-1]
@@ -1553,8 +1545,23 @@ class Terminal(ui.PasteBuffer):
                 return
             self._render_event(kind, data)
 
+    def _preview_lines(self):
+        if not self.provisional:
+            return []
+        r = self.renderer
+        key = self.provisional, self.console.width, r.theme, r.in_turn, r.in_reply
+        if self._preview_cache[0] != key:
+            # Render at frame rate, not per delta or spinner tick. Bypass LogConsole's saved prints.
+            with self.console.capture() as cap:
+                if r.printed:
+                    self.scrollback.print(Text(ui.PIPE, style="rule") if r.in_turn or r.in_reply else "")
+                self.scrollback.print(r.reply_block(self.provisional), no_wrap=True, crop=False)
+            self._preview_cache = key, cap.get().removesuffix("\n").split("\n")
+        return self._preview_cache[1]
+
     def _clear_preview(self):
         self.provisional = ""
+        self._preview_cache = None, []
         self.renderer.stream_chars = 0
 
     def _render_event(self, kind, data):
@@ -1569,9 +1576,12 @@ class Terminal(ui.PasteBuffer):
             self.renderer.retrying, self.renderer.heard = None, True
             if event == "response.output_text.delta":
                 delta = part["delta"]
-                self.provisional = (self.provisional + clean(delta))[-16384:]
+                self.provisional += clean(delta)
                 self.renderer.phase = "writing"
                 self.renderer.stream_chars += len(delta)
+                # The busy animation already requests a frame every 1/30 s. Batch fast deltas into it.
+                if self.busy:
+                    return
             elif event == "activity":
                 if part["phase"] == "starting":
                     self._clear_preview()
@@ -1584,7 +1594,10 @@ class Terminal(ui.PasteBuffer):
             self.renderer.call_state = None
             self.renderer.retry(data)
         elif kind == "usage":
-            self._clear_preview()
+            if data.get("reply_pending"):
+                self.renderer.stream_chars = 0
+            else:
+                self._clear_preview()
             self.stats.update(data)
             self.renderer.retrying = None
             self.renderer.phase, self.renderer.heard = "thinking", True
@@ -1603,6 +1616,7 @@ class Terminal(ui.PasteBuffer):
             self.renderer.summary = clean(data["text"])
             self.renderer.settle()
         elif kind == "commentary":
+            self._clear_preview()
             self._message(data["text"])
         elif kind == "steered":
             self._message(data["text"], user=True, labels=data.get("labels", ()))

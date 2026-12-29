@@ -398,6 +398,9 @@ class Driver(WorkspaceTools):
         for event in batch["display"]:
             if event["kind"] == "usage":
                 event = {**self.display_stats(self.host.meta), **event, "turn": turn}
+                if self.tui and entry:
+                    # The accepted text follows separately, sometimes only at the next input boundary.
+                    event["reply_pending"] = True
             self.host.observe(**event)
         reply = batch["reply"]
         self.host.items.extend(reply["output"])

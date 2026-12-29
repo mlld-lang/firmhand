@@ -165,6 +165,8 @@ class ScreenLog:
 
     def __init__(self, on_change: Callable[[], None] = lambda: None) -> None:
         self.lines: list[str] = [""]
+        self.preview: Callable[[], list[str]] = lambda: []
+        self._preview_height = 0
         self.offset = 0                        # lines scrolled back from the newest
         self.page = 10
         self.top = 0                           # the log line at the pane's first row, as last drawn
@@ -227,17 +229,26 @@ class ScreenLog:
 
     def view(self, height: int) -> list[Fragments]:
         with self.lock:
-            lines = self.lines[:self._count()]
+            # Preview rows share the viewport, but not the searchable, selectable transcript. Count the
+            # change once per frame so replacing them with accepted lines keeps a scrolled reader in place.
+            count = self._count()
+            preview = self.preview()
+            if self.offset:
+                self.offset = max(0, self.offset + len(preview) - self._preview_height)
+            self._preview_height = len(preview)
+            total = count + len(preview)
             self.page, self.height = max(height - 2, 1), height
-            self.offset = min(self.offset, max(len(lines) - height, 0))
-            end = len(lines) - self.offset
+            self.offset = min(self.offset, max(total - height, 0))
+            end = total - self.offset
             self.top = max(end - height, 0)
-            shown = lines[self.top:end]
+            shown = self.lines[self.top:min(end, count)]
+            if end > count:
+                shown.extend(preview[max(0, self.top - count):end - count])
             sel, query, found = self._ordered(), self.query.lower(), self.found
         out = []
         for n, line in enumerate(shown, self.top):
             frags = self._parse(line)
-            if query:
+            if query and n < count:
                 text = "".join(t for _, t in frags).lower()
                 at = text.find(query)
                 while at >= 0:
@@ -246,7 +257,7 @@ class ScreenLog:
                     frags = highlight(frags, start, start + get_cwidth(query),
                                       " class:search.current" if current else " class:search")
                     at = text.find(query, at + len(query))
-            if sel and sel[0][0] <= n <= sel[1][0]:
+            if sel and sel[0][0] <= n <= sel[1][0] and n < count:
                 lo, hi = self._bounds(n)
                 frags = highlight(frags, max(sel[0][1] if n == sel[0][0] else 0, lo),
                                   min(sel[1][1] if n == sel[1][0] else 10**6, hi))
@@ -262,7 +273,7 @@ class ScreenLog:
         """Scroll so that log line *line* is on the pane's row *row* (as far as the log goes)."""
         with self.lock:
             height = self.height or 20
-            self.offset = max(0, self._count() - (line - row) - height)
+            self.offset = max(0, self._count() + self._preview_height - (line - row) - height)
         self.on_change()
 
     def bottom(self) -> None:
@@ -361,6 +372,9 @@ class ScreenLog:
 
     def press(self, row: int, col: int) -> None:
         with self.lock:
+            if self._preview_height and self.top + row >= self._count():
+                self.sel = None
+                return
             at = (self.top + row, col)
             last, self._pressed = self._pressed, (time.time(), at)
             self.sel, self.word = (at, at), False
@@ -454,7 +468,8 @@ class LogConsole:
         self.console.width = console.width
         self.blocks: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.starts: list[int] = []
-        self.lock = threading.RLock()
+        # A frame must see either a preview or its replacement, never both.
+        self.lock = log.lock
         original = console.print
 
         def print_(*objects: Any, **kwargs: Any) -> None:
@@ -507,6 +522,9 @@ class LogConsole:
             anchor = None
             if self.log.offset and not force and self.starts:
                 top = self.log.top
+                if top >= self.log._count():  # Reading the live reply, not the last saved print.
+                    self.redraw_from(0, preserve_view=True)
+                    return
                 n = max((i for i, start in enumerate(self.starts) if start <= top), default=0)
                 anchor = (n, top - self.starts[n])
             self.redraw_from(0)

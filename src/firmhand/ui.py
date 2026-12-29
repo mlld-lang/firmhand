@@ -800,18 +800,22 @@ class Renderer:
         text, self.md, self.fence = "\n".join(self.md), [], False
         self.reply(text)
 
-    def reply(self, text: str, mark_style: str = "") -> None:
+    def reply_block(self, text: str, mark_style: str = "") -> Deferred:
+        """Build the same block for a preview and a committed reply, without advancing the thread."""
         rest = Text(PIPE + "  ", style="rule")
+        mark = rest if self.in_reply else Text(BRANCH, style="rule")
+        if not self.in_reply and mark_style:
+            mark.append("✓ ", style=mark_style)
+        return Deferred(lambda: gutter(self.c, mark, Md(text, self.syntax), rest))
+
+    def reply(self, text: str, mark_style: str = "") -> None:
+        block = self.reply_block(text, mark_style)
         if self.in_reply:
             self.c.print(Text(PIPE, style="rule"))
-            mark = rest
         else:
             self.gap("reply")
             self.in_reply = True
-            mark = Text(BRANCH, style="rule")
-            if mark_style:
-                mark.append("✓ ", style=mark_style)
-        self.c.print(Deferred(lambda: gutter(self.c, mark, Md(text, self.syntax), rest)), no_wrap=True, crop=False)
+        self.c.print(block, no_wrap=True, crop=False)
         self.last_kind = "reply"
 
     def write(self, text: str, kind: str) -> None:

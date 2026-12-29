@@ -80,7 +80,7 @@ def test_tui_rendered_rows_and_cursor_survive_busy_resize(launch):
 
         stream("Check")
         stream("ing work")
-        assert "Checking work" in "".join(frame("Checking work"))
+        assert " ├─ Checking work" in frame("Checking work")
         assert not client.replies
         client.event("usage", {"turn": 1})
         client.event("commentary", {"text": "Checking work"})
@@ -117,7 +117,7 @@ def test_tui_rendered_rows_and_cursor_survive_busy_resize(launch):
         assert "Check files" not in "".join(text for _, text in client.activity())
 
         stream("**All done.**")
-        frame("All done.")
+        assert " ├─ All done." in frame("All done.")
         client.messages.put(None)
         client.prompt("**All done.**")
         out.columns = 100
@@ -127,6 +127,51 @@ def test_tui_rendered_rows_and_cursor_survive_busy_resize(launch):
         assert any("├─ All done." in row for row in rows)
         assert "".join(rows).count("All done.") == 1 and client.replies == ["Checking work", "**All done.**"]
         assert sum("Check files" in row for row in rows) == 1
+
+
+def test_live_markdown_scrolls_with_transcript_and_settles_in_place(launch):
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from firmhand.host.terminal import Terminal
+
+    with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+        client = Terminal(list, provider="ChatGPT")
+        client._message("Show me the steps", user=True)
+        log = client.log
+        mark = log.mark()
+
+        def stream(text):
+            client.event("stream", {"event": "response.output_text.delta", "data": {"delta": text}})
+
+        body = "\n".join(f"- **Step {i}**" for i in range(24))
+        stream(body)
+        rows = log.view(16)
+        assert ["".join(t for _, t in row) for row in rows] == [f" │  - Step {i}" for i in range(8, 24)]
+        assert log.mark() == mark and not client.replies
+        log.press(0, 0)
+        log.drag(2, 12)
+        assert not log.selected()
+        log.scroll(5)
+        reading = log.view(16)
+        client.scrollback.reflow(65)
+        assert log.view(16)[:-1] == reading[:-1]
+        tail = "\n- Step 24 with `code` and text that wraps on a narrow screen"
+        stream(tail)
+        assert log.view(16)[:-1] == reading[:-1]
+        client.event("usage", {"turn": 1, "reply_pending": True})
+        assert log.view(16)[:-1] == reading[:-1] and not client.replies
+        client.event("commentary", {"text": body + tail})
+        assert log.view(16)[:-1] == reading[:-1]
+        assert not client.provisional and client.replies == [body + tail]
+
+        log.bottom()
+        client._message("Repeat", user=True)
+        stream(body + tail)
+        client.scrollback.reflow(40)
+        preview = log.view(30)
+        client.event("commentary", {"text": body + tail})
+        assert log.view(30) == preview  # Includes the branch, gutter colour, Markdown styles and wrapping.
 
 
 def test_response_progress_is_provisional(launch):

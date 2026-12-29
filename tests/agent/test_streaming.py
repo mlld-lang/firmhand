@@ -112,6 +112,8 @@ def test_tui_previews_before_completion_without_committing_deltas(launch, monkey
     class Screen(terminal.Terminal):
         def prompt(self, answer=None):
             if self.busy or screens:
+                if answer:
+                    assert self.provisional and not self.replies
                 self.messages.put(None)
             else:
                 screens.append(self)

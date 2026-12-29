@@ -312,8 +312,8 @@ The new connection uses its own model defaults unless overridden. A saved sessio
   for trailing usage. Messages assembles signed thinking, text and tool input one block at a time. It requires
   a stop reason and `message_stop` before dispatch. All interactive hosts receive `display` events. Answer
   deltas appear immediately, before a possible late refusal. Tool arguments and signatures never appear in
-  these events. The TUI keeps its live preview separate from scrollback and replaces it with the accepted
-  Markdown. Retry, cancellation and refusal clear the preview. `stream_idle_timeout_ms` defaults to
+  these events. The TUI renders live Markdown inline with the transcript, but only accepted text enters
+  scrollback, search and copy. Retry, cancellation and refusal clear the preview. `stream_idle_timeout_ms` defaults to
   300000. The 5 MiB response cap still applies. `stream: false` reads a buffered reply from the same HTTP
   handle. A failed open never falls through to another transport.
 - `response.mld` plans the batch for every provider, including empty retries, commentary, final replies and journal
