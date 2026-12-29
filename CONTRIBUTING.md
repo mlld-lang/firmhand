@@ -36,7 +36,8 @@ comment on the issue and ask a maintainer to do it.
    what changed and why, branch/PR, verification so far, blockers and the next step. Resume from that issue.
 3. **In review.** Link the PR and record verification commands, results and any remaining gaps. Use `Closes #123`
    only on a PR that completes the issue when merged into `main`. Use `Refs #123` for partial work and stacked PRs
-   targeting another branch. Keep draft work In progress.
+   targeting another branch. For dependent PRs, [verify the GitHub stack](#stacking-pull-requests) and record its
+   number and bottom-up PR order on each issue first. Keep draft work In progress.
 4. **Done.** After merge to `main`, check acceptance criteria, issue closure and board status. Update dependents.
    If work is dropped, close as not planned with a reason. Close a milestone only after checking its exit criteria.
 
@@ -82,13 +83,25 @@ implementation. Check what the previous phase actually delivered, including open
 ## Stacking pull requests
 
 For dependent changes, keep each PR independently reviewable. Branch B from A and target A in B's PR. Branch C
-from B and target B. Independent changes target `main`. Keep the stack small (two or three open PRs).
+from B and target B. Independent changes target `main`.
 
 ```text
-PR A: feature/101-base   → main
-PR B: feature/102-child  → feature/101-base
-PR C: feature/103-tests  → feature/102-child
+PR A (#41): feature/101-base   → main
+PR B (#42): feature/102-child  → feature/101-base
+PR C (#43): feature/103-tests  → feature/102-child
 ```
+
+**Use GitHub’s native stacked pull requests.** Branch bases and cross-links alone do not register a stack.
+With a recent GitHub CLI, link existing PRs by **PR number**, bottom to top (A, B, C):
+
+```sh
+gh stack link 41 42 43
+```
+
+For branches managed with `gh stack`, `gh stack submit` can push and register the stack when authorized.
+Verify on GitHub that the stack targets `main` and lists the expected PRs in order. Check the stack view or
+query `PullRequest.stack` for its number, base and ordered entries. If linking or verification fails, keep the
+issues **In progress**, record the problem and ask a maintainer for help.
 
 - Link the parent and child PRs and state the landing order in each description. Review the diff against the
   immediate parent. Keep changes to a lower layer in its own PR. Run tests at each layer.
@@ -128,7 +141,8 @@ Both suites must pass before merging code changes. In addition:
   `tests/`.
 - `src/firmhand/runtime/` uses only the standard library and must import on Python 3.9.
 - Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
-- Keep a pull request to one change, and keep open pull requests to 2-3 at a time so reviews stay thorough.
+- Keep a change, its tests and its documentation together. Split work where reviewers can evaluate a distinct
+  outcome on its own, not to meet a target number of open PRs or stack layers.
 - For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
   terminal snippet, or short recording in the pull request description.
 
