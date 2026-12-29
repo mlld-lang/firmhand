@@ -20,14 +20,17 @@ Firmhand has one design rule: **minimal for the model, complete for the human.**
 ## Tracking work
 
 The **issue** is the durable record. The [project board](https://github.com/orgs/mlld-lang/projects/1) shows
-status, milestones group issues, and PRs carry the review. Track the issue, not a second card for its PR. If you
-can't assign yourself or edit the project, comment on the issue and ask a maintainer to update the board.
+status, milestones group issues, and PRs carry the review. Track the issue, not a second card for its PR.
+
+Every issue **In progress** or **In review** must have a GitHub assignee. Coordinate with the current owner before
+taking over an assigned issue. Reassign it when ownership changes. If you can't assign yourself or edit the project,
+comment on the issue and ask a maintainer to do it.
 
 1. **Backlog → Ready.** Add the issue to Firmhand. Give it a testable outcome and link dependencies. For
    [native work](docs/native-application-roadmap.md), add `native-application` and the phase milestone when scheduled.
    Move to Ready when someone can start. Use the `blocked` label separately: name the blocker and what will unblock
    it on the issue. Remove the label when resolved.
-2. **In progress.** Check for another owner, claim the issue, and branch from current `main` (or the parent below).
+2. **In progress.** Assign yourself before changing the status. Branch from current `main` (or the parent below).
    Include the issue number in the branch and commits, e.g. `fix/123-session-lock` and `Release the lock (#123)`.
    Post updates at meaningful checkpoints, not per command. Before handing off or shortening working context, record
    what changed and why, branch/PR, verification so far, blockers and the next step. Resume from that issue.

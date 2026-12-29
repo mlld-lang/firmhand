@@ -7,10 +7,13 @@ do the same.
 
 - Start or resume by reading this file, the GitHub issue and its latest comments, and any linked PRs. Check the
   branch and working tree. For native work, also read the [roadmap](docs/native-application-roadmap.md) and milestone.
-- Before editing, find or open an issue with acceptance criteria, claim it and set it to **In progress** on the
-  [Firmhand board](https://github.com/orgs/mlld-lang/projects/1). Follow [the workflow](CONTRIBUTING.md#tracking-work),
-  including for small fixes and docs. Never post security reports or private data publicly. If access or permission
-  is missing, tell the user what needs updating; don't silently skip tracking or claim an update succeeded.
+- Every issue **In progress** or **In review** must have a GitHub assignee. Coordinate with the current owner
+  before taking over an assigned issue. Reassign it when ownership changes.
+- Before editing, find or open an issue with acceptance criteria, assign it to the person responsible and set it
+  to **In progress** on the [Firmhand board](https://github.com/orgs/mlld-lang/projects/1).
+  Follow [the workflow](CONTRIBUTING.md#tracking-work), including for small fixes and docs.
+  Never post security reports or private data publicly. If access or permission is missing, tell the user what
+  needs updating; don't silently skip tracking or claim an update succeeded.
 - Use an issue-numbered feature branch, reference the issue in commits and open a linked PR when authorized.
   For dependent work, [stack PRs](CONTRIBUTING.md#stacking-pull-requests) against their immediate parent, not `main`.
 - On the issue, record meaningful checkpoints, decisions, blockers and verification. Before a substantial context
