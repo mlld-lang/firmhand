@@ -5,7 +5,8 @@ const crypto = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 const yaml = require("js-yaml");
 const semver = require("semver");
-const REPO = "microsoft/Firmhand";
+const { owner, repo } = require("../package.json").build.publish[0];
+const REPO = `${owner}/${repo}`;
 
 function settings(version, channel, macSigned) {
   if (semver.valid(version) !== version || !["preview", "stable"].includes(channel)

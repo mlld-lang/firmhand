@@ -57,7 +57,7 @@ Check the destination before authorizing an account or provider change. For a te
 - **MCP:** review servers in your configuration and those supplied by ACP clients. Local servers can run code
   as you. Remote servers receive the arguments sent to them. Results can become part of the conversation.
 - **Other network requests:** browser and desktop clients can send public link hostnames to Google's favicon
-  service. `firmhand models --sync` contacts the configured catalog. Packaged desktop builds can check GitHub
+  service. `firmhand models --sync` contacts the configured catalog. Published desktop builds can check GitHub
   for updates.
 
 Do not report vulnerabilities in public issues. See [SECURITY.md](../SECURITY.md).

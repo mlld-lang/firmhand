@@ -31,9 +31,11 @@ def test_desktop_service_recovery(script):
 
 def test_packaging_includes_cli_and_signed_release_configuration():
     data = json.loads((ROOT / "desktop" / "package.json").read_text())
-    assert data["build"]["extraResources"][0]["to"] == "firmhand"
-    # released under Microsoft's name: installed copies update in place only while this stays the same
-    assert data["build"]["appId"] == "com.microsoft.firmhand"
+    resources = {item["from"]: item["to"] for item in data["build"]["extraResources"]}
+    assert resources["runtime/firmhand"] == "firmhand"
+    assert resources["../LICENSE"] == "LICENSE.firmhand.txt"
+    assert resources["../THIRD_PARTY_NOTICES.md"] == "THIRD_PARTY_NOTICES.md"
+    assert data["build"]["appId"] == "io.github.mlld-lang.firmhand"
     assert data["build"]["mac"]["notarize"] and data["build"]["mac"]["hardenedRuntime"]
     assert data["build"]["mac"].get("identity") != "-"
     assert data["dependencies"]["electron-updater"]

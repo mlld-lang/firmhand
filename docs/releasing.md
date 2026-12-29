@@ -2,15 +2,12 @@
 
 ## Release blockers
 
-**Do not publish from this checkout as configured.** The workflows are inherited from Freehand. A successful
-build does not establish a Firmhand release channel. Before tagging or enabling publication:
+Publishing jobs require `mlld-lang/firmhand` and the full CI checks on the release commit. A successful local
+build does not establish a release channel. Before tagging or enabling publication:
 
-- Confirm ownership of the package name and configure PyPI trusted publishing. Review the author, homepage
-  and issue tracker in `pyproject.toml`.
-- Align the desktop application identity, maintainer, homepage, installer, updater and publishing destination.
-  `desktop/main.js` and `desktop/updates.js` refer to `microsoft/FreeHand`, while `desktop/package.json` and
-  `desktop/scripts/release-updates.js` target `microsoft/Firmhand`. Neither is this repository. Update the
-  corresponding test expectations when changing those targets.
+- Confirm repository ownership, package name availability and PyPI trusted publishing settings.
+- Check the desktop package homepage and publishing destination agree. Only the canonical repository's
+  `publish=true` builds enable update checks. Test a signed upgrade before advertising automatic updates.
 - Verify the separate [mlld installation](../README.md#running) on each target platform. The wheel and frozen
   CLI include the agent project, not the mlld executable. A passing `--version` check does not exercise mlld.
 

@@ -18,7 +18,6 @@ const DEVELOPMENT = !app.isPackaged || Boolean(require("./package.json").firmhan
 const SMOKE = process.env.FIRMHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
-const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
 let win = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false;
@@ -414,7 +413,7 @@ async function launchWithRecovery() {
     }
     if (answer.response === 2) await shell.openPath(process.env.FIRMHAND_HOME || path.join(os.homedir(), ".firmhand"));
     if (answer.response === 3) await dialog.showMessageBox({ type: "info", message: "Development installation",
-      detail: "Released builds include the CLI. For a source checkout, install it with:\n\n" + INSTALL });
+      detail: "Packaged builds include the CLI. Run sh install.sh from the root of a trusted Firmhand checkout." });
   }
 }
 ipcMain.handle("file-thumbnail", async (event, file) => {
@@ -451,8 +450,9 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 let installedUpdates = null;
 async function checkUpdates() {
   if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
+  const metadata = require("./package.json");
+  if (metadata.firmhandUpdatesEnabled !== true) return { message: "Updates are disabled for this build." };
   if (!installedUpdates) {
-    const metadata = require("./package.json");
     let packageType = process.env.APPIMAGE ? "AppImage" : "";
     if (process.platform === "linux" && !packageType) {
       try { packageType = fs.readFileSync(path.join(process.resourcesPath, "package-type"), "utf8").trim(); }

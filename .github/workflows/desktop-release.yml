@@ -33,6 +33,7 @@ jobs:
         os: [macos-15, macos-15-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     env:
+      UPDATES_ENABLED: ${{ inputs.publish && github.repository == 'mlld-lang/firmhand' }}
       RELEASE_CHANNEL: ${{ inputs.channel }}
       MAC_SIGNED: ${{ !inputs.allow_unsigned }}
     steps:
@@ -112,6 +113,7 @@ jobs:
             extra="--config.forceCodeSigning=true"
           fi
           npx electron-builder --publish never $extra \
+            --config.extraMetadata.firmhandUpdatesEnabled="$UPDATES_ENABLED" \
             --config.extraMetadata.firmhandUpdateChannel="$RELEASE_CHANNEL" \
             --config.extraMetadata.firmhandMacSigned="$MAC_SIGNED"
       - name: Verify signed macOS application
@@ -146,6 +148,8 @@ jobs:
       RELEASE_CHANNEL: ${{ inputs.channel }}
       MAC_SIGNED: ${{ !inputs.allow_unsigned }}
     steps:
+      - name: Check publishing repository
+        run: test "$GITHUB_REPOSITORY" = mlld-lang/firmhand
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

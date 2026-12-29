@@ -7,8 +7,8 @@ and credentials live in the same Firmhand home as the terminal.
 **Install [mlld separately](../README.md#running)**, even for packaged builds. Make sure the background service
 can find it on `PATH` or set `FIRMHAND_MLLD_BIN` to its absolute path in the service environment.
 
-**Use a trusted source checkout.** The inherited installer and updater still refer to Microsoft projects.
-Do not use them to install or update this fork. See the [release blockers](../docs/releasing.md#release-blockers).
+**Use a trusted source checkout.** Local and artifact-only builds do not check for updates. Only builds for
+publication from `mlld-lang/firmhand` enable the updater. See the [release checklist](../docs/releasing.md).
 
 The server outlives the app: quitting the app, or closing its window, leaves running turns running, and opening it
 again shows them where they are. It is found through `~/.firmhand/web.json` (address and token, readable by your
@@ -159,12 +159,12 @@ builds succeed. The publishing job checks file hashes/sizes, combines both macOS
 keeps AppImage, deb and RPM entries in `latest-linux.yml`, and uploads installers, ZIPs, blockmaps, metadata and desktop
 checksums together. It refuses to overwrite an existing release or a tag on another commit. Review the draft, keep its
 prerelease flag consistent with `channel`, and test it before publishing. See [releasing](../docs/releasing.md).
-This describes the workflow design. The current publishing target is not this fork.
+The publisher takes its destination from `build.publish` in `package.json`. The updater uses the package
+homepage. Both must point to `mlld-lang/firmhand`.
 
 ### Checking and installing updates
 
-After configuring a Firmhand feed, verify **Settings → Help → Check for updates**. Packaged builds can also
-check shortly after startup; development windows do not check. Expected behavior:
+On a published build, verify **Settings → Help → Check for updates** and the startup check. Expected behavior:
 
 - Signed Mac applications use the ZIP for Apple Silicon or Intel (including Apple Silicon running under Rosetta).
   The current app and the target must be marked signed. Native macOS validation is completed **before** the local

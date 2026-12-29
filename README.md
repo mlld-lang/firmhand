@@ -77,6 +77,16 @@ projects, policy tapes under `.llm/tapes/firmhand/` can also contain commands an
 - [Security guide](docs/security.md) — browser access, local files and MCP servers.
 - [Native application](docs/native-application.md) and [plugins](docs/plugins.md) — design proposals, not current APIs.
 
+## Acknowledgments
+
+Firmhand began as a fork of [Freehand](https://github.com/microsoft/FreeHand), developed by Microsoft.
+Freehand's design gave us the starting point for Firmhand: a minimal harness, a single tool and a model that
+manages its own context. We're grateful to the Freehand authors and contributors for sharing their work under
+the MIT license.
+
+Firmhand is independently maintained and is not affiliated with or endorsed by Microsoft.
+
 ## License
 
-[MIT](LICENSE), like Freehand. The copyright notice in the license is Microsoft's.
+[MIT](LICENSE). The license preserves Microsoft's original copyright notice and credits Firmhand contributors
+for their changes.

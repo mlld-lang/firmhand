@@ -10,5 +10,4 @@ For help and questions about using this project, open an issue with the question
 
 Security problems are not reported in issues: see [SECURITY.md](SECURITY.md).
 
-Firmhand is an independent fork. Please use [this repository's issue tracker](https://github.com/nlf/firmhand/issues)
-for Firmhand questions rather than contacting Microsoft support.
+Use [Firmhand's issue tracker](https://github.com/mlld-lang/firmhand/issues) for questions about this fork.

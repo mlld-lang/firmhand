@@ -81,3 +81,6 @@ def test_readme_identifies_the_fork_without_claiming_upstream_benchmarks():
     assert "https://github.com/mlld-lang/mlld" in readme
     assert "https://github.com/microsoft/FreeHand" in readme
     assert "docs/assets/readme-header-benchmarks.png" not in readme
+    license_text = (ROOT / "LICENSE").read_text()
+    assert "Copyright (c) Microsoft Corporation." in license_text
+    assert "Firmhand contributors" in license_text

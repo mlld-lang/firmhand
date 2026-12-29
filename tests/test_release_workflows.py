@@ -218,6 +218,13 @@ def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload()
     assert "RELEASE_COMMIT: ${{ github.sha }}" in publishing
 
 
+@pytest.mark.parametrize("workflow,name", [("release.yml", "pypi"), ("desktop-release.yml", "publish")])
+def test_only_the_canonical_repository_can_publish(workflow, name):
+    source = job((WORKFLOWS / workflow).read_text(), name)
+    gate = 'test "$GITHUB_REPOSITORY" = mlld-lang/firmhand'
+    assert source.index(gate) < source.index("actions/checkout@")
+
+
 def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
     source = (ROOT / "desktop/main.js").read_text()
     assert 'metadata.firmhandUpdateChannel' in source
@@ -226,6 +233,11 @@ def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
     assert '"package-type"' in source and 'process.env.APPIMAGE' in source
     package = json.loads((ROOT / "desktop/package.json").read_text())
     assert package["firmhandUpdateChannel"] == "preview"
+    assert package["firmhandUpdatesEnabled"] is False
+    assert source.index("metadata.firmhandUpdatesEnabled !== true") < source.index("installedUpdates = createUpdates")
+    package_job = job((WORKFLOWS / "desktop-release.yml").read_text(), "package")
+    assert "inputs.publish && github.repository == 'mlld-lang/firmhand'" in package_job
+    assert 'extraMetadata.firmhandUpdatesEnabled="$UPDATES_ENABLED"' in package_job
     assert package["firmhandMacSigned"] is False
     assert package["build"]["publish"][0]["channel"] == "latest"
 
@@ -233,10 +245,10 @@ def test_desktop_checks_use_persisted_channel_and_rosetta_architecture():
 def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_formats():
     package = json.loads((ROOT / "desktop" / "package.json").read_text())
     assert package["build"]["linux"]["target"] == ["AppImage", "deb", "rpm"]
-    assert package["homepage"] == "https://github.com/microsoft/FreeHand"
-    assert package["build"]["linux"]["maintainer"] == "Microsoft Corporation"
+    assert package["homepage"] == "https://github.com/mlld-lang/firmhand"
+    assert package["build"]["linux"]["maintainer"] == package["author"] == "Firmhand contributors"
     assert package["build"]["publish"] == [{
-        "provider": "github", "owner": "microsoft", "repo": "Firmhand", "releaseType": "draft", "channel": "latest",
+        "provider": "github", "owner": "mlld-lang", "repo": "firmhand", "releaseType": "draft", "channel": "latest",
     }]
 
     source = (WORKFLOWS / "desktop-release.yml").read_text()
