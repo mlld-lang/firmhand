@@ -107,6 +107,20 @@ def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actio
     assert "if: runner.os == 'macOS' && !inputs.allow_unsigned" in desktop_release
 
 
+@pytest.mark.parametrize("workflow,name", [
+    ("desktop-release.yml", "package"), ("desktop-release.yml", "publish"),
+    ("release.yml", "pypi"), ("nightly-live.yml", "smoke"),
+])
+def test_jobs_with_publish_access_or_secrets_do_not_restore_shared_dependency_caches(workflow, name):
+    section = job((WORKFLOWS / workflow).read_text(), name)
+    if "actions/setup-node@" in section:
+        # An explicit cache input takes precedence over disabling automatic npm caching.
+        assert "package-manager-cache: false" in section
+        assert not any(line.strip().startswith("cache:") for line in section.splitlines())
+    if "astral-sh/setup-uv@" in section:
+        assert "enable-cache: false" in section
+
+
 def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_credentials():
     source = (WORKFLOWS / "desktop-release.yml").read_text()
     package = job(source, "package")
