@@ -8,22 +8,19 @@ This integration uses the SDK's single-turn and history-import APIs. They are ex
 
 ## Install and sign in
 
-The optional adapter requires **Python 3.11 or newer**. The normal Firmhand runtime remains standard-library-only
-and Python 3.9-compatible; the SDK runs in a separate process.
-
-From this checkout:
+The adapter requires **Python 3.11 or newer** and [mlld](../README.md#running). The optional SDK runs in a separate
+process. From a trusted checkout, include the `copilot` extra when running Firmhand:
 
 ```bash
-uv sync --extra dev --extra copilot
-uv run firmhand login copilot --default
-uv run firmhand models --provider copilot
-uv run firmhand --provider copilot
+uv run --python 3.12 --extra copilot firmhand login copilot --default
+uv run --python 3.12 --extra copilot firmhand models --provider copilot
+uv run --python 3.12 --extra copilot firmhand --provider copilot
 ```
 
-For an installed release that includes this feature:
+Alternatively, install the CLI with the extra from the checkout root:
 
 ```bash
-uv tool install --python 3.12 'firmhand[copilot]'
+uv tool install --python 3.12 '.[copilot]'
 firmhand login copilot --default
 ```
 
@@ -71,7 +68,7 @@ contain both this version of Firmhand and the pinned Copilot SDK.
 
 ## What runs where
 
-Firmhand remains responsible for bash execution, the transcript, and advancing to the next model call. For each call:
+Firmhand runs mlld scripts, maintains the transcript and decides when to call the model again. For each call:
 
 1. The adapter opens an empty SDK session with Firmhand's existing system prompt and tool definitions.
 2. It imports the current transcript, including edits and previous tool results, without executing imported tools.
@@ -110,7 +107,7 @@ summarize long histories internally, and the same history can be summarized agai
 The normal tests are offline and do not call Copilot:
 
 ```bash
-uv run pytest -q tests/test_copilot.py tests/test_web_copilot.py
+uv run --extra dev pytest -q tests/test_copilot.py tests/test_web_copilot.py
 ```
 
 An additional test runs the real pinned SDK and native runtime against a local fake Chat Completions server. It
@@ -121,14 +118,14 @@ directory:
 
 ```bash
 FIRMHAND_TEST_COPILOT_RUNTIME=/path/to/copilot-sdk/cli/1.0.119 \
-  uv run --extra copilot pytest -q tests/test_copilot_sdk_contract.py
+  uv run --extra dev --extra copilot pytest -q tests/test_copilot_sdk_contract.py
 ```
 
 The same file checks, without the runtime, that the pinned SDK still has the device-code sign-in API the adapter
 uses. That API is not part of the SDK's public interface, so run this file whenever the pin changes.
 
 This does not validate your subscription's access or complete a real OAuth sign-in. After authorizing your own
-account, `firmhand check --provider copilot --model MODEL_ID` is an explicit live check and consumes Copilot usage.
+account, `firmhand check --provider copilot` is an explicit live check and consumes Copilot usage.
 
 Official references: [SDK](https://github.com/github/copilot-sdk),
 [OAuth setup](https://docs.github.com/en/copilot/how-tos/copilot-sdk/setup/github-oauth),
