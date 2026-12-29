@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -35,8 +36,7 @@ def handoff(launch, tmp_path):
     return server, home / "sessions"
 
 
-def tool_events(session):
-    events = history_events(session)
+def tool_events(events):
     batch, = [e["payload"]["data"] for e in events if e["type"] == "firmhand.batch"]
     assert batch["ids"] == IDS
     return [e for e in events if e["type"] in ("tool_call", "tool_result", "tool_failed")]
@@ -45,7 +45,7 @@ def tool_events(session):
 def check_control(session, provider_input):
     assert Path("ledger.txt").read_text() == "initial\nentry\n"
     assert Path("third.txt").read_text() == "started\n"
-    events = tool_events(session)
+    events = tool_events(history_events(session))
     assert [(e["type"], e["payload"]["tool_use_id"]) for e in events] == [
         (kind, key) for key in IDS for kind in ("tool_call", "tool_result")
     ]
@@ -82,17 +82,22 @@ def test_terminal_control(handoff):
 
 
 @pytest.fixture
-def fray(agent_mlld, handoff, tmp_path):
+def host_env(tmp_path, agent_mlld):
+    return dict(HOME=str(tmp_path), FIRMHAND_MLLD_BIN=agent_mlld, TMPDIR=os.environ.get("TMPDIR", "/tmp"),
+                PATH=os.defpath)
+
+
+@pytest.fixture
+def fray(host_env, handoff, tmp_path):
     """Minimal Fray-side consumer: only the standalone launcher runs the agent."""
     launcher = driver.AGENT_DIR / "direct.sh"
     config = tmp_path / ".firmhand/config.json"
-    env = dict(HOME=str(tmp_path), FIRMHAND_MLLD_BIN=agent_mlld, TMPDIR=os.environ.get("TMPDIR", "/tmp"))
 
     def submit(task, resume=None):
         command = ["/bin/sh", launcher, "--config", config, "--task", task]
         if resume:
             command.extend(["--resume", resume])
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=45)
+        result = subprocess.run(command, env=host_env, capture_output=True, text=True, timeout=45)
         assert result.returncode == 0, result.stderr
         reply = json.loads(result.stdout)
         assert reply["status"] == "done"
@@ -101,11 +106,17 @@ def fray(agent_mlld, handoff, tmp_path):
     return submit
 
 
-def newer_decoy(fray, original, agent_mlld):
+def newer_decoy(fray, original, agent_mlld, *, pending=False):
     decoy = fray("Unrelated task.")
-    assert decoy != original
+    assert decoy != original.name
     ids = [row["id"] for row in driver.list_sessions(agent_mlld)]
-    assert ids[:2] == [decoy, original]
+    assert ids[0] == decoy
+    if pending:
+        # sessions.mld omits a session with no completed turn. Use the same activity clock as list_sessions.
+        meta = ".state/meta.json"
+        assert (original.parent / decoy / meta).stat().st_mtime_ns > (original / meta).stat().st_mtime_ns
+    else:
+        assert ids[1] == original.name
 
 
 def test_fray_control_and_exact_resume(handoff, fray, agent_mlld):
@@ -122,7 +133,7 @@ def test_fray_control_and_exact_resume(handoff, fray, agent_mlld):
     # Standalone can emit a blank separator when displaying a multi-line file.
     assert payloads[2] in (reference_outputs[2], "initial\n\nentry")
 
-    newer_decoy(fray, original, agent_mlld)
+    newer_decoy(fray, sessions / original, agent_mlld)
     assert fray("Continue.", resume=original) == original
     other, resumed = server.requests[4:]
     assert other["prompt_cache_key"] != first["prompt_cache_key"]
@@ -130,3 +141,55 @@ def test_fray_control_and_exact_resume(handoff, fray, agent_mlld):
     assert resumed["input"][:len(following["input"])] == following["input"]
     assert "Checked." in str(resumed["input"]) and "Other session." not in str(resumed["input"])
     assert check_control(sessions / original, resumed["input"]) == (calls, payloads)
+
+
+def test_lost_append_reply(handoff, fray, agent_mlld, host_env):
+    server, sessions = handoff
+    # Stop before the writer records slot two. The real workspace child has already returned;
+    # SystemExit unwinds the launcher's cleanup without asking the agent to handle an interrupt.
+    writer = r"""
+import signal
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from firmhand.host import driver
+
+driver.AGENT_DIR = Path(sys.argv[2])
+record = driver.History.result
+
+def stop(self, key, plan):
+    if key == sys.argv[3]:
+        assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
+        raise SystemExit(73)
+    return record(self, key, plan)
+
+def timeout(*_):
+    raise SystemExit("Writer did not reach the append boundary")
+
+driver.History.result = stop
+signal.signal(signal.SIGALRM, timeout)
+signal.alarm(35)
+sys.exit(driver.main(["-p", sys.argv[4]]))
+"""
+    command = [sys.executable, "-I", "-c", writer, Path(driver.__file__).parents[2], driver.AGENT_DIR, IDS[1], TASK]
+    result = subprocess.run(command, env=host_env, capture_output=True, text=True, timeout=45)
+    assert result.returncode == 73, result.stderr
+    original, = sessions.iterdir()
+    assert f"Session: {original.name}" in result.stderr
+    first, = server.requests
+    assert first["prompt_cache_key"] == fakes.meta(original)["session_id"]
+    tape = history_events(original)
+    events = tool_events(tape)
+    assert [(e["type"], e["payload"]["tool_use_id"]) for e in events] == [
+        ("tool_call", IDS[0]), ("tool_result", IDS[0]), ("tool_call", IDS[1]),
+    ]
+    assert events[1]["payload"]["raw_value"]["data"].startswith("initial\n[exit 0,")
+    assert not any(e["type"] == "firmhand.context" for e in tape)
+
+    server.script[1] = [fakes.say("Other session.")]
+    newer_decoy(fray, original, agent_mlld, pending=True)
+    assert len(server.requests) == 2
+    assert server.requests[1]["prompt_cache_key"] != first["prompt_cache_key"]
+    assert history_events(original) == tape
+    assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
+    assert not Path("third.txt").exists()
