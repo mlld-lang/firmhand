@@ -1091,6 +1091,36 @@ def test_a_refused_post_closes_its_connection_so_the_next_request_is_not_read_fr
     assert resp.status == 200 and json.loads(resp.read())["pid"]
 
 
+def test_local_shell_output_is_not_replaced_by_an_external_refresh(client, monkeypatch):
+    c = client.hub.controller(session.create(client.hub.cwd, interactive=True).name)
+    waiting, checked = threading.Event(), threading.Event()
+    lock = c.lock
+
+    class ObservedLock:
+        depth = 0
+
+        def __enter__(self):
+            if threading.current_thread().name == "firmhand-watch":
+                waiting.set()
+            lock.acquire()
+            self.depth += 1
+
+        def __exit__(self, *exc):
+            self.depth -= 1
+            if not self.depth and threading.current_thread().name == "firmhand-watch":
+                checked.set()
+            lock.release()
+
+    # A poll sees the shared command on disk while shell() is still accounting for its own write.
+    with lock:
+        monkeypatch.setattr(c, "lock", ObservedLock())
+        c.agent.add_user_context("I ran this command myself:\n$ sleep 30\n[stopped]\n[exit -15]")
+        assert waiting.wait(5)
+        c.mine()
+    assert checked.wait(5)
+    assert not any(e["type"] == "external" for e in c.buffer)
+
+
 @pytest.mark.parametrize("resistant", [False, True], ids=["startup", "child-ignores-term"])
 def test_the_persons_own_command_is_stopped_by_an_interrupt(tmp_path, resistant):
     from firmhand import server as srv_mod

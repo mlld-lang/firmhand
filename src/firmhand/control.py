@@ -454,15 +454,18 @@ class Controller:
             time.sleep(WATCH_EVERY_S)
             if self.busy:
                 continue
-            size = self._journal_size()
-            if size == self.journal_size and not self.elsewhere:
-                continue
-            was = self.elsewhere
-            now = self.locked_elsewhere()
-            if size == self.journal_size and now == was:
+            if not self.elsewhere and self._journal_size() == self.journal_size:
                 continue
             with self.lock:
                 if self.busy or self.closed:
+                    continue
+                # A local shell can append before mine() accounts for it. Don't replay over its live result.
+                size = self._journal_size()
+                was = self.elsewhere
+                if size == self.journal_size and not was:
+                    continue
+                now = self.locked_elsewhere()
+                if size == self.journal_size and now == was:
                     continue
                 try:
                     shown = history(self.dir)
