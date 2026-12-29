@@ -111,15 +111,29 @@ def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
         h = make_session(tmp_path, srv.url)
         agent = load_runtime(h).Agent(h)
         agent.start()
-        threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
-        with pytest.raises(KeyboardInterrupt):
-            agent.submit("sleep")
+        # Deliver a real SIGINT only once the workspace command is running, never during interpreter startup.
+        pid_file = tmp_path / "work" / "pid"
+        finished = threading.Event()
+
+        def interrupt():
+            while not finished.wait(0.02):
+                if pid_file.exists() and pid_file.read_text().strip():
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+
+        watcher = threading.Thread(target=interrupt)
+        watcher.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                agent.submit("sleep")
+        finally:
+            finished.set()
+            watcher.join()
+        pid = int(pid_file.read_text())
+        time.sleep(0.2)
+        assert subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode == 1
     finally:
         srv.close()
-    pid = int((tmp_path / "work" / "pid").read_text())
-    time.sleep(0.2)
-    alive = subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode == 0
-    assert not alive
 
 
 def test_reasoning_items_rejected_after_a_model_switch_are_dropped(tmp_path):

@@ -1091,18 +1091,23 @@ def test_a_refused_post_closes_its_connection_so_the_next_request_is_not_read_fr
     assert resp.status == 200 and json.loads(resp.read())["pid"]
 
 
-def test_the_persons_own_command_is_stopped_by_an_interrupt(tmp_path):
+@pytest.mark.parametrize("resistant", [False, True], ids=["startup", "child-ignores-term"])
+def test_the_persons_own_command_is_stopped_by_an_interrupt(tmp_path, resistant):
     from firmhand import server as srv_mod
     hub = srv_mod.Hub(tmp_path)
     c = hub.controller(session.create(tmp_path, interactive=True).name)
     done = {}
-    worker = threading.Thread(target=lambda: done.update(c.shell("sleep 30; echo never", share=False)))
-    t0 = time.time()
+    command = "(trap '' TERM; touch ready; exec sleep 30)" if resistant else "sleep 30"
+    worker = threading.Thread(target=lambda: done.update(c.shell(command + "; echo never", share=False)))
     worker.start()
     wait_until(lambda: c.shell_proc, what="the command")
+    if resistant:
+        wait_until(lambda: (tmp_path / "ready").exists(), what="the child to ignore TERM")
+    start = time.monotonic()
     c.interrupt()
     worker.join(10)
-    assert time.time() - t0 < 8 and done["output"].endswith("[stopped]") and "never" not in done["output"]
+    assert not worker.is_alive() and time.monotonic() - start < 8
+    assert done["output"].endswith("[stopped]") and "never" not in done["output"]
 
 
 def test_two_folders_of_one_name_are_told_apart_by_the_folder_above(tmp_path, client):
