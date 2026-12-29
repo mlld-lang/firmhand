@@ -3,6 +3,25 @@
 Firmhand itself loads this file into the first message of a session started here. Other agents that read `AGENTS.md`
 do the same.
 
+## Track all development
+
+- Start or resume by reading this file, the GitHub issue and its latest comments, and any linked PRs. Check the
+  branch and working tree. For native work, also read the [roadmap](docs/native-application-roadmap.md) and milestone.
+- Every issue **In progress** or **In review** must have a GitHub assignee. Coordinate with the current owner
+  before taking over an assigned issue. Reassign it when ownership changes.
+- Before editing, find or open an issue with acceptance criteria, assign it to the person responsible and set it
+  to **In progress** on the [Firmhand board](https://github.com/orgs/mlld-lang/projects/1).
+  Follow [the workflow](CONTRIBUTING.md#tracking-work), including for small fixes and docs.
+  Never post security reports or private data publicly. If access or permission is missing, tell the user what
+  needs updating; don't silently skip tracking or claim an update succeeded.
+- Use an issue-numbered feature branch, reference the issue in commits and open a linked PR when authorized.
+  For dependent work, [stack PRs](CONTRIBUTING.md#stacking-pull-requests) against their immediate parent, not `main`.
+- On the issue, record meaningful checkpoints, decisions, blockers and verification. Before a substantial context
+  edit or handoff, leave the branch/PR, current state, tests and next step there. Preserve these instructions and
+  the issue number across edits; after a reset or handoff, reload them from the repo and GitHub, not chat memory.
+- Set **In review** when the PR is ready. After landing, verify closure and **Done**, and update dependent issues.
+  Do not close work just because local tests passed.
+
 ## Commands
 
 ```bash

@@ -1,7 +1,8 @@
 # Native Firmhand application
 
 **Design target, not the current API.** See the [agent guide](../agent/README.md) for what runs today and
-[plugin architecture](plugins.md) for how extensions participate.
+[plugin architecture](plugins.md) for how extensions participate. The [roadmap](native-application-roadmap.md)
+links the six phases to their milestones and acceptance criteria.
 
 A second host should be able to run and resume a project-aware session without importing the Firmhand Python
 application or reimplementing the agent. The first test pairs the terminal host with a minimal Fray host.

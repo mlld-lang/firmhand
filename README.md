@@ -76,6 +76,7 @@ projects, policy tapes under `.llm/tapes/firmhand/` can also contain commands an
   Use `firmhand -p` instead if the working directory or an ancestor contains `mlld-config.json`.
 - [Security guide](docs/security.md) — browser access, local files and MCP servers.
 - [Native application](docs/native-application.md) and [plugins](docs/plugins.md) — design proposals, not current APIs.
+- [Native roadmap](docs/native-application-roadmap.md) and [board](https://github.com/orgs/mlld-lang/projects/1).
 
 ## Acknowledgments
 
