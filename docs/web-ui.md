@@ -97,15 +97,15 @@ launcher may use a different `PATH` from your terminal.
 - While the model works, its Working line stays at the foot of the turn and what it says comes in above it, the
   words at an even pace; when the turn ends, that folds into the line, which heads the turn as Worked for…, and
   the answer glides into place under it.
-- When **Settings → General → Progress updates** is enabled, bash requires a brief description, shown as the
-  running status instead of Working and in Activity. It does not depend on reasoning summaries; the command and
+- Each mlld call requires a brief description, even when **Settings → General → Progress updates** is off.
+  It appears in the running status and in Activity, independently of reasoning summaries. The script and
   output are still available by expanding the work. The latest description stays through subsequent model calls,
   until another description or the turn ends; turns without descriptions keep the usual fallback.
 - Web and desktop do not display intermediate reasoning summaries, either live or in historical work. Work uses
-  bash descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
+  script descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
   the terminal's `/thinking` setting remains independent.
-- Inside expanded work, each bash step uses its description as its title when available. Open the step to inspect
-  the complete original command and its output. Described steps start collapsed, including while running; failed
+- Inside expanded work, each mlld step uses its description as its title when available. Open the step to inspect
+  the script and its displayed output. Described steps start collapsed, including while running; failed
   steps still open automatically. Older steps without descriptions continue to show the command as their title.
 - Work does not show “Ran X commands” group headers or command totals after Working/Worked. Opening a turn
   goes directly to the readable steps; elapsed time remains visible.
@@ -151,13 +151,12 @@ launcher may use a different `PATH` from your terminal.
 
 ## Interaction checks
 
-Run the same UI gate as CI from the repository root:
+With [mlld on PATH](../README.md#running), run the browser suite from the repository root:
 
 ```bash
 FIRMHAND_UI_ARTIFACTS=/tmp/firmhand-ui/failures \
 FIRMHAND_UI_SCREENSHOTS=/tmp/firmhand-ui/screenshots \
-uv run pytest --require-browser -q \
-  tests/test_browser_harness.py tests/test_web_*.py tests/test_desktop_*.py
+uv run --extra dev pytest -q --suite=browser --require-browser
 ```
 
 Chrome/Chromium must be installed; `FIRMHAND_CHROME` can name its executable. `--require-browser` fails early if
@@ -185,7 +184,7 @@ cannot pass just because calling its JavaScript `.click()` would work. New menus
 contracts instead of only getting a test of their action handler. Slow requests use controlled promises,
 not timing guesses.
 
-The dedicated `ui` CI job installs a browser, runs these suites and uploads its report, light/dark review images,
+[CI](ci.md) runs three browser shards per OS on Linux and macOS. Each uploads its report, review images
 and failure screenshots with operation/focus metadata. Screenshots contain test fixtures only. Startup failures stop
 the job; they are not retried until green. State failures are captured before closing the test browser when possible.
 

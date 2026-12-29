@@ -41,7 +41,7 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 | Web preview | Connects to a local port you started in a terminal, with desktop/mobile widths and an open-in-browser link. Does not start servers automatically. |
 | Project migration | Copy or move files from a **No project** workspace into a project folder. The original conversation and context remain unchanged; the target project starts a fresh conversation. |
 | Storage and cleanup | Shows size, file count and owners (including empty chats, forks and Trash) for each workspace; only unreferenced directories can be removed. |
-| Desktop packaging | Self-contained CLI bundling, macOS signing/notarization config, explicit release workflow and `electron-updater`; see [desktop/README.md](../desktop/README.md). |
+| Desktop packaging | [Bundled Python CLI](../desktop/README.md); install mlld separately. |
 | Startup and recovery | Automatically reconnects to the local service while keeping sessions intact; offers retry, CLI selection, data-folder access and backup-before-reset for invalid config files. |
 | Drafts and preferences | Persisted in server-side SQLite rather than port-bound `localStorage` alone, saving draft text, completed attachments and UI preferences together. |
 | Service health | Shows process status, version, disk, Git, draft storage status, copyable diagnostics, draft export and desktop service restart. |
@@ -69,20 +69,18 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 
 ## Undo and rewind safety
 
-Completed turns record both start and end snapshots, in the browser, the desktop app and the terminal. Undo and
-code rewind take back only the lines those turns changed, newest turn first, as `git revert` would, and leave other
-files untouched:
+Browser and desktop sessions with snapshots enabled record the workspace at the start and end of each turn.
+The native terminal does not offer file undo. Undo and code rewind use the snapshots to reverse the changes
+from the selected turns, newest first:
 
 - If you (or anything else) changed a file after the agent did, in other places, those changes are kept: only the
   agent's own lines go back. The rewind preview marks such files "Keeps your changes".
 - If you changed the same lines the agent did, nothing is restored at first, and the preview marks the file
-  "Overwrites your changes". **Revert anyway** (the terminal asks "Overwrite those changes too?") then puts the
-  whole file back as it was. Your version is kept: **Put them back** in the browser, or the next `/undo` in the
-  terminal, restores it. Binary files, links, and a file the agent created and you then edited count as the same
-  lines.
+  "Overwrites your changes". **Revert anyway** restores the whole file. Use **Put them back** to recover your
+  version. Binary files, links and files the agent created and you later edited count as overlapping changes.
 - If another conversation overlapped in the same folder, one-click undo is refused because edits cannot be reliably
   attributed; use a worktree when working in parallel.
-- Older snapshots without an end boundary are also refused in the browser; the terminal restores them whole.
+- One-click undo also refuses older snapshots without an end boundary.
 
 Conversation-only rewind leaves files untouched. Directory snapshots cannot identify arbitrary external editors or
 provide filesystem-level transactions.
@@ -93,7 +91,8 @@ provide filesystem-level transactions.
   sequence numbers so stale unload requests cannot overwrite newer edits. Attachments persist once read, with a 96 MB
   total cap for drafts and state. Failed saves warn explicitly and allow exporting drafts from Service health. The
   desktop app also keeps a `0600` write-ahead copy and replays unacknowledged edits after a service restart.
-- **Integrated terminals:** terminals survive panel switches and window closes/reopens, and stop when the background
+- **Integrated terminals:** these are your own shells, separate from model scripts.
+  Terminals survive panel switches and window closes/reopens, and stop when the background
   service restarts (restarting the service is refused while a model turn is running). The built-in terminal renderer
   (`src/firmhand/web/terminal.js`) supports 16/256/true colour, text attributes, cursor movement, scroll regions,
   line/character insert and delete, alternate screen, bracketed paste, application cursor keys, wide CJK characters
