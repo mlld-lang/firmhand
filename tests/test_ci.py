@@ -269,6 +269,21 @@ def test_parallel_shard_runner_passes_all_shards_and_reports_failures(tmp_path):
     assert 'Shard 3/3 (exit 0)' in fail.stdout
 
 
+def test_parallel_shards_report_progress_before_any_worker_finishes(monkeypatch, capsys):
+    def timeout_once(running, *, timeout, return_when):
+        assert timeout == 30
+        monkeypatch.setitem(ci.run_parallel.__globals__, 'wait', ci.wait)
+        return set(), set(running)
+
+    monkeypatch.setitem(ci.run_parallel.__globals__, 'wait', timeout_once)
+    assert ci.run_parallel(2, [sys.executable, '-c', 'print("worker output")']) == 0
+    output = capsys.readouterr().out
+    assert output.startswith('Starting 2 parallel shards')
+    assert output.index('0/2 finished; running: 1, 2') < output.index('worker output')
+    assert output.count('worker output') == 2
+    assert output.rstrip().endswith('2/2 finished; running: none')
+
+
 def test_core_job_uses_in_runner_parallel_shards():
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
     section = workflow.split('\n  core:', 1)[1].split('\n  browser:', 1)[0]
