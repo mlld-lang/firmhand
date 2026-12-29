@@ -7,6 +7,9 @@ do the same.
 
 - Start or resume by reading this file, the GitHub issue and its latest comments, and any linked PRs. Check the
   branch and working tree. For native work, also read the [roadmap](docs/native-application-roadmap.md) and milestone.
+- When planning a phase, follow [Breaking down a phase](CONTRIBUTING.md#breaking-down-a-phase). Review every
+  open issue with no assignee and no milestone. Include all ready, unblocked candidates in the upcoming milestone,
+  even if unrelated to the phase's theme.
 - Every issue **In progress** or **In review** must have a GitHub assignee. Coordinate with the current owner
   before taking over an assigned issue. Reassign it when ownership changes.
 - Before editing, find or open an issue with acceptance criteria, assign it to the person responsible and set it

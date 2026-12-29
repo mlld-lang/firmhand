@@ -49,6 +49,36 @@ gh issue edit 123 --add-assignee @me
 gh project item-edit 1 --owner mlld-lang --url "$url" --field Status --value 'In progress'
 ```
 
+## Breaking down a phase
+
+As the current phase nears completion, plan the next one. Read the design, roadmap, milestone and current
+implementation. Check what the previous phase actually delivered, including open work and upstream constraints.
+
+1. **Map the exit criteria to issues.** Reuse existing issues before opening new ones. Aim for one independently
+   reviewable PR per issue, with a testable outcome and a way to verify it. Add the issues needed for the phase
+   to its milestone and identify work that can run in parallel.
+2. **Link dependencies.** Use GitHub's **Blocked by** relationships for actual prerequisites. Revisit deferred
+   issues and replace milestone-level placeholders with specific issue links, including upstream blockers where
+   possible. Record what will unblock each issue. Remove stale blockers and the `blocked` label when resolved.
+3. **Review every open issue with no assignee and no milestone.** Search the whole repository, not just the
+   board, the phase's labels or the Ready column. Run this from the repository to include all pages and exclude PRs:
+
+   ```sh
+   gh api --paginate 'repos/{owner}/{repo}/issues?state=open&assignee=none&milestone=none&per_page=100' \
+     --jq '.[] | select(.pull_request == null) | [.number, .title]'
+   ```
+
+   **Add every ready, unblocked issue to the upcoming phase's milestone, even if unrelated to its theme.**
+   Judge readiness from the work itself: can someone start now with a clear outcome and verification steps?
+   Keep unrelated work in its own issue and PR. If a candidate cannot start, record the blocker or missing
+   decision on the issue and leave it unscheduled for the next review.
+4. **Update the board.** Follow [Tracking work](#tracking-work) for all phase issues and remaining candidates.
+   Mark actionable work **Ready** immediately. Keep blocked or unrefined work in **Backlog** and label actual
+   blockers as described above. Apply `native-application` only to native work, not everything in a native milestone.
+5. **Check the plan.** Verify that every exit criterion has an issue and every ready candidate has a milestone.
+   Update the milestone description with the issue mapping, parallel work and revised effort estimate. Count
+   unrelated work in the estimate without turning it into a new architectural exit criterion.
+
 ## Stacking pull requests
 
 For dependent changes, keep each PR independently reviewable. Branch B from A and target A in B's PR. Branch C
