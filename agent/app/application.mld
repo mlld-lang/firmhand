@@ -17,6 +17,7 @@ exe @application(rules, receive, render, execute) = [
     let @route = @rules.prompt[@event.kind]
     let @action = @route == "handle" ? @rules.local[@event.command] : @route
     if !@action => bail "Unknown application event"
+    if @action == "skip" => continue @step
     if @action == "send" || @action == "leave" [
       continue { source: @action, held: @step.held }
     ]

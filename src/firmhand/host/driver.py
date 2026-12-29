@@ -21,6 +21,7 @@ from firmhand.attachments import Message
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, providers
 
 from . import AGENT_DIR, pinned_project, project
+from .application import Application
 from .connection import Connection, SetupNeeded, Stop
 from .exchange import HOSTED, INCOMPATIBLE, Exchange, HostedBatch, display_event, expected_ask, retry_event
 from .history import History, HistoryError
@@ -924,18 +925,14 @@ def read_steering():
 def read_prompt(answer=None):
     if answer is not None:
         print(answer, flush=True)
-    while True:
-        if sys.stdin.isatty():
-            print("> ", end="", file=sys.stderr, flush=True)
-        try:
-            line = sys.stdin.readline()
-        except KeyboardInterrupt:
-            print(file=sys.stderr)
-            return None
-        if not line:
-            return None
-        if line.strip():
-            return line.strip()
+    if sys.stdin.isatty():
+        print("> ", end="", file=sys.stderr, flush=True)
+    try:
+        line = sys.stdin.readline()
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return None
+    return line.strip() if line else None
 
 
 def check_mlld(binary):
@@ -1063,7 +1060,7 @@ def run_command(args, binary):
                 with Terminal(lambda: list_sessions(binary), binary=binary, provider=link.label, store=store,
                               resuming=args.resume is not None, config=link.cfg, first=args.first) as screen:
                     args.first = None
-                    rc = run_session(args, link, binary, screen)
+                    rc = run_session(args, link, binary, screen, screen.prompt)
                 if not screen.switch:
                     return rc
                 action, target = screen.switch
@@ -1075,10 +1072,15 @@ def run_command(args, binary):
                 link = configured()
         except KeyboardInterrupt:
             return 130
-    return run_session(args, link, binary, None)
+    if not args.chat:
+        return run_session(args, link, binary, None, None)
+    with contextlib.closing(History(binary, project())) as controller:
+        rules = controller.pure("app/inbox.mld", "inbox")
+        with contextlib.closing(Application(controller.live, rules)) as app:
+            return run_session(args, link, binary, None, lambda *values: app.line_prompt(read_prompt, *values))
 
 
-def run_session(args, link, binary, screen):
+def run_session(args, link, binary, screen, read):
     cwd = Path.cwd()
     worker = None
     authorized = args.allow_account_change
@@ -1124,7 +1126,7 @@ def run_session(args, link, binary, screen):
         nonlocal authorized
         if worker:
             authorized = False
-        text = screen.prompt(*values) if screen else read_prompt(*values)
+        text = read(*values)
         return submission(as_message(text))
 
     def submission(text):
@@ -1213,7 +1215,7 @@ def run_session(args, link, binary, screen):
             if screen:
                 screen.interrupted()
             authorized = False
-            message = screen.prompt() if screen else as_message(read_prompt())
+            message = as_message(read())
             if message is None:
                 return 130
             # Reopen from tape, not from a possibly incomplete driver.
@@ -1223,7 +1225,7 @@ def run_session(args, link, binary, screen):
         # The failed driver has released both the lock and its credentials. Only new input can restart it.
         authorized = False
         screen.failed(error)
-        message = screen.prompt()
+        message = read()
         if message is None:
             return 0
         if args.resume is None and worker.followup is None and not worker.host.meta.get("turn"):

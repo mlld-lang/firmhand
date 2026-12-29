@@ -3,7 +3,7 @@
 exe @inbox() = {
   >> Reserve a late draft immediately, but only enter the busy state after the handoff.
   claim: { draft: "submit", close: "leave" },
-  prompt: { draft: "send", shared: "hold", local: "handle", close: "leave" },
+  prompt: { draft: "send", shared: "hold", local: "handle", close: "leave", blank: "skip" },
   local: {
     sessions: "browse", rename: "rename", "/export": "export",
     "/model": "change", "/provider": "change", "/effort": "change",

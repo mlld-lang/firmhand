@@ -12,6 +12,7 @@ from .support import chat, history_events
 def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeypatch, capsys):
     server, store = launch
     executions = []
+    applications = {}
     callbacks = []
     openings = []
     closing = []
@@ -31,7 +32,16 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
             assert params["hostModules"]["@firmhand/driver"]["turn_facts"] == ["turn"]
             assert params["hostModules"]["@firmhand/driver"]["commit"] == ["plan"]
             callbacks.append(req.id)
-        if method == "host:result":
+        if method == "execute" and params.get("filepath", "").endswith("hosted-application.mld"):
+            assert self not in applications and params["tape"] is False
+            applications[self] = req
+        if method == "host:result" and self in applications:
+            assert params["requestId"] == applications[self].id and params["labels"] == [".untrusted"]
+            value = params["value"]
+            assert value is True or value in ({"shutdown": True}, {"busy": False, "answered": False},
+                                              {"busy": True, "answered": True}, {"kind": "blank"},
+                                              {"kind": "draft"}, {"kind": "close"})
+        elif method == "host:result":
             assert params["requestId"] == callbacks[-1] and params["labels"] == [".untrusted"]
             value = params["value"]
             if "opened" in value:
@@ -58,6 +68,8 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
     assert chat(monkeypatch, "First?\n\nSecond?\nThird?\n") == 0
     assert capsys.readouterr().out.splitlines() == ["First answer.", "Second answer.", "Third answer."]
     assert len(executions) == 1 and executions[0].poll() is not None
+    app, = applications.values()
+    assert app.done.is_set() and app.proc is not executions[0] and app.proc.poll() is not None
     store.access_token.assert_called_once()
     assert len(server.requests) == 5
     assert [u["turn"] for u in updates] == [1, 2, 3, 4]
@@ -79,7 +91,7 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
     (directory / "transcript.json").unlink()
     assert chat(monkeypatch, "Fourth?\n", "--resume", directory.name) == 0
     assert capsys.readouterr().out.strip() == "Resumed."
-    assert len(executions) == 2 and len(server.requests) == 6
+    assert len(applications) == len(executions) == 2 and len(server.requests) == 6
     assert fakes.transcript(directory)[:len(before)] == before
     assert server.requests[-1]["input"][-1]["content"][0]["text"] == "Fourth?"
     meta = fakes.meta(directory)
@@ -154,6 +166,20 @@ def test_chat_eof_before_first_message(launch, tmp_path, monkeypatch):
     assert not (tmp_path / ".firmhand" / "sessions").exists()
     assert not server.requests
     store.access_token.assert_not_called()
+
+
+def test_line_chat_preserves_commands_and_skips_blanks_without_reprinting(launch, monkeypatch, capsys):
+    from pathlib import Path
+
+    server, _ = launch
+    server.script = [[fakes.say(text)] for text in ("First.", "Second.", "Third.")]
+    assert chat(monkeypatch, " /new \n \n!touch unintended\n\n!!touch unintended\n\n") == 0
+    assert capsys.readouterr().out.splitlines() == ["First.", "Second.", "Third."]
+    first, second, third = server.requests
+    assert first["input"][-1]["content"][0]["text"].endswith("/new\n")
+    assert second["input"][-1]["content"][0]["text"] == "!touch unintended"
+    assert third["input"][-1]["content"][0]["text"] == "!!touch unintended"
+    assert not Path("unintended").exists()
 
 
 def test_chat_text_cannot_select_a_menu_option(launch, monkeypatch, capsys):

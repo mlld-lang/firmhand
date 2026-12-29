@@ -1,4 +1,4 @@
-"""The terminal's live application request, separate from the agent's execution and credentials."""
+"""Live interactive application channel, separate from the agent execution and credentials."""
 import queue
 from pathlib import Path
 
@@ -55,7 +55,7 @@ class Application:
             raise ApplicationError("Unexpected application input order.")
         return step.get("source")
 
-    def prompt(self, turn, receive, render, execute):
+    def prompt(self, turn, receive, render, execute=None):
         try:
             if self.ready is None:
                 self.ready, step = self._expect("receive")
@@ -70,7 +70,7 @@ class Application:
             held, kind, payload = 0, None, None
             while True:
                 key, name, arg = self._next()
-                if name == "execute" and kind not in (None, "draft", "close"):
+                if name == "execute" and execute is not None and kind in ("local", "shared"):
                     opened = execute(arg, payload)
                     self._answer(key, opened)
                     held += int(arg == "hold")
@@ -79,7 +79,7 @@ class Application:
                 if name != "receive":
                     raise ApplicationError("Unexpected application callback.")
                 match self._source(arg, held), kind:
-                    case "entry", None:
+                    case "entry", None | "blank":
                         event, payload = receive()
                         kind = event["kind"]
                         self._answer(key, event)
@@ -91,6 +91,28 @@ class Application:
         except BaseException:
             self.request.cancel()
             raise
+
+    def line_prompt(self, read, answer=None):
+        # Keep the reply and the next literal line in this process, just like terminal drafts.
+        reply = None
+
+        def render(state):
+            nonlocal reply
+            if state == "answered":
+                reply = answer
+            elif state != "idle":
+                raise ApplicationError("Invalid line chat render request.")
+
+        def receive():
+            nonlocal reply
+            value = read(reply)
+            reply = None
+            if value is None:
+                return {"kind": "close"}, None
+            return {"kind": "blank" if value == "" else "draft"}, value
+
+        turn = dict(busy=answer is not None, answered=answer is not None)
+        return self.prompt(turn, receive, render)
 
     def close(self):
         if self.request.done.is_set() or self.request.cancelled_at is not None:

@@ -155,3 +155,13 @@ const @outcome = @application(@rules, @receive, @render, @execute)
         assert response["output"].strip() == "closed"
     finally:
         history.close()
+
+
+def test_one_shot_does_not_require_an_application(launch, capsys):
+    import fakes
+
+    server, _ = launch
+    server.script = [[fakes.say("Done.")]]
+    (run.AGENT_DIR / TERMINAL.entry).write_text('bail "application unavailable"')
+    assert run.main(["-p", "One shot."]) == 0
+    assert capsys.readouterr().out.strip() == "Done." and len(server.requests) == 1
