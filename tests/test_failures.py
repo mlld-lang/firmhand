@@ -115,7 +115,8 @@ def test_headless_errors_go_to_stderr_and_json_still_ends_with_a_result(tmp_path
         server.shutdown()
         server.server_close()
     out = capsys.readouterr()
-    assert out.out == "" and "did not accept the API key (HTTP 401): bad key. Check" in out.err
+    assert out.out == "" and "openai-responses request failed (HTTP 401)" in out.err
+    assert "bad key" not in out.err  # Native failures never echo raw provider text.
 
 
 def test_a_reply_cut_off_and_retried_is_on_the_screen_once(tmp_path):

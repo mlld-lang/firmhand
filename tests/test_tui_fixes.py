@@ -22,8 +22,9 @@ from rich.console import Console
 from rich.text import Text
 
 from fakes import FakeResponses, call, say, shell_script
+from reference_repl import Interactive
 from firmhand.host.stream import StreamingClient
-from firmhand import inputs, session, style, tui, ui
+from firmhand import cli, inputs, session, style, tui, ui
 from firmhand.runtime import agent as runtime
 from repl_driver import Driver, wait_until
 
@@ -264,7 +265,7 @@ def test_a_resumed_session_reads_as_it_did_live(tmp_path):
     finally:
         srv.close()
     buf = io.StringIO()
-    app = ui.Interactive(d, tmp_path, console=Console(file=buf, force_terminal=False, width=100),
+    app = Interactive(d, tmp_path, console=Console(file=buf, force_terminal=False, width=100),
                          pt_output=DummyOutput())
     app.banner()
     text = buf.getvalue()
@@ -293,7 +294,7 @@ def long_session(tmp_path, turns):
 def test_a_long_session_shows_its_last_steps_and_ctrl_o_draws_the_rest(tmp_path):
     d = long_session(tmp_path, 24)
     buf = io.StringIO()
-    app = ui.Interactive(d, tmp_path, console=Console(file=buf, force_terminal=False, width=100),
+    app = Interactive(d, tmp_path, console=Console(file=buf, force_terminal=False, width=100),
                          pt_output=DummyOutput())
     app.banner()
     assert app.hidden_steps == 8 and "… 8 earlier steps · ctrl+o shows them" in buf.getvalue()
@@ -303,7 +304,7 @@ def test_a_long_session_shows_its_last_steps_and_ctrl_o_draws_the_rest(tmp_path)
     assert "message 0" in buf.getvalue() and app.hidden_steps == 0
 
     log = tui.ScreenLog()                                                  # on the full screen, ctrl+o draws them
-    full = ui.Interactive(d, tmp_path, console=Console(file=log, force_terminal=True, width=100, color_system=None),
+    full = Interactive(d, tmp_path, console=Console(file=log, force_terminal=True, width=100, color_system=None),
                           pt_output=DummyOutput())
     full.log, full.logc = log, tui.LogConsole(full.c, log)
     full.renderer.logc, full.renderer.live_blocks = full.logc, True
@@ -411,7 +412,7 @@ def test_status_names_the_key_in_use_the_way_the_credentials_list_does(tmp_path,
     d = session.create(tmp_path, interactive=True, overrides={
         "provider": "anthropic", "api_base": "http://127.0.0.1:4000", "api_key_env": "GATEWAY_KEY",
         "model": "claude-haiku-4-5"})
-    app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=120), pt_output=DummyOutput())
+    app = Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=120), pt_output=DummyOutput())
     assert ui.plan_text(app.agent) == "Anthropic API via 127.0.0.1:4000 · GATEWAY_KEY saved"
     creds = app.credentials()
     assert "GATEWAY_KEY saved (in use)" in creds and "ANTHROPIC_API_KEY saved" in creds
@@ -582,16 +583,17 @@ def test_the_history_puts_this_folders_messages_first(tmp_path):
         "from a", "old entry", "from b"]
 
 
-def test_the_headless_summary_is_one_line_the_terminal_wraps(tmp_path):
+def test_the_headless_summary_is_one_line_the_terminal_wraps(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "60")
     srv = FakeResponses([[say("done")]])
     try:
         session.save_setting("api_base", srv.url)
-        d = session.create(tmp_path, interactive=False)
-        buf = io.StringIO()
-        ui.run_headless(d, console=Console(file=buf, width=60, force_terminal=False), message="go")
+        assert cli.main(["-p", "go"]) == 0
+        d, = session.sessions_dir().iterdir()
     finally:
         srv.close()
-    last = [line for line in buf.getvalue().splitlines() if "session " in line]
+    last = [line for line in capsys.readouterr().err.splitlines() if "session " in line]
     assert last and last[-1].endswith(str(d)) and not last[-1].rstrip().endswith("·")
 
 

@@ -15,6 +15,7 @@ import time
 
 import pytest
 
+from reference_repl import Interactive
 from firmhand import cli, session, ui
 from firmhand.runtime import auth
 from repl_driver import Driver, wait_until
@@ -117,7 +118,7 @@ def test_untrusted_exception_text_never_reaches_a_picker(client, monkeypatch, ca
     assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 1
     assert capsys.readouterr().err.strip() == result["error"]
     shown = []
-    terminal = object.__new__(ui.Interactive)
+    terminal = object.__new__(Interactive)
     terminal.agent = SimpleNamespace(cfg={})
     terminal.model_cache = {}
     terminal.wait = fail

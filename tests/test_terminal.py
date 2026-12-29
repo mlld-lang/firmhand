@@ -24,6 +24,7 @@ from rich.text import Text
 from fakes import FakeResponses, call, say, shell_script
 from repl_driver import Driver, wait_until
 from test_mcp import STDIO_SERVER
+from reference_repl import Interactive
 from firmhand import brand, meter, session, style, tui, ui
 from firmhand.runtime import auth, providers
 
@@ -46,7 +47,7 @@ class Session(Driver):
         self._pipe = create_pipe_input()
         self.inp = self._pipe.__enter__()
         self.buf = io.StringIO()
-        self.app = ui.Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=120),
+        self.app = Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=120),
                                   pt_input=self.inp, pt_output=DummyOutput())
         self.rc = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -107,7 +108,7 @@ def test_the_spectrum_is_for_the_mark_and_the_context_bar_is_one_calm_colour():
 
 def test_the_welcome_is_the_logos_f_the_name_and_the_slogan(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-in-the-environment")
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
     buf = io.StringIO()
     app.print_banner(Console(file=buf, force_terminal=False, width=80))
     lines = buf.getvalue().splitlines()
@@ -213,7 +214,7 @@ def test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal():
 
 
 def test_the_activity_line_names_the_running_command_and_times_it(tmp_path, monkeypatch):
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
                          console=Console(file=io.StringIO(), width=60))
     app.turn_t0 = time.time() - 75
     app.renderer.tool, app.renderer.phase_t0 = ("mlld", {"source": "pytest -q tests\necho done"}), time.time() - 8
@@ -601,7 +602,7 @@ def test_every_command_is_in_a_help_group_and_in_the_usage_document(tmp_path):
     assert not [name for name in names if f"`{name}`" not in usage]
 
     for width in (60, 120):
-        app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+        app = Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
                              console=Console(file=io.StringIO(), force_terminal=False, width=width))
         app.help()
         lines = app.c.file.getvalue().splitlines()
@@ -623,7 +624,7 @@ def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("---\nname: release\ndescription: Cut a release\n---\n")
     d = session.create(tmp_path, interactive=True)
-    app = ui.Interactive(d, tmp_path, pt_output=DummyOutput(), console=Console(file=io.StringIO(), width=120))
+    app = Interactive(d, tmp_path, pt_output=DummyOutput(), console=Console(file=io.StringIO(), width=120))
     app.status()
     out = app.c.file.getvalue()
     assert "Credentials    ANTHROPIC_API_KEY saved · OPENAI_API_KEY in the environment" in out

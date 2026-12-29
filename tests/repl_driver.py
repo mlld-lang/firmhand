@@ -1,4 +1,4 @@
-"""Drive the interactive UI from a test: it runs in its own thread, keys are sent over a pipe, and the test waits
+"""Drive the historical REPL from a test: it runs in its own thread, keys are sent over a pipe, and the test waits
 for the model to go idle between steps."""
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from firmhand import ui
+from reference_repl import Interactive
 
 
 def wait_until(cond, timeout=20.0, what="condition"):
@@ -27,7 +27,7 @@ class Driver:
         self._pipe = create_pipe_input()
         self.inp = self._pipe.__enter__()
         self.buf = io.StringIO()
-        self.app = ui.Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=width),
+        self.app = Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=width),
                                   pt_input=self.inp, pt_output=DummyOutput())
         self.rc = None
         self.thread = threading.Thread(target=self._run, daemon=True)

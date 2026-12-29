@@ -74,16 +74,19 @@ def test_windows_shows_friendly_wsl2_guidance_instead_of_crashing(monkeypatch, c
 def test_trace_finds_headless_session_in_cwd_and_check_keeps_toplevel_flags(tmp_path, isolated_home, monkeypatch,
                                                                             capsys):
     from firmhand import cli
+    from firmhand.host.stream import StreamingClient
 
     monkeypatch.chdir(tmp_path)
     srv = FakeResponses([[say("headless-done")]])
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(tmp_path, True)
-        rc = cli.main(["-p", "say hi"])
-        assert rc == 0
+        # The streaming transport records request bodies. The native driver keeps a conversation tape instead.
+        directory = session.create(tmp_path, interactive=False)
+        (directory / "task.md").write_text("say hi")
+        assert StreamingClient(directory).run() == 0
         capsys.readouterr()
-        # `firmhand trace --verify` with no ID must find the latest headless `-p` session in cwd.
+        # Without an ID trace must find the latest headless session in cwd.
         assert cli.main(["trace", "--verify"]) == 0
         out = capsys.readouterr().out
         assert "verified" in out.lower() or "ok" in out.lower() or "request" in out.lower()

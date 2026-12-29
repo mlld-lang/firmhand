@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from reference_repl import Interactive
 from firmhand import cli, connections, copilot_bridge, session, ui
 from firmhand.runtime import auth, copilot, providers
 from firmhand.host.stream import StreamingClient as Agent
@@ -566,11 +567,11 @@ def test_tui_copilot_login_is_offered_without_changing_other_choices(monkeypatch
         return answers.pop(0)
     fake = NS(agent=agent, select=choose, adopt_credentials=lambda: True, say=lambda *args: said.append(args[0]))
     monkeypatch.setattr(cli, "login_copilot", lambda args: picked.append((args.default, args.allow_plaintext)))
-    assert ui.Interactive.login(fake)
+    assert Interactive.login(fake)
     assert picked == [(True, True)] and asked == [copilot.storage_notice()]
     # Cancel, or Escape, starts nothing: no device code for a sign-in that would not be kept.
     for _ in range(2):
-        ui.Interactive.login(fake)
+        Interactive.login(fake)
     assert picked == [(True, True)] and len(asked) == 3 and all("nothing was saved" in s for s in said[-2:])
 
 

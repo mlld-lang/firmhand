@@ -11,6 +11,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from fakes import FakeResponses, call, say
+from reference_repl import Interactive
 from firmhand import export, inputs, session, style, tui, ui
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -34,7 +35,8 @@ def test_select_moves_with_arrows_filters_by_typing_and_cancels():
 
 def test_pasted_text_and_images_become_placeholders_that_expand_when_sent(tmp_path):
     (tmp_path / "shot.png").write_bytes(PNG)
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    from firmhand.host.terminal import Terminal
+    app = Terminal(list)
     long = "\n".join(f"line {i}" for i in range(30))
     token = app.on_paste(long)
     assert token == "[Pasted text #1 +30 lines] "
@@ -77,7 +79,7 @@ def test_html_export_has_messages_commands_output_and_images(tmp_path):
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        app = ui.Interactive(d, tmp_path, pt_output=DummyOutput())
+        app = Interactive(d, tmp_path, pt_output=DummyOutput())
         app.send("what is <here>?", [("clipboard", PNG)])
     finally:
         srv.close()

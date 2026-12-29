@@ -338,7 +338,7 @@ def test_ctrl_c_cuts_a_model_response_that_is_still_streaming(tmp_path):
     from http.server import BaseHTTPRequestHandler
 
     from test_runtime import serve
-    hold = threading.Event()
+    opened, hold = threading.Event(), threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -351,6 +351,7 @@ def test_ctrl_c_cuts_a_model_response_that_is_still_streaming(tmp_path):
             self.end_headers()
             self.wfile.write(b'event: response.created\ndata: {"type": "response.created", "response": {}}\n\n')
             self.wfile.flush()
+            opened.set()
             hold.wait(30)                              # the model "thinks" until the test ends
 
     server, url = serve(Handler)
@@ -358,7 +359,8 @@ def test_ctrl_c_cuts_a_model_response_that_is_still_streaming(tmp_path):
         session.save_setting("api_base", url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         drv.send("think hard\r")
-        wait_until(lambda: drv.app.busy and drv.app.agent._resp is not None, what="the open response")
+        # The live HTTP stream need not expose a Python response object.
+        assert opened.wait(10) and drv.app.busy
         t0 = time.time()
         drv.send("\x03")
         drv.wait_idle()

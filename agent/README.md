@@ -21,9 +21,18 @@ with model authorship and host modules in an isolated temporary directory, witho
 `-p`, `--chat` and `--tui` use the configured provider and run scripts in the current directory.
 Run the launcher from a trusted installation. To work in another folder, invoke it by absolute path from there.
 
-The launcher composes a `SessionHost` for locks, local files, hooks and script execution. Neither live runs nor
-forks construct the Python `Agent`. The mlld loop drives provider calls; the workspace adapter checks project
-policy and passes scripts to a separate mlld process without provider credentials.
+The console, module and frozen launchers enter `firmhand.host.driver.console`. Interactive sessions use
+`app/launcher.mld` for session transitions and `app/application.mld` for the prompt loop. One-shot prompts go
+straight to the same agent driver. The Python host supplies credentials, verified history, file and session locks,
+hooks, transport, rendering and immediate cancellation. Only the workspace adapter runs model scripts, in a
+separate mlld process without provider credentials. The UI in `firmhand.ui` does not start sessions.
+
+For in-process callers, `firmhand.cli.main(argv)` translates historical options such as `-c`, `--fork-session`,
+`-p -` and `-p TASK --json`. Its print adapter projects native display events, not raw provider responses.
+These calls use the same locked conversation tape and workspace checks as the console. Use `--history SESSION`
+to reconstruct a native conversation, not `trace --verify`, which expects streaming request traces.
+The old REPL is a test-only reference in `tests/reference_repl.py` for historical behavior including rewind and
+snapshot undo. Its tests do not establish native terminal parity. Add launcher tests under `tests/agent/`.
 
 For the full-screen client, use the project's existing prompt_toolkit and Rich dependencies:
 

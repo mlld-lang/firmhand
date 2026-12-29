@@ -1,11 +1,10 @@
 """Slash commands that are messages: the person's own, the project's (when trusted), skills, /init and /review."""
 from __future__ import annotations
 
-import io
-from rich.console import Console
+from contextlib import closing
 
-from firmhand.host.stream import StreamingClient
-from firmhand import hooks, session, ui, usercommands
+from fakes import FakeResponses, say
+from firmhand import cli, hooks, session, usercommands
 from firmhand.runtime import auth
 
 
@@ -34,21 +33,23 @@ def test_commands_come_from_files_skills_and_firmhand_and_expand_with_their_argu
     assert usercommands.expand(project, "/nothing here", project=False) is None
 
 
-def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_path, isolated_home, monkeypatch):
+def test_print_resume_uses_verified_session_workdir_for_hooks_and_commands(tmp_path, isolated_home, monkeypatch):
     project = tmp_path / "proj"
     (project / ".firmhand" / "commands").mkdir(parents=True)
     (project / ".firmhand" / "commands" / "greet.md").write_text("Say hello to $ARGUMENTS", encoding="utf-8")
     session.set_trust(project, True)
-    session_dir = session.create(project, interactive=False)
-    seen: dict[str, object] = {}
-    monkeypatch.setattr(hooks, "attach", lambda ag, sdir, wd: seen.setdefault("hook_cwd", wd))
-    monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
-    monkeypatch.setattr(
-        StreamingClient,
-        "submit",
-        lambda self, text, images=None, **_: (seen.setdefault("submitted", text), ("replied", "ok"))[1],
-    )
-    rc, summary = ui.run_headless(session_dir, console=Console(file=io.StringIO()), message="/greet world")
-    assert rc == 0 and summary == "ok"
-    assert seen["hook_cwd"] == project
-    assert seen["submitted"] == "Say hello to world"
+    seen = []
+    monkeypatch.setattr(hooks, "attach", lambda ag, sdir, wd: seen.append(wd))
+    with closing(FakeResponses([[say("first")], [say("ok")]])) as server:
+        session.save_setting("api_base", server.url)
+        monkeypatch.chdir(project)
+        assert cli.main(["-p", "begin"]) == 0
+        directory, = session.sessions_dir().iterdir()
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["--resume", directory.name, "-p", "/greet world"]) != 0
+        assert len(server.requests) == 1
+        monkeypatch.chdir(project)
+        assert cli.main(["--resume", directory.name, "-p", "/greet world"]) == 0
+    assert seen == [project, project]
+    users = [item for item in server.requests[1]["input"] if item.get("role") == "user"]
+    assert users[-1]["content"][0]["text"] == "Say hello to world"

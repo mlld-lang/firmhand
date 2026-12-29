@@ -109,6 +109,53 @@ def test_positional_prompt_uses_native_terminal_once(launch, tmp_path, monkeypat
     assert run.has_history(directory)
 
 
+def test_in_process_native_mode_after_shared_options(launch, monkeypatch):
+    from firmhand import cli
+
+    calls = []
+    monkeypatch.setattr(run, "launch", lambda argv, **kw: calls.append((argv, kw)) or 0)
+    for argv in (["--model", "some-model", "--chat"], ["--resume", "some-id", "--allow-account-change", "--tui"]):
+        assert cli.main(argv) == 0
+        assert calls.pop() == (argv, {"default_tui": True})
+    assert cli.first_message(["mcp", "add", "helper", "--", "helper", "--chat"], {"mcp"})[1] is None
+
+
+def test_in_process_print_and_terminal_fork_share_verified_history(launch, tmp_path, monkeypatch, capsys):
+    from firmhand import cli
+    from firmhand.host.terminal import Terminal
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    server, _ = launch
+    server.script = [[fakes.say("First answer.")], [fakes.say("Branched answer.")]]
+    assert cli.main(["-p", "Initial prompt", "--json"]) == 0
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in events].count("result") == 1
+    root = tmp_path / ".firmhand" / "sessions"
+    original, = root.iterdir()
+    assert run.has_history(original)
+    for stream in (sys.stdin, sys.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+
+    receive = Terminal._receive
+
+    def close_after_prompt(screen):
+        if screen.messages.empty():
+            screen.messages.put(None)
+        return receive(screen)
+
+    monkeypatch.setattr(Terminal, "_receive", close_after_prompt)
+    with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+        assert cli.main(["-c", "--fork-session", "Second prompt"]) == 0
+    branch, = set(root.iterdir()) - {original}
+    assert run.has_history(branch)
+    assert fakes.meta(original)["turn"] == 1 and fakes.meta(branch)["turn"] == 2
+    _, followup = server.requests
+    items = json.dumps(followup["input"])
+    assert "First answer." in items and items.count("Second prompt") == 1
+
+
 def test_live_check_exercises_real_native_loop_in_temporary_workspace(launch, tmp_path, monkeypatch, capsys):
     from firmhand import cli
     server, store = launch

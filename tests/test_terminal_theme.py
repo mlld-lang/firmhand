@@ -20,7 +20,8 @@ from rich.console import Console
 from rich.text import Text
 
 from fakes import FakeResponses, say
-from firmhand import session, style, tui, ui
+from reference_repl import Interactive
+from firmhand import session, style, tui
 from firmhand.terminal_theme import ColorParser, TerminalTheme
 from pty_driver import Pty, environment
 from repl_driver import Driver, wait_until
@@ -203,7 +204,7 @@ def test_repainting_history_preserves_scroll_selection_search_and_partial_stream
         log = tui.ScreenLog()
         console = Console(file=log, force_terminal=True, color_system="truecolor", width=100)
         logc = tui.LogConsole(console, log)
-        app = ui.Interactive(configure(tmp_path), tmp_path, console=console, pt_input=inp, pt_output=DummyOutput())
+        app = Interactive(configure(tmp_path), tmp_path, console=console, pt_input=inp, pt_output=DummyOutput())
         app.log, app.logc = log, logc
         app.renderer.logc, app.renderer.live_blocks = logc, True
         app.prompt = app.make_prompt()
@@ -318,7 +319,7 @@ def test_exit_on_exception_disables_notifications_and_restores_parser(tmp_path, 
     monkeypatch.setattr(style, "_asked", ["dark"])
     with create_pipe_input() as inp:
         original, output = inp.vt100_parser, Output()
-        app = ui.Interactive(configure(tmp_path), tmp_path, console=Console(file=io.StringIO()),
+        app = Interactive(configure(tmp_path), tmp_path, console=Console(file=io.StringIO()),
                              pt_input=inp, pt_output=output)
 
         def fail(patch_stdout):

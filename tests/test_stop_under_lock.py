@@ -15,7 +15,9 @@ from rich.console import Console
 
 from fakes import FakeResponses, call, say, transcript
 from repl_driver import wait_until
-from firmhand import server, session, ui
+from reference_repl import Interactive
+from firmhand import cli, server, session
+from firmhand.host import driver
 from firmhand.runtime.agent import Cancelled, SessionBusy
 from firmhand.host.stream import StreamingClient as Agent
 
@@ -123,7 +125,7 @@ def test_output_is_not_shared_into_a_turn_another_window_is_running(tmp_path):
     hub = server.Hub(tmp_path)
     c = hub.controller(session.create(tmp_path, interactive=True).name)
     output = io.StringIO()
-    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path,
+    app = Interactive(session.create(tmp_path, interactive=True), tmp_path,
                          console=Console(file=output, width=160, force_terminal=False))
     for d in (c.dir, app.dir):
         (d / ".state").mkdir(exist_ok=True)
@@ -144,27 +146,29 @@ def test_output_is_not_shared_into_a_turn_another_window_is_running(tmp_path):
 
 
 def test_a_message_run_without_the_interface_is_tidied_once_under_the_lock(tmp_path, monkeypatch):
-    srv = FakeResponses([[say("first")], [call("mlld", 1, source="run cmd { echo one }")]])
+    monkeypatch.chdir(tmp_path)
+    srv = FakeResponses([[say("first")], [call("mlld", 1, source="show 1")]])
     try:
         session.save_setting("api_base", srv.url)
-        d = session.create(tmp_path, interactive=True)
-        console = Console(file=io.StringIO(), width=80, force_terminal=False)
-        (d / "task.md").write_text("say first")
-        assert ui.run_headless(d, console=console)[0] == 0
-        finish, was_free = ui.StreamingClient.finish, []
+        assert cli.main(["-p", "say first"]) == 0
+        d, = session.sessions_dir().iterdir()
+        commit, was_free = driver.History.commit, []
 
-        def stop(self, kind, **data):
-            if kind == "tool_start":
-                raise KeyboardInterrupt
+        def stop(self, args, number):
+            raise KeyboardInterrupt
 
-        monkeypatch.setattr(ui.StreamingClient, "observe", stop)
-        monkeypatch.setattr(ui.StreamingClient, "finish", lambda self, *a: (was_free.append(free(d)), finish(self, *a)))
-        assert ui.run_headless(d, console=console, message="run a command") == (130, "")
+        def committed(self, *args):
+            was_free.append(free(d))
+            return commit(self, *args)
+
+        monkeypatch.setattr(driver.Driver, "tool_mlld", stop)
+        monkeypatch.setattr(driver.History, "commit", committed)
+        assert cli.main(["-c", "-p", "run a command"]) == 130
     finally:
         srv.close()
     assert was_free == [False]
-    kinds = [e["kind"] for e in journal(d)]
-    assert kinds.count("interrupt") == 1 and kinds[-1] == "finish"
+    outputs = [item["output"] for item in transcript(d) if item.get("type") == "function_call_output"]
+    assert len(outputs) == 1 and "Interrupted" in outputs[0]
     assert json.loads((d / ".state" / "meta.json").read_text())["status"] == "interrupted" and free(d)
 
 

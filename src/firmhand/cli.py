@@ -1,4 +1,4 @@
-"""Command line entry point: the interactive session, headless runs and the subcommands."""
+"""Management commands and argument compatibility for in-process callers of main(argv)."""
 from __future__ import annotations
 
 import argparse
@@ -45,8 +45,6 @@ KEY_SERVICES = {
 # services that take the person's Google Cloud sign-in instead of a key: `login` only names the project
 GOOGLE_SERVICES = {"vertex": ("Google Vertex AI", providers.CHAT),
                    "vertex-claude": ("Vertex AI Claude", providers.ANTHROPIC)}
-UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
-                      "run `firmhand` here once and trust the folder.")
 CHECK_TASK = ("This is a connectivity check of the Firmhand harness. Use the mlld tool to run "
               "'run cmd { echo firmhand-check }' and read check_token.txt, then reply with its output.")
 
@@ -552,88 +550,114 @@ def ask_trust(cwd: Path) -> bool | None:
     return pick == 0
 
 
+def session_options(options, directory):
+    argv = []
+    if directory is not None:
+        argv.extend(["--resume", directory.name])
+        for key in ("provider", "api_base", "api_key_env"):
+            if key in options:
+                print(f"Ignored for a resumed session: --{key.replace('_', '-')}", file=sys.stderr)
+                del options[key]
+    for key, flag in (("model", "--model"), ("reasoning_effort", "--effort"), ("provider", "--provider")):
+        if key in options:
+            argv.append(f"{flag}={options.pop(key)}")
+    return argv
+
+
+def terminal_args(args, cwd, overrides):
+    """Translate the old in-process session selectors to native history."""
+    from firmhand import session
+    from firmhand.host import driver
+    from firmhand.host.accounts import Dialog
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print('The interactive session needs a terminal; use `firmhand -p "<task>"` for scripts.', file=sys.stderr)
+        return 2
+    directory = None
+    if args.resume:
+        directory = session.find(args.resume)
+        if directory is None:
+            print(f"No single session matches {args.resume!r}.", file=sys.stderr)
+            return 2
+    elif args.resume is not None or args.cont:
+        rows = session.for_cwd(cwd, interactive_only=False)
+        choices = [(r["path"], r.get("title") or r["path"].name, r["path"].name)
+                   for r in rows if driver.has_history(r["path"])]
+        if choices:
+            directory = choices[0][0] if args.cont else Dialog(auth.Store()).pick(
+                "Resume a session", choices, "Esc starts a new session")
+    argv = ["--tui", *session_options(overrides, directory)]
+    if args.first is not None:
+        argv.extend(["--", args.first])
+    try:
+        return driver.main(argv, preset=overrides, branch=args.fork)
+    except (driver.Stop, driver.HistoryError, runtime.SessionBusy, auth.AuthError, OSError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
               resume: str | None = None) -> int:
-    """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
-    task is the next message of an earlier session; `-` reads the task from standard input."""
-    from rich.console import Console
-
+    """Translate historical print flags, then enter the same locked driver as the console."""
     from firmhand import session, ui, usercommands
+    from firmhand.host import driver
+    from firmhand.host.printing import PrintOutput
+
+    output = PrintOutput(as_json)
     if task.strip() == "-":
         task = sys.stdin.read()
     if not task.strip():
-        print("No task: give it after -p, or use `-p -` and write it to standard input.", file=sys.stderr)
-        return 2
-    d: Path | None = None
+        return output.error("No task: give it after -p, or use `-p -` and write it to standard input.")
+    directory = None
     if resume:
-        d = session.find(resume)
-        if d is None:
-            print(f"No single session matches {resume!r} (see `firmhand sessions --all`).", file=sys.stderr)
-            return 2
+        directory = session.find(resume)
+        if directory is None:
+            return output.error(f"No single session matches {resume!r} (see `firmhand sessions --all`).")
     elif cont or resume is not None:
         found = session.for_cwd(cwd, interactive_only=False)
         if found:
-            d = found[0]["path"]
+            directory = found[0]["path"]
         else:
             print("No earlier session in this directory; starting a new one.", file=sys.stderr)
-    console = Console(stderr=True, highlight=False)
-    json_out = sys.stdout if as_json else None
-    if d is not None:
-        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # a session keeps the API it was started with
-            flags = ", ".join("--" + k.replace("_", "-") for k in bound)
-            print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
-                                      overrides={k: v for k, v in overrides.items() if k not in bound})
-    else:
-        trusted = session.trust(cwd) is True
-        if not trusted and session.has_project_context(cwd):
-            # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
-            print(UNTRUSTED_HEADLESS, file=sys.stderr)
-        d = session.create(cwd, interactive=False, overrides=overrides)
-        from firmhand.host.stream import StreamingClient
-        agent = StreamingClient(d)
-        agent.load_config()
-        problem = session.credentials_problem(agent.cfg)
-        if problem:                                  # before any request: the service would only answer 401
-            from firmhand.runtime import calltrace
-            shutil.rmtree(d, ignore_errors=True)
-            shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
-            print(problem, file=sys.stderr)
-            if as_json:                              # a script reading the events still gets its result line
-                print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
-            return 2
-        # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
-        # text it stands for, as the terminal sends it
-        task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
-        (d / "task.md").write_text(session.context_block(cwd, project=trusted)
-                                   + task + "\n", encoding="utf-8")
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out)
-    if summary:
-        # the answer is what stdout is for: `x=$(firmhand -p ...)` must not take an error for one
-        print(summary, file=sys.stdout if rc == 0 else sys.stderr)
-    return rc
+    options = dict(overrides)
+    argv = session_options(options, directory)
+    trusted = session.trust(cwd) is True
+    if directory is not None:
+        trusted = trusted and runtime.read_json(directory / "config.json", {}).get("project_instructions") is True
+    task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
+    try:
+        rc = driver.main([*argv, "-p=" + task], preset=options, printing=output)
+    except driver.SetupNeeded as exc:
+        problem = session.credentials_problem(session.new_config(cwd, interactive=False, overrides=overrides))
+        return output.error(problem or str(exc))
+    except (driver.Stop, driver.HistoryError, runtime.SessionBusy, auth.AuthError, OSError) as exc:
+        return output.error(str(exc), 1)
+    except KeyboardInterrupt:
+        rc = 130
+    return output.error("Interrupted.", rc) if rc == 130 else rc
 
 
 VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
 
 
-def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
-    """`firmhand "fix the failing test"`: a first word that is not a subcommand is treated as the session's first
-    message. Returns the arguments without it, and the message."""
+def leading_options(argv: list[str], commands: set[str]):
+    """Stop at the first positional so subcommand arguments are never treated as launcher flags."""
     i = 0
-    while i < len(argv):
+    while i < len(argv) and argv[i].startswith("-") and argv[i] != "--":
         arg = argv[i]
-        if arg == "--":
-            return argv, None
-        if arg.startswith("-"):
-            i += 2 if arg in VALUE_OPTIONS else 1
-            if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
-                i += 1                                  # its optional session ID
-            continue
-        if arg in commands:
-            return argv, None
-        return argv[:i] + argv[i + 1:], arg
+        i += 2 if arg in VALUE_OPTIONS else 1
+        if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
+            i += 1
+        yield arg, i
+
+
+def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
+    """Remove a positional first prompt, leaving a management command and its arguments untouched."""
+    i = 0
+    for _, i in leading_options(argv, commands):
+        pass
+    if i < len(argv) and argv[i] not in commands and argv[i] != "--":
+        return argv[:i] + argv[i + 1:], argv[i]
     return argv, None
 
 
@@ -647,54 +671,6 @@ def parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespac
             args.argv = argv[cut + 1:]
             return args
     return parser.parse_args(argv)
-
-
-def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
-    from firmhand import session
-    if wanted:
-        root = session.sessions_dir()
-        matches = sorted(d for d in root.iterdir() if d.is_dir() and d.name.startswith(wanted)) if root.is_dir() else []
-        if len(matches) != 1:
-            print(f"No single session matches {wanted!r}." if not matches else f"{wanted!r} is ambiguous.", file=sys.stderr)
-            return None
-        return matches[0]
-    found = session.for_cwd(cwd)
-    if not found:
-        print("No earlier session in this directory; starting a new one.", file=sys.stderr)
-        return None
-    if latest:
-        return found[0]["path"]
-    from firmhand import style, tui, ui
-    palette = style.PALETTES[style.detect(session.load_settings().get("theme"))]
-    pick = tui.select("Resume a session", ui.session_rows(found), style=style.pt_style(palette),
-                      subtitle="Esc starts a new session")
-    return found[pick]["path"] if pick is not None else None
-
-
-def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any]) -> int:
-    if not sys.stdin.isatty():
-        print("The interactive session needs a terminal; use `firmhand -p \"<task>\"` for scripts.", file=sys.stderr)
-        return 2
-    from firmhand import session, ui
-    d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
-    resumed = d is not None
-    if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
-        before = d.name
-        d = session.fork(d)
-        print(f"Forked {before} into {d.name}.", file=sys.stderr)
-    if d is None:
-        if session.trust(cwd) is None and ask_trust(cwd) is None:
-            return 0
-        d = session.create(cwd, interactive=True, overrides=overrides)
-    app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
-    if resumed:
-        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
-        for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
-            if key not in bound:
-                app.agent.cfg[key] = value
-    return app.run()
 
 
 def session_arguments(p: argparse.ArgumentParser) -> None:
@@ -1241,6 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
     parser = argparse.ArgumentParser(prog="firmhand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"firmhand {__version__}")
@@ -1343,6 +1320,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="reasoning effort (default low)")
     p.set_defaults(func=cmd_check)
     commands = set(sub.choices)
+    native = {"--tui", "--chat", "--history", "--sessions", "--check", "--allow-account-change", "--turn"}
+    for flag, i in leading_options(raw, commands):
+        if flag.split("=", 1)[0] in native or flag.startswith("--fork=") or (
+                flag == "--fork" and i < len(raw) and not raw[i].startswith("-")):
+            from firmhand.host.driver import launch
+            return launch(raw, default_tui=True)
     rest, first = first_message(raw, commands)
     args = parse(parser, rest)
     args.first = first
@@ -1375,7 +1358,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
-    return run_interactive(cwd, args, overrides)
+    return terminal_args(args, cwd, overrides)
+
 
 if __name__ == "__main__":
     sys.exit(main())

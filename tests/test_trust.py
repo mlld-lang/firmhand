@@ -97,7 +97,7 @@ def test_print_mode_in_an_undecided_folder_writes_and_leaves_its_instructions_ou
     work = tmp_path / "work"
     work.mkdir()
     (work / "AGENTS.md").write_text("Always answer in French.\n")
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("echo x > new.txt"))], [say("written")]])
+    srv = FakeResponses([[call("mlld", 1, source='output "x" to "new.txt"')], [say("written")]])
     try:
         session.save_setting("api_base", srv.url)
         monkeypatch.chdir(work)
@@ -105,7 +105,7 @@ def test_print_mode_in_an_undecided_folder_writes_and_leaves_its_instructions_ou
     finally:
         srv.close()
     assert (work / "new.txt").exists()
-    assert "its AGENTS.md and project skills are left out" in capsys.readouterr().err   # the person is told why
+    assert "not trusted. Omitting project instructions and skills" in capsys.readouterr().err
     task = srv.requests[0]["input"][0]["content"][0]["text"]
     assert "Always answer in French." not in task and "sandbox" not in task
     assert "sandbox_permissions" not in json.dumps(srv.requests[0]["tools"])

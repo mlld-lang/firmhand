@@ -67,6 +67,7 @@ class Driver(WorkspaceTools):
         self.bound_tag = None
         self.next_prompt = None
         self.line_preview = None
+        self.printing = None
         self.resume_prompt = None
         self.resume_screen = None
         self.steering = read_steering
@@ -317,7 +318,7 @@ class Driver(WorkspaceTools):
 
     @property
     def tui(self):
-        return bool(self.host.observer) and self.line_preview is None
+        return bool(self.host.observer) and self.line_preview is None and self.printing is None
 
     def show_context(self, items, meta, tail=0):
         if self.tui:
@@ -359,7 +360,7 @@ class Driver(WorkspaceTools):
         if "args" in call:
             args = call["args"]
             event = call["display"]
-            if self.tui:
+            if self.tui or self.printing:
                 self.host.observe(**event)
             else:
                 print(event["title"], file=sys.stderr)
@@ -974,7 +975,7 @@ def project_ready(cwd, tui, store):
     return True
 
 
-def main(argv=None, *, default_tui=False):
+def main(argv=None, *, default_tui=False, preset=None, printing=None, branch=False):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=not default_tui)
     mode.add_argument("-p", metavar="TASK")
@@ -993,6 +994,7 @@ def main(argv=None, *, default_tui=False):
     parser.add_argument("--turn", type=int, help="completed turn to reconstruct (default: latest)")
     parser.add_argument("first", nargs="?", help="initial message for the interactive terminal")
     args = parser.parse_args(argv)
+    args.preset, args.printing = preset, printing
     if default_tui and not any((args.chat, args.p is not None, args.check, args.sessions,
                                 args.fork is not None, args.history is not None)):
         args.tui = True
@@ -1011,6 +1013,8 @@ def main(argv=None, *, default_tui=False):
     if not binary:
         raise Stop("mlld is not installed")
     with pinned_project(AGENT_DIR):
+        if branch and args.resume and args.tui:
+            args.resume = fork_session(binary, session_directory(args.resume), None).name
         return run_command(args, binary)
 
 
@@ -1031,7 +1035,7 @@ def run_command(args, binary):
 
     def configured():
         return Connection.select(store, args.provider, args.model, args.effort, binary=binary,
-                                 resuming=args.resume is not None)
+                                 resuming=args.resume is not None, preset=args.preset)
 
     if args.check:
         link = configured()
@@ -1255,7 +1259,12 @@ def run_session(args, link, binary, screen, read):
             worker.resume_prompt = lambda restored: submission(screen.resume_prompt(restored))
         if args.chat:
             worker.next_prompt = prompt
-        if screen:
+        if args.printing:
+            args.printing.open(directory, args.resume is not None)
+            worker.printing = args.printing
+            worker.host.log_to_stderr = False
+            worker.host.observer = args.printing.event
+        elif screen:
             # Direct stderr writes move the cursor behind the full-screen renderer’s back.
             worker.host.log_to_stderr = False
             worker.host.observer = screen.event
@@ -1267,7 +1276,9 @@ def run_session(args, link, binary, screen, read):
         try:
             rc = worker.run()
             if not screen or not rc:
-                if rc or not args.chat:
+                if args.printing:
+                    args.printing.finish(worker.host, rc)
+                elif rc or not args.chat:
                     print(worker.host.meta["finish_summary"], file=sys.stderr if rc else sys.stdout)
                 return dict(kind="end", code=rc)
             failure = worker.host.meta["finish_summary"]
