@@ -17,6 +17,8 @@ do the same.
   Follow [the workflow](CONTRIBUTING.md#tracking-work), including for small fixes and docs.
   Never post security reports or private data publicly. If access or permission is missing, tell the user what
   needs updating; don't silently skip tracking or claim an update succeeded.
+- Split work at logical review boundaries, not to meet a PR count or stack size. Keep a change, its tests and
+  its documentation together.
 - Use an issue-numbered feature branch, reference the issue in commits and open a linked PR when authorized.
   For [dependent PRs](CONTRIBUTING.md#stacking-pull-requests), target each child at its immediate parent, not `main`.
   Register a native GitHub stack with `gh stack link` (existing PR numbers, bottom to top). Chained bases alone

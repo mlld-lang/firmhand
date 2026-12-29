@@ -83,7 +83,7 @@ implementation. Check what the previous phase actually delivered, including open
 ## Stacking pull requests
 
 For dependent changes, keep each PR independently reviewable. Branch B from A and target A in B's PR. Branch C
-from B and target B. Independent changes target `main`. Keep the stack small (two or three open PRs).
+from B and target B. Independent changes target `main`.
 
 ```text
 PR A (#41): feature/101-base   → main
@@ -141,7 +141,8 @@ Both suites must pass before merging code changes. In addition:
   `tests/`.
 - `src/firmhand/runtime/` uses only the standard library and must import on Python 3.9.
 - Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
-- Keep a pull request to one change, and keep open pull requests to 2-3 at a time so reviews stay thorough.
+- Keep a change, its tests and its documentation together. Split work where reviewers can evaluate a distinct
+  outcome on its own, not to meet a target number of open PRs or stack layers.
 - For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
   terminal snippet, or short recording in the pull request description.
 
