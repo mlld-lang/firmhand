@@ -13,6 +13,16 @@ class Interface:
     module: str
     functions: dict
 
+    def callback(self, frame, request_id, seen, error):
+        name, args, key = frame.get("function"), frame.get("args"), frame.get("callId")
+        if (frame.get("type") != "host:call" or frame.get("module") != self.module
+                or type(frame.get("requestId")) is not int or frame["requestId"] != request_id
+                or not isinstance(key, str) or not key or key in seen or not isinstance(name, str)
+                or not isinstance(args, dict) or list(args) != self.functions.get(name)):
+            raise error("Unexpected host callback from mlld")
+        seen.add(key)
+        return key, name, args[self.functions[name][0]]
+
 
 HOST_MODULE = "@firmhand/driver"
 HOST_FUNCTIONS = {
@@ -184,14 +194,8 @@ class Exchange:
         def receive(frame):
             kind = frame["type"]
             if kind == "host:call":
-                name, args, key = frame.get("function"), frame.get("args"), frame.get("callId")
-                if (frame.get("module") != api.module
-                        or type(frame.get("requestId")) is not int or frame["requestId"] != req.id
-                        or not isinstance(key, str) or not key or key in seen or not isinstance(name, str)
-                        or not isinstance(args, dict) or list(args) != api.functions.get(name)):
-                    raise self.error("Unexpected host callback from mlld")
-                seen.add(key)
-                value = self.service(name, args[api.functions[name][0]])
+                key, name, argument = api.callback(frame, req.id, seen, self.error)
+                value = self.service(name, argument)
                 self.check(None, None)
                 send("host:result", callId=key, value=value, labels=[".untrusted"])
             elif kind == "state:write":

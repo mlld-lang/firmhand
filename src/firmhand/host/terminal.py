@@ -32,6 +32,7 @@ from firmhand.runtime import agent, auth, providers
 from firmhand.terminal_theme import TerminalTheme
 
 from . import accounts, export, project
+from .application import Application, ApplicationError
 from .history import History, HistoryError
 from .toolview import ScriptViewer
 
@@ -738,14 +739,20 @@ class Inbox(queue.Queue):
                 discarded = []
             return bool(discarded), self.state.get("reportCut", False)
 
-    def receive(self):
-        # Don't expose a transient idle, empty inbox to /new while claiming a late steering draft.
+    def receive(self, stopped):
+        # Connection loss doesn't notify the inbox. Don't hang indefinitely or consume the next draft.
         with self.not_empty:
-            self.not_empty.wait_for(self._qsize)
+            while not stopped.is_set():
+                if self.queue:
+                    break
+                self.not_empty.wait(0.25)
+            else:
+                raise ApplicationError("Terminal application stopped while waiting for input.")
             entry = self.queue[0]
             action = self.rules["prompt"].get(self.kind(entry))
-            if action in ("send", "leave") and not self._step(action):
-                raise HistoryError("Invalid terminal prompt transition.")
+            # Reserve the draft, but don't signal a busy turn before the application acknowledges it.
+            if action in ("send", "leave") and not self._step("submit" if action == "send" else "leave"):
+                raise ApplicationError("Invalid terminal prompt transition.")
             return action, self._get()
 
     def finish(self):
@@ -792,6 +799,7 @@ class Terminal(ui.PasteBuffer):
         self.renderer = ui.Renderer(self.console, thinking=settings.get("show_thinking"), live=True, theme=theme)
         self.renderer.logc = self.scrollback
         self.messages = Inbox()
+        self.application = None
         if first is not None:
             # argv is literal prompt text, never an editor command or a shell shortcut.
             self.messages.put(Queued(attachments.Message(first), first, {}, {}, {}))
@@ -1252,6 +1260,8 @@ class Terminal(ui.PasteBuffer):
                 loop.call_soon_threadsafe(self._stop)
         self.thread.join()
         self.messages.finish()
+        if self.application is not None:
+            self.application.close()
         self.controller.close()
         # InputArea holds the alternate screen across prompts; only the outer host should release it.
         out = self.app.output
@@ -1412,57 +1422,89 @@ class Terminal(ui.PasteBuffer):
         self.viewing = True
 
     def prompt(self, answer=None):
-        if self.messages.rules is None:
+        if self.application is None:
             self.messages.configure(self._call("inbox.mld", "inbox"))
-        self._wait_stage(cut=not answer)
-        self._clear_preview()
-        if answer:
-            self._message(answer)
-        if self.busy:
+            self.application = Application(self.controller.live, self.messages.rules)
+        # Neither private payloads nor terminal handles belong in the application interpreter.
+        turn = dict(busy=self.busy, answered=bool(answer))
+        shared = []
+        entry = None
+
+        def render(state):
+            self._wait_stage(cut=not answer)
+            self._clear_preview()
             if answer:
+                self._message(answer)
+            if state == "answered":
                 elapsed = tui.duration(time.time() - self.turn_t0)
                 self.renderer.close_turn(Text(f"Worked for {elapsed}", style="dim"))
-            else:
+            elif state == "cut":
                 self.renderer.interrupted()
-        self.renderer.tool = None
-        self.messages.advance("ready")
-        self.app.invalidate()
-        # Held output belongs to this prompt reader only. Leaving the chat drops it.
-        shared = []
-        while True:
-            action, entry = self.messages.receive()
+            elif state != "idle":
+                raise ApplicationError("Invalid terminal render request.")
+            self.renderer.tool = None
+            self.messages.advance("ready")
+            self.app.invalidate()
+
+        def receive():
+            nonlocal entry
+            _, entry = self.messages.receive(self.application.request.done)
+            kind = self.messages.kind(entry)
+            if kind != "local":
+                return dict(kind=kind)
+            if entry is self.BROWSE:
+                return dict(kind=kind, command="sessions")
+            if isinstance(entry, tuple) and entry and (entry[0] == "rename" or entry[0] in Composer.commands):
+                return dict(kind=kind, command=entry[0])
+            raise ApplicationError("Invalid local input.")
+
+        def execute(plan):
+            if not isinstance(plan, dict) or plan.get("held") != len(shared):
+                raise ApplicationError("Unexpected terminal input order.")
+            action = plan.get("action")
             if action == "hold" and isinstance(entry, attachments.Message):
                 shared.append(entry.shared or entry.text)
-                continue
+                return "entry"
             if action == "leave" and entry is None:
-                return None
+                return "leave"
             if action == "send" and isinstance(entry, Queued):
-                self.turn_t0 = time.time()
-                self.renderer("model_call", {})
-                message = entry.message
-                self._message(message.text, user=True, labels=message.labels)
-                if shared:
-                    return attachments.Message(message.text, message.images, message.labels, tuple(shared))
-                return message
-            if action != "handle" or not (entry is self.BROWSE or isinstance(entry, tuple)):
-                raise HistoryError("Invalid inbox transition.")
-            if entry is self.BROWSE:
-                self.selected = 0
-                self.picker = self.sessions()
-                if not self.picker:
-                    self.console.print("No saved sessions in this workspace.", style="dim")
+                return "send"
+            self._handle_local(action, entry)
+            return "leave" if self.closed.is_set() else "entry"
+
+        self.application.prompt(turn, receive, render, execute)
+        if not isinstance(entry, Queued):
+            return None
+        if not self.messages.advance("send"):
+            raise ApplicationError("Invalid terminal handoff.")
+        self.turn_t0 = time.time()
+        self.renderer("model_call", {})
+        message = entry.message
+        self._message(message.text, user=True, labels=message.labels)
+        if shared:
+            return attachments.Message(message.text, message.images, message.labels, tuple(shared))
+        return message
+
+    def _handle_local(self, action, entry):
+        if action == "browse" and entry is self.BROWSE:
+            self.selected = 0
+            self.picker = self.sessions()
+            if not self.picker:
+                self.console.print("No saved sessions in this workspace.", style="dim")
+        elif isinstance(entry, tuple):
+            if action == "export" and entry[0] == "/export":
+                message = self._export(entry[1])
+            elif action == "rename" and entry[0] == "rename":
+                message = self.rename(entry[1])
+            elif action == "change" and entry[0] in (*Composer.credentials, "/model", "/provider", "/effort"):
+                message = self.change_target(*entry)
             else:
-                if entry[0] == "/export":
-                    message = self._export(entry[1])
-                elif entry[0] == "rename":
-                    message = self.rename(entry[1])
-                else:
-                    message = self.change_target(*entry)
-                self.console.print(clean(message), style="dim")
-                if self.closed.is_set():
-                    return None
-            self.messages.advance("done")
-            self.app.invalidate()
+                raise ApplicationError("Unexpected local command.")
+            self.console.print(clean(message), style="dim")
+        else:
+            raise ApplicationError("Invalid inbox transition.")
+        self.messages.advance("done")
+        self.app.invalidate()
 
     def steering(self):
         return self.messages.steering()

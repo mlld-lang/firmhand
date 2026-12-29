@@ -226,6 +226,14 @@ The new connection uses its own model defaults unless overridden. A saved sessio
 
 ## Implementation
 
+- `app/application.mld` runs the terminal prompt loop. `hosted-application.mld` binds `receive`, `render`
+  and `execute` to `@firmhand/terminal` for one live, untaped request per chat. It sees turn flags, entry
+  kinds and recognized local command names, never draft text, shell results, replies or command arguments.
+  Each `receive` after a submission acknowledges the handoff before the host can start the model turn.
+  While mlld waits there, the main thread runs the separate agent and remains available for SIGINT.
+  The editor alone reads the terminal. Failed acknowledgements stop the application without retrying effects.
+  The following planners remain isolated `noEffects` calls: mlld exposes request-scoped host callbacks
+  on `execute`, not on `call`. A broken local command import must not stop ordinary input.
 - `app/input.mld` routes submitted editor input from its shape and a recognized command name, not raw drafts,
   credential arguments or shell contents. It decides login restrictions, shell sharing and recall eligibility.
   A separate pure call in the pinned controller interpreter keeps ordinary prompts independent of a failed

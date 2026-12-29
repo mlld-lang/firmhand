@@ -1,0 +1,89 @@
+"""The terminal's live application request, separate from the agent's execution and credentials."""
+import queue
+from pathlib import Path
+
+from .exchange import Interface
+
+
+TERMINAL = Interface("hosted-application.mld", "@firmhand/terminal",
+                     {"receive": ["source"], "render": ["state"], "execute": ["plan"]})
+
+
+class ApplicationError(OSError):
+    """An unknown callback outcome must not restart a prompt or repeat a local operation."""
+
+
+class Application:
+    def __init__(self, live, rules):
+        self.live = live
+        self.seen = set()
+        self.ready = None
+        self.request = live.request("execute", filepath=str(Path(live.cwd) / TERMINAL.entry), tape=False,
+                                    payload={"rules": rules}, hostModules={TERMINAL.module: TERMINAL.functions})
+
+    def _next(self):
+        # Request.wait consumes the whole execution. Instead, leave the request parked at receive
+        # between prompts so the main thread can run the agent and handle SIGINT.
+        try:
+            frame = self.request.frames.get(timeout=2)
+        except queue.Empty:
+            raise ApplicationError("Terminal application timed out.") from None
+        if not isinstance(frame, dict) or not isinstance(frame.get("event"), dict):
+            raise ApplicationError("Terminal application stopped unexpectedly.")
+        return TERMINAL.callback(frame["event"], self.request.id, self.seen, ApplicationError)
+
+    def _answer(self, key, value):
+        if self.request.done.is_set():
+            raise ApplicationError("Terminal application disconnected.")
+        try:
+            reply = self.live.request("host:result", requestId=self.request.id, callId=key,
+                                      labels=[".untrusted"], value=value).wait(2)
+        except OSError:
+            raise ApplicationError("Lost connection to terminal application.") from None
+        if "error" in reply:
+            raise ApplicationError("Terminal application refused a callback result.")
+
+    def _expect(self, function):
+        key, name, arg = self._next()
+        if name != function:
+            raise ApplicationError("Unexpected terminal callback sequence.")
+        return key, arg
+
+    def prompt(self, turn, receive, render, execute):
+        try:
+            if self.ready is None:
+                self.ready, source = self._expect("receive")
+                if source != "start":
+                    raise ApplicationError("Unexpected terminal startup.")
+            self._answer(self.ready, turn)
+            self.ready = None
+            key, state = self._expect("render")
+            render(state)
+            self._answer(key, True)
+            expected = "entry"
+            while True:
+                key, source = self._expect("receive")
+                if source != expected:
+                    raise ApplicationError("Unexpected terminal handoff.")
+                if source != "entry":
+                    self.ready = key
+                    return
+                self._answer(key, receive())
+                key, plan = self._expect("execute")
+                expected = execute(plan)
+                self._answer(key, expected != "leave")
+        except BaseException:
+            self.request.cancel()
+            raise
+
+    def close(self):
+        if self.request.done.is_set() or self.request.cancelled_at is not None:
+            return
+        try:
+            if self.ready is not None:
+                self._answer(self.ready, {"shutdown": True})
+                self.request.wait(2)
+        except OSError:
+            pass
+        finally:
+            self.request.cancel()

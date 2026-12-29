@@ -1,0 +1,36 @@
+>> Only entry kinds cross this boundary. The host holds each payload until its effect is acknowledged.
+exe @readPrompt(rules, receive, execute) = [
+  let @result = loop(endless) [
+    let @held = @input ?? 0
+    let @entry = @receive("entry")
+    let @route = @rules.prompt[@entry.kind]
+    let @action = @route == "handle" ? @rules.local[@entry.command] : @route
+    if !@action => bail "Unknown terminal event"
+    let @open = @execute({ action: @action, held: @held })
+    if @action == "send" => done "send"
+    if !@open || @action == "leave" => done "leave"
+    continue @held + (@action == "hold" ? 1 : 0)
+  ]
+  => @result
+]
+
+>> The next receive acknowledges the handoff before the host can start a model turn. The editor
+>> and the agent remain live while this application waits for the outcome of that turn.
+exe @application(rules, receive, render, execute) = [
+  let @result = loop(endless) [
+    let @turn = @receive(@input ?? "start")
+    if @turn.shutdown => done "closed"
+    let @closing = match [
+      !@turn.busy => "idle"
+      @turn.answered => "answered"
+      * => "cut"
+    ]
+    let @ready = @render(@closing)
+    if !@ready => done "closed"
+    let @next = @readPrompt(@rules, @receive, @execute)
+    continue @next
+  ]
+  => @result
+]
+
+export { @application }

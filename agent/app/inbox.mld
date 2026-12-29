@@ -2,6 +2,11 @@
 >> The host can apply these transitions atomically without a round trip under the inbox lock.
 exe @inbox() = {
   prompt: { draft: "send", shared: "hold", local: "handle", close: "leave" },
+  local: {
+    sessions: "browse", rename: "rename", "/export": "export",
+    "/model": "change", "/provider": "change", "/effort": "change",
+    "/accounts": "change", "/login": "change", "/logout": "change"
+  },
   steer: ["draft", "shared"],
   discard: ["draft", "shared"],
   restore: ["draft"]

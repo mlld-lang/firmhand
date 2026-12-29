@@ -149,8 +149,8 @@ def test_cancel_dialog_then_switch_without_carrying_shell_output(launch, monkeyp
         wait_until(lambda: not screen.shell and not screen.messages.empty(), timeout=3)
         receive = screen.messages.receive
 
-        def switch_after_hold():
-            action, entry = receive()
+        def switch_after_hold(stopped):
+            action, entry = receive(stopped)
             if action == "hold":
                 keys.send_text("/new\r")
                 wait_until(lambda: screen.switch, timeout=3)
