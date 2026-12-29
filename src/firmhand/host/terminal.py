@@ -702,7 +702,7 @@ class Inbox(queue.Queue):
             return [entry.draft for entry in self.queue if isinstance(entry, Queued)]
 
     def configure(self, rules):
-        if not (isinstance(rules, dict) and isinstance(rules.get("prompt"), dict)
+        if not (isinstance(rules, dict) and isinstance(rules.get("claim"), dict)
                 and all(isinstance(rules.get(k), list) for k in ("steer", "discard", "restore"))):
             raise HistoryError("Could not load terminal inbox rules.")
         self.rules = rules
@@ -748,12 +748,11 @@ class Inbox(queue.Queue):
                 self.not_empty.wait(0.25)
             else:
                 raise ApplicationError("Terminal application stopped while waiting for input.")
-            entry = self.queue[0]
-            action = self.rules["prompt"].get(self.kind(entry))
-            # Reserve the draft, but don't signal a busy turn before the application acknowledges it.
-            if action in ("send", "leave") and not self._step("submit" if action == "send" else "leave"):
+            kind = self.kind(self.queue[0])
+            event = self.rules["claim"].get(kind)
+            if event and not self._step(event):
                 raise ApplicationError("Invalid terminal prompt transition.")
-            return action, self._get()
+            return kind, self._get()
 
     def finish(self):
         with self.mutex:
@@ -1421,61 +1420,50 @@ class Terminal(ui.PasteBuffer):
             self.context.print(Text.assemble((label + "  ", "dim"), clean(text)))
         self.viewing = True
 
+    def _receive(self):
+        kind, entry = self.messages.receive(self.application.request.done)
+        if kind != "local":
+            return dict(kind=kind), entry
+        if entry is self.BROWSE:
+            return dict(kind=kind, command="sessions"), entry
+        if isinstance(entry, tuple) and entry and (entry[0] == "rename" or entry[0] in Composer.commands):
+            return dict(kind=kind, command=entry[0]), entry
+        raise ApplicationError("Invalid local input.")
+
+    def _render_turn(self, state, answer):
+        self._wait_stage(cut=not answer)
+        self._clear_preview()
+        if answer:
+            self._message(answer)
+        if state == "answered":
+            elapsed = tui.duration(time.time() - self.turn_t0)
+            self.renderer.close_turn(Text(f"Worked for {elapsed}", style="dim"))
+        elif state == "cut":
+            self.renderer.interrupted()
+        elif state != "idle":
+            raise ApplicationError("Invalid terminal render request.")
+        self.renderer.tool = None
+        self.messages.advance("ready")
+        self.app.invalidate()
+
     def prompt(self, answer=None):
         if self.application is None:
             self.messages.configure(self._call("inbox.mld", "inbox"))
             self.application = Application(self.controller.live, self.messages.rules)
-        # Neither private payloads nor terminal handles belong in the application interpreter.
-        turn = dict(busy=self.busy, answered=bool(answer))
         shared = []
-        entry = None
 
-        def render(state):
-            self._wait_stage(cut=not answer)
-            self._clear_preview()
-            if answer:
-                self._message(answer)
-            if state == "answered":
-                elapsed = tui.duration(time.time() - self.turn_t0)
-                self.renderer.close_turn(Text(f"Worked for {elapsed}", style="dim"))
-            elif state == "cut":
-                self.renderer.interrupted()
-            elif state != "idle":
-                raise ApplicationError("Invalid terminal render request.")
-            self.renderer.tool = None
-            self.messages.advance("ready")
-            self.app.invalidate()
-
-        def receive():
-            nonlocal entry
-            _, entry = self.messages.receive(self.application.request.done)
-            kind = self.messages.kind(entry)
-            if kind != "local":
-                return dict(kind=kind)
-            if entry is self.BROWSE:
-                return dict(kind=kind, command="sessions")
-            if isinstance(entry, tuple) and entry and (entry[0] == "rename" or entry[0] in Composer.commands):
-                return dict(kind=kind, command=entry[0])
-            raise ApplicationError("Invalid local input.")
-
-        def execute(plan):
-            if not isinstance(plan, dict) or plan.get("held") != len(shared):
-                raise ApplicationError("Unexpected terminal input order.")
-            action = plan.get("action")
+        def execute(action, entry):
             if action == "hold" and isinstance(entry, attachments.Message):
                 shared.append(entry.shared or entry.text)
-                return "entry"
-            if action == "leave" and entry is None:
-                return "leave"
-            if action == "send" and isinstance(entry, Queued):
-                return "send"
+                return True
             self._handle_local(action, entry)
-            return "leave" if self.closed.is_set() else "entry"
+            return not self.closed.is_set()
 
-        self.application.prompt(turn, receive, render, execute)
-        if not isinstance(entry, Queued):
+        turn = dict(busy=self.busy, answered=bool(answer))
+        entry = self.application.prompt(turn, self._receive, lambda state: self._render_turn(state, answer), execute)
+        if entry is None:
             return None
-        if not self.messages.advance("send"):
+        if not isinstance(entry, Queued) or not self.messages.advance("send"):
             raise ApplicationError("Invalid terminal handoff.")
         self.turn_t0 = time.time()
         self.renderer("model_call", {})

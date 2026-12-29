@@ -1,6 +1,8 @@
 >> Decide at consumption, not Enter: a turn can finish before the next tool boundary.
 >> The host can apply these transitions atomically without a round trip under the inbox lock.
 exe @inbox() = {
+  >> Reserve a late draft immediately, but only enter the busy state after the handoff.
+  claim: { draft: "submit", close: "leave" },
   prompt: { draft: "send", shared: "hold", local: "handle", close: "leave" },
   local: {
     sessions: "browse", rename: "rename", "/export": "export",

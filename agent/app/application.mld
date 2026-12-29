@@ -1,34 +1,28 @@
->> Only entry kinds cross this boundary. The host holds each payload until its effect is acknowledged.
-exe @readPrompt(rules, receive, execute) = [
-  let @result = loop(endless) [
-    let @held = @input ?? 0
-    let @entry = @receive("entry")
-    let @route = @rules.prompt[@entry.kind]
-    let @action = @route == "handle" ? @rules.local[@entry.command] : @route
-    if !@action => bail "Unknown terminal event"
-    let @open = @execute({ action: @action, held: @held })
-    if @action == "send" => done "send"
-    if !@open || @action == "leave" => done "leave"
-    continue @held + (@action == "hold" ? 1 : 0)
-  ]
-  => @result
-]
-
->> The next receive acknowledges the handoff before the host can start a model turn. The editor
->> and the agent remain live while this application waits for the outcome of that turn.
+>> The host retains the actual payloads. A handoff is the next receive, not an extra effect to predict.
 exe @application(rules, receive, render, execute) = [
   let @result = loop(endless) [
-    let @turn = @receive(@input ?? "start")
-    if @turn.shutdown => done "closed"
-    let @closing = match [
-      !@turn.busy => "idle"
-      @turn.answered => "answered"
-      * => "cut"
+    let @step = @input ?? { source: "start", held: 0 }
+    let @event = @receive(@step)
+    if @event.shutdown => done "closed"
+    if @step.source != "entry" [
+      let @closing = match [
+        !@event.busy => "idle"
+        @event.answered => "answered"
+        * => "cut"
+      ]
+      let @ready = @render(@closing)
+      if !@ready => done "closed"
+      continue { source: "entry", held: 0 }
     ]
-    let @ready = @render(@closing)
-    if !@ready => done "closed"
-    let @next = @readPrompt(@rules, @receive, @execute)
-    continue @next
+    let @route = @rules.prompt[@event.kind]
+    let @action = @route == "handle" ? @rules.local[@event.command] : @route
+    if !@action => bail "Unknown application event"
+    if @action == "send" || @action == "leave" [
+      continue { source: @action, held: @step.held }
+    ]
+    let @open = @execute(@action)
+    if !@open => continue { source: "leave", held: @step.held }
+    continue { source: "entry", held: @step.held + (@action == "hold" ? 1 : 0) }
   ]
   => @result
 ]

@@ -53,13 +53,26 @@ def test_one_live_request_across_prompts_and_commands(launch, monkeypatch):
 def test_lost_application_handoff_cannot_dispatch(launch):
     server, _ = launch
     path = run.AGENT_DIR / "app/application.mld"
-    path.write_text(path.read_text().replace("continue @next", 'bail "lost handoff"'))
+    path.write_text(path.read_text().replace("continue { source: @action, held: @step.held }", 'bail "lost handoff"'))
     with navigation_terminal() as (keys, screen):
         keys.send_text("Do not send.\r")
         wait_until(lambda: screen.queued, timeout=3)
         with pytest.raises(ApplicationError, match="stopped unexpectedly"):
             screen.prompt()
         assert not screen.busy and screen.application.request.done.is_set()
+    assert not server.requests
+
+
+@pytest.mark.parametrize("kind", ["shared", "close"])
+def test_wrong_handoff_never_sends_non_drafts(launch, kind):
+    server, _ = launch
+    path = run.AGENT_DIR / "app/application.mld"
+    path.write_text(path.read_text().replace("let @route = @rules.prompt[@event.kind]", 'let @route = "send"'))
+    with navigation_terminal() as (_, screen):
+        screen.messages.put(None if kind == "close" else run.Message("", shared={"output": "private"}))
+        with pytest.raises(ApplicationError, match="Unexpected application handoff"):
+            screen.prompt()
+        assert not screen.busy
     assert not server.requests
 
 
@@ -120,7 +133,7 @@ def test_application_accepts_mlld_callbacks_without_terminal_transport(launch, a
 import { @application } from "./app/application.mld"
 import { @inbox } from "./app/inbox.mld"
 
-exe @receive(source) = match @source [
+exe @receive(step) = match @step.source [
   "start" => { busy: false, answered: false }
   "entry" => { kind: "draft" }
   "send" => { shutdown: true }
@@ -130,10 +143,7 @@ exe @render(state) = [
   if @state != "idle" => bail "unexpected render"
   => true
 ]
-exe @execute(plan) = [
-  if @plan != { action: "send", held: 0 } => bail "unexpected plan"
-  => true
-]
+exe @execute(action) = [ bail "unexpected effect" ]
 const @rules = @inbox()
 const @outcome = @application(@rules, @receive, @render, @execute)
 => @outcome

@@ -49,29 +49,45 @@ class Application:
             raise ApplicationError("Unexpected terminal callback sequence.")
         return key, arg
 
+    @staticmethod
+    def _source(step, held):
+        if not isinstance(step, dict) or step.get("held") != held:
+            raise ApplicationError("Unexpected application input order.")
+        return step.get("source")
+
     def prompt(self, turn, receive, render, execute):
         try:
             if self.ready is None:
-                self.ready, source = self._expect("receive")
-                if source != "start":
-                    raise ApplicationError("Unexpected terminal startup.")
+                self.ready, step = self._expect("receive")
+                if self._source(step, 0) != "start":
+                    raise ApplicationError("Unexpected application startup.")
             self._answer(self.ready, turn)
             self.ready = None
             key, state = self._expect("render")
             render(state)
             self._answer(key, True)
-            expected = "entry"
+            # One private payload can be outstanding. Only a matching handoff releases a draft.
+            held, kind, payload = 0, None, None
             while True:
-                key, source = self._expect("receive")
-                if source != expected:
-                    raise ApplicationError("Unexpected terminal handoff.")
-                if source != "entry":
-                    self.ready = key
-                    return
-                self._answer(key, receive())
-                key, plan = self._expect("execute")
-                expected = execute(plan)
-                self._answer(key, expected != "leave")
+                key, name, arg = self._next()
+                if name == "execute" and kind not in (None, "draft", "close"):
+                    opened = execute(arg, payload)
+                    self._answer(key, opened)
+                    held += int(arg == "hold")
+                    kind = None if opened else "close"
+                    continue
+                if name != "receive":
+                    raise ApplicationError("Unexpected application callback.")
+                match self._source(arg, held), kind:
+                    case "entry", None:
+                        event, payload = receive()
+                        kind = event["kind"]
+                        self._answer(key, event)
+                    case ("send", "draft") | ("leave", "close"):
+                        self.ready = key
+                        return payload if kind == "draft" else None
+                    case _:
+                        raise ApplicationError("Unexpected application handoff.")
         except BaseException:
             self.request.cancel()
             raise

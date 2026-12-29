@@ -150,11 +150,11 @@ def test_cancel_dialog_then_switch_without_carrying_shell_output(launch, monkeyp
         receive = screen.messages.receive
 
         def switch_after_hold(stopped):
-            action, entry = receive(stopped)
-            if action == "hold":
+            kind, entry = receive(stopped)
+            if kind == "shared":
                 keys.send_text("/new\r")
                 wait_until(lambda: screen.switch, timeout=3)
-            return action, entry
+            return kind, entry
 
         monkeypatch.setattr(screen.messages, "receive", switch_after_hold)
         assert screen.prompt() is None and screen.switch == ("new", None)
