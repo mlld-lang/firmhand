@@ -1177,7 +1177,7 @@ def launch_sessions(args, binary, configured, store, controller, current):
             drive = run_session(args, link, binary, screen, read)
             status = None
             return "resume" if args.resume is not None else "new"
-        if name == "drive" and drive is not None and (status is None or value == "interrupt"):
+        if name == "drive" and drive is not None and (status is None or value in ("interrupt", "restart")):
             outcome = drive(value)
             status = outcome.get("code")
             return outcome
@@ -1274,6 +1274,8 @@ def run_session(args, link, binary, screen, read):
     def drive(mode):
         nonlocal worker, authorized, directory, context, pending, failure, interrupted
         initial = message = None
+        if mode == "restart" and (context is None or worker.host.meta.get("turn") or worker.followup is not None):
+            raise Stop("Cannot restart an established session.")
         if worker is None:
             if screen and args.resume is not None:
                 # The locked driver must verify the tape before revealing the editor.
@@ -1301,7 +1303,9 @@ def run_session(args, link, binary, screen, read):
                 print(f"Session: {directory.name}", file=sys.stderr)
         elif mode == "reconnect" and pending is not None:
             message, pending = pending, None
-        elif mode == "interrupt" and interrupted:
+        elif mode in ("interrupt", "restart") and interrupted:
+            if (mode == "interrupt") != bool(worker.host.meta.get("turn")):
+                raise Stop("Invalid interruption recovery.")
             interrupted = False
             if screen:
                 screen.interrupted()
@@ -1312,19 +1316,17 @@ def run_session(args, link, binary, screen, read):
             if worker.target is link:
                 worker.check_login()
         elif mode in ("recover", "restart") and failure is not None and screen:
-            if mode == "restart" and (context is None or worker.host.meta.get("turn") or worker.followup is not None):
-                raise Stop("Cannot restart an established session.")
             authorized = False
             screen.failed(failure)
             failure = None
             message = read()
             if message is None:
                 return dict(kind="end", code=0)
-            if mode == "restart":
-                initial = context, message
-                message = None
         else:
             raise Stop("Unexpected session continuation.")
+        if mode == "restart":
+            initial = context, message
+            message = None
 
         worker = Driver(directory, link, followup=message, initial=initial,
                         pins=link.overrides(binary), allow_account_change=authorized)
@@ -1375,7 +1377,7 @@ def run_session(args, link, binary, screen, read):
                 return dict(kind="end", code=130)
             worker.notice("Interrupted. Check workspace files before continuing; scripts may have made changes.")
             tty, committed = sys.stdin.isatty(), bool(worker.host.meta.get("turn"))
-            interrupted = args.chat and tty and committed
+            interrupted = args.chat and tty
             return dict(kind="interrupt", code=130, tty=tty, committed=committed)
         return dict(kind="failure", committed=bool(worker.host.meta.get("turn")))
 

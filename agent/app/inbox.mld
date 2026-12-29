@@ -10,7 +10,8 @@ exe @inbox() = {
     "/accounts": "change", "/login": "change", "/logout": "change"
   },
   steer: ["draft", "shared"],
-  discard: ["draft", "shared"],
+  >> Only unclaimed editor submissions are known unsent. Shell output is never an editable prompt.
+  recover: { draft: "return", shared: "drop" },
   restore: ["draft"]
 }
 

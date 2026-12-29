@@ -27,9 +27,9 @@ straight to the same agent driver. The Python host supplies credentials, verifie
 hooks, transport, rendering and immediate cancellation. Only the workspace adapter runs model scripts, in a
 separate mlld process without provider credentials. The UI in `firmhand.ui` does not start sessions.
 
-For in-process callers, `firmhand.cli.main(argv)` translates historical options such as `-c`, `--fork-session`,
-`-p -` and `-p TASK --json`. Its print adapter projects native display events, not raw provider responses.
-These calls use the same locked conversation tape and workspace checks as the console. Use `--history SESSION`
+The console, module launchers and `firmhand.cli.main(argv)` use the same session parser. `-c` continues the
+latest native session here. `-p -` reads one task from stdin; empty tasks are rejected before opening a session.
+`-p TASK --json` projects native display events, not raw provider responses. Use `--history SESSION`
 to reconstruct a native conversation, not `trace --verify`, which expects streaming request traces.
 The old REPL is a test-only reference in `tests/reference_repl.py` for historical behavior including rewind and
 snapshot undo. Its tests do not establish native terminal parity. Add launcher tests under `tests/agent/`.
@@ -137,8 +137,10 @@ steers a batch or sends a message. In `--chat` and `-p` the same text remains an
   up to 20 MB and resizes large images to fit the configured budget (at most 4 MB each). Submitted snapshots stay
   with the session across resume, forks and provider changes. `--chat` and `-p` treat paths as ordinary text.
 - PgUp/PgDn scroll through messages. End returns to the latest message.
-- Ctrl-C clears an idle draft or interrupts work. Pending messages are discarded on interruption; send a fresh
-  prompt to continue from a checkpoint. Ctrl-D at an empty idle prompt quits.
+- Ctrl-C clears an idle draft or interrupts work. After a failure or interruption, the first unclaimed message
+  returns to an empty editor. If you were typing, your draft stays in place. Press Up in an empty editor for
+  remaining unsent drafts in order, with their paste and image placeholders. Nothing is sent until you press Enter.
+  Ctrl-D at an empty idle prompt quits.
 
 `--chat` reads one prompt per line until EOF (Ctrl-D) or Ctrl-C at the prompt. Blank lines are ignored. It also
 accepts `--resume SESSION` and `--allow-account-change`. The launcher prints each answer to stdout immediately
@@ -262,7 +264,7 @@ The new connection uses its own model defaults unless overridden. A saved sessio
   Recovery invalidates unfinished submissions and shell jobs from the failed turn. A draft still being
   prepared stays editable; late shell output stays local. Each new chat starts with a fresh terminal.
 - `app/inbox.mld` defines which entries start a prompt, wait for one, steer at a tool boundary, can be
-  reclaimed, or are discarded on interruption. The terminal loads the table once before reading the first
+  reclaimed, or are returned or dropped on interruption. The terminal loads the table once before reading the first
   prompt. Both threads can then claim entries atomically without waiting for mlld under a queue lock. The
   prompt reader holds shared shell output only for the current chat; it never opens a model turn by itself.
 - `app/stream.mld` specializes the same lifecycle for the web/desktop and ACP controllers. They cache the

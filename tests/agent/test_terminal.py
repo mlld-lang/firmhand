@@ -320,7 +320,7 @@ def test_tui_interrupt_retry_after_tool(launch, monkeypatch):
         expect(b"429")
         send(b"\x03")
         expect(b"Interrupted.")
-        # The launcher warns about workspace changes before the inbox discards old submissions.
+        # The launcher warns about workspace changes before the inbox settles old submissions.
         expect(b"tell the model what to do instead")
         assert len(server.requests) == 2
         send(b"Stop here.\r")
@@ -362,8 +362,9 @@ def test_tui_during_tool(launch, screen, interrupt):
     assert Path("started").exists()
     if interrupt:
         send(b"Discard.\r\x03")
-        expect(b"Pending messages discarded")
+        expect(b"Unsent drafts returned")
         assert len(server.requests) == 1
+        send(b"\x03")  # Clear the restored draft before writing the replacement.
     send(b"Explain instead.\r")
     expect(b"Redirected.", final=True)
     assert Path("finished").exists() != interrupt

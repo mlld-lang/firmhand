@@ -13,9 +13,11 @@ import sys
 import threading
 import time
 import unicodedata
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.vi_state import InputMode
@@ -332,6 +334,7 @@ class Composer(tui.InputArea):
     commands = {key: value for _, group in groups for key, value in group.items()}
 
     def __init__(self, host, *, vim):
+        self.returned = deque()
         super().__init__(host, vim=vim, commands=self.commands, files=inputs.FileIndex(Path.cwd()),
                          history=InMemoryHistory(), style=style.pt_style(host.palette), log=host.log)
         self.buffer.read_only = Condition(lambda: bool(host.loading or host.picker or host.switch))
@@ -366,6 +369,8 @@ class Composer(tui.InputArea):
             return [("class:dim", "Esc stops the shell · Ctrl-O shows more")]
         if self.host.viewing and not self.finding:
             return [("class:dim", "Esc back · snapshot frozen until closing")]
+        if self.returned and not self.finding and not self.shell_mode():
+            return [("class:dim", f"{len(self.returned)} unsent · ↑ in an empty input to restore")]
         return super()._hints()
 
     def _accept_menu(self):
@@ -479,11 +484,31 @@ class Composer(tui.InputArea):
         host.images, host.image_paths, host.pastes = {}, {}, {}
         host.log.bottom()
 
+    def return_drafts(self, entries):
+        # Run on the editor thread, after any in-flight submission. Never splice a draft into a
+        # command, or combine independent sets of numbered paste and image placeholders.
+        self.returned.extend(entries)
+        if not self.buffer.text and not self.buffer.read_only():
+            self._restore_next()
+        self.host.console.print("Unsent drafts returned to the editor. Review before sending.", style="warn")
+        self.app.invalidate()
+
+    def _restore_next(self):
+        draft = self.host.restore_draft(self.returned.popleft())
+        self.buffer.restore_document(Document(draft, len(draft)))
+
     def _bindings(self):
         keys = super()._bindings()
         host = self.host
         picking = Condition(lambda: bool(host.picker))
         typing = Condition(lambda: not self.finding)
+
+        returned = Condition(lambda: bool(self.returned) and not self.buffer.text and not host.loading
+                             and not host.switch and not host.queued)
+
+        @keys.add("up", filter=typing & ~picking & returned)
+        def restore(event):
+            self._restore_next()
 
         filtering = Condition(lambda: host.picker_kind == "/model")
 
@@ -691,7 +716,8 @@ class Inbox(queue.Queue):
 
     def configure(self, rules):
         if not (isinstance(rules, dict) and isinstance(rules.get("claim"), dict)
-                and all(isinstance(rules.get(k), list) for k in ("steer", "discard", "restore"))):
+                and isinstance(rules.get("recover"), dict) and set(rules["recover"]) == {"draft", "shared"}
+                and all(isinstance(rules.get(k), list) for k in ("steer", "restore"))):
             raise HistoryError("Could not load terminal inbox rules.")
         self.rules = rules
 
@@ -709,23 +735,26 @@ class Inbox(queue.Queue):
             if not isinstance(entry, (Queued, attachments.Message)):
                 raise HistoryError("Invalid inbox transition.")
             self.queue.popleft()
-            claimed.append(entry.message if isinstance(entry, Queued) else entry)
+            claimed.append(entry)
         return claimed
 
     def steering(self):
         with self.mutex:
-            return self._drain("steer") if self.state.get("steer") else []
+            if not self.state.get("steer"):
+                return []
+            return [entry.message if isinstance(entry, Queued) else entry for entry in self._drain("steer")]
 
     def recover(self, event):
         with self.mutex:
             if not self._step(event):
-                return False, False
+                return [], False
+            drafts = []
             if self.state.get("discard"):
                 self.generation += 1
-                discarded = self._drain("discard")
-            else:
-                discarded = []
-            return bool(discarded), self.state.get("reportCut", False)
+                rules = self.rules["recover"]
+                drafts = [entry for entry in self._drain("recover")
+                          if isinstance(entry, Queued) and rules[self.kind(entry)] == "return"]
+            return drafts, self.state.get("reportCut", False)
 
     def receive(self, stopped):
         # Connection loss doesn't notify the inbox. Don't hang indefinitely or consume the next draft.
@@ -863,10 +892,11 @@ class Terminal(ui.PasteBuffer):
 
     def take_back(self):
         entry = self.messages.take_back()
-        if entry is not None:
-            self.images, self.image_paths, self.pastes = entry.images, entry.paths, entry.pastes
-            return entry.draft
-        return None
+        return self.restore_draft(entry) if entry is not None else None
+
+    def restore_draft(self, entry):
+        self.images, self.image_paths, self.pastes = entry.images, entry.paths, entry.pastes
+        return entry.draft
 
     def start_shell(self, text, share, generation):
         command = self.expand_pastes(text).strip()
@@ -1500,9 +1530,11 @@ class Terminal(ui.PasteBuffer):
                 entry.status = "outcome unknown"
                 self.renderer.tool = None
                 self._publish_tool(entry)
-        discarded, report = self.messages.recover(event)
-        if discarded:
-            self.console.print("Pending messages discarded. Send a new message to continue.", style="warn")
+        drafts, report = self.messages.recover(event)
+        loop = self.app.loop
+        if drafts and loop and not self.closed.is_set():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self.editor.return_drafts, drafts)
         if report:
             self.renderer.interrupted()
 

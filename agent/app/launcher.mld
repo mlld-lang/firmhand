@@ -12,10 +12,11 @@ exe @conversation(tui, resuming, drive) = [
     let @kind = @result.kind
     if @kind == "end" => done @result.code
     if @kind == "reconnect" && @tui => continue "reconnect"
+    let @firstRequest = @mode == "create" || @mode == "restart"
     >> A pipe contains future prompts, not consent to continue an interrupted turn.
     if @kind == "interrupt" && @result.tty && @result.committed => continue "interrupt"
+    if @kind == "interrupt" && @result.tty && @tui && @firstRequest && !@resuming => continue "restart"
     if @kind == "interrupt" => done 130
-    let @firstRequest = @mode == "create" || @mode == "restart"
     if @kind == "failure" && @tui && @firstRequest && !@resuming && !@result.committed => continue "restart"
     if @kind == "failure" && @tui => continue "recover"
     bail "Unexpected session outcome"

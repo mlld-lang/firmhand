@@ -39,7 +39,7 @@ def test_shared_output_waits_for_a_draft_and_stays_in_order(launch, monkeypatch)
     assert not server.requests
 
 
-def test_take_back_only_at_tail_and_discard_on_interrupt(launch):
+def test_take_back_only_at_tail_and_keep_active_paste_on_interrupt(launch):
     server, _ = launch
     with navigation_terminal() as (keys, screen):
         keys.send_text("Start\r")
@@ -58,10 +58,51 @@ def test_take_back_only_at_tail_and_discard_on_interrupt(launch):
         assert screen.queued == ["first"]
         screen.interrupted()
         assert screen.messages.empty()
-        assert any("Pending messages discarded" in screen.log.plain(i) for i in range(len(screen.log.lines)))
+        wait_until(lambda: screen.editor.returned)
+        assert screen.editor.buffer.text == token.rstrip() and screen.pastes == {1: body}
+        assert [entry.draft for entry in screen.editor.returned] == ["first"]
         keys.send_text("\r")
         wait_until(lambda: screen.queued)
         assert screen.prompt() == run.Message(body)
+        keys.send_text("\x1b[A")
+        wait_until(lambda: screen.editor.buffer.text == "first")
+        assert not screen.pastes and not screen.editor.returned and screen.messages.empty()
+    assert not server.requests
+
+
+def test_recovered_drafts_keep_order_and_independent_placeholders(launch, monkeypatch):
+    from firmhand import inputs
+
+    server, _ = launch
+    images = [b"GIF89afirst", b"GIF89asecond"]
+    source = iter(images)
+    monkeypatch.setattr(inputs, "clipboard_image", lambda: next(source))
+    with navigation_terminal() as (keys, screen):
+        keys.send_text("Start\r")
+        wait_until(lambda: screen.queued)
+        screen.prompt()
+        keys.send_text("Already claimed\r")
+        wait_until(lambda: screen.queued)
+        assert screen.steering() == [run.Message("Already claimed")]
+        bodies = ["first " * 300, "second " * 300]
+        for i, body in enumerate(bodies):
+            keys.send_text(f"Same \x16\x1b[200~{body}\x1b[201~\r")
+            wait_until(lambda: len(screen.queued) == i + 1 and not screen.editor.buffer.text)
+        first, second = screen.queued
+        assert first == second and "[Image #1]" in first and "[Pasted text #1" in first
+        screen.failed("Rejected.")
+        wait_until(lambda: screen.editor.buffer.text == first)
+        assert screen.messages.empty() and len(screen.editor.returned) == 1
+        for index, body in enumerate(bodies):
+            if index:
+                keys.send_text("\x1b[A")
+                wait_until(lambda: screen.editor.buffer.text == second)
+            assert screen.messages.empty() and screen.pastes == {1: body}
+            keys.send_text("\r")
+            wait_until(lambda: screen.queued)
+            message = screen.prompt("Done." if index else None)
+            assert message.images == (images[index],) and message.text.endswith(body)
+        assert not screen.editor.returned and screen.messages.empty()
     assert not server.requests
 
 

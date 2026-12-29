@@ -45,7 +45,7 @@ def start(keys, screen):
     assert screen.busy and not screen.stopping
 
 
-def test_interrupt_only_once_and_discard_before_next_turn(launch, monkeypatch):
+def test_interrupt_only_once_and_restore_before_next_turn(launch, monkeypatch):
     server, _ = launch
     signals = []
     with navigation_terminal() as (keys, screen):
@@ -61,7 +61,8 @@ def test_interrupt_only_once_and_discard_before_next_turn(launch, monkeypatch):
             assert signals == [(os.getpid(), signal.SIGINT)]
         screen.interrupted()
         assert not screen.busy and not screen.stopping and screen.messages.empty()
-        keys.send_text("Fresh.\r")
+        wait_until(lambda: screen.editor.buffer.text == "Discard.")
+        keys.send_text("\x03Fresh.\r")
         wait_until(lambda: screen.queued, timeout=3)
         assert screen.prompt() == run.Message("Fresh.")
     assert not screen.busy and not screen.waiting
@@ -165,7 +166,8 @@ def test_cancel_dialog_then_switch_without_carrying_shell_output(launch, monkeyp
     assert not server.requests
 
 
-def test_recovery_requires_fresh_input_after_provider_failure(launch, tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_recovery_requires_fresh_input_after_first_request(launch, tmp_path, monkeypatch, interrupt):
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -177,6 +179,7 @@ def test_recovery_requires_fresh_input_after_provider_failure(launch, tmp_path, 
         monkeypatch.setattr(stream, "isatty", lambda: True)
     send = fakes.send_sse
     screens = []
+    recovered = threading.Event()
 
     class Screen(terminal.Terminal):
         def prompt(self, answer=None):
@@ -186,13 +189,19 @@ def test_recovery_requires_fresh_input_after_provider_failure(launch, tmp_path, 
                 self.messages.put(None)
             else:
                 assert not self.busy and self.messages.empty() and len(server.requests) == 1
-                keys.send_text("Fresh input.\r")
+                recovered.set()
+                wait_until(lambda: self.editor.buffer.text == "Discard this.")
+                keys.send_text("\x03Fresh input.\r")
             return super().prompt(answer)
 
     def reject(handler, events):
         if len(server.requests) == 1:
             keys.send_text("Discard this.\r")
             wait_until(lambda: screens[0].queued, timeout=3)
+            if interrupt:
+                keys.send_text("\x03")
+                recovered.wait(5)
+                return
             return fakes.send_json(handler, 403, {})
         return send(handler, events)
 
