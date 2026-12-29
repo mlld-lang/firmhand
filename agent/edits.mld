@@ -197,4 +197,13 @@ exe @editTransition(event, state, facts) = [
   bail "Unknown transcript edit transition"
 ]
 
-export { @cutContext, @mergeEdit, @pairCalls, @pairMessages, @editTransition }
+>> A rejected prompt can occur more than once; a Chat note can itself be a user row. Identify
+>> only unaccepted suffix positions, relative to each prefix independently. No text leaves the host.
+exe @discardPlan(tail, edited, fallback) = [
+  let @slots = for @prompt in @tail if @prompt => @mx.for.index - @tail.length
+  let @current = { edited: @edited, fallback: @edited && @fallback, pending: false }
+  let @save = @editTransition("checkpoint", @current, {})
+  => { slots: @slots, both: @save.rollback == "extend" }
+]
+
+export { @discardPlan, @cutContext, @mergeEdit, @pairCalls, @pairMessages, @editTransition }

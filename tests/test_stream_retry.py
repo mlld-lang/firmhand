@@ -713,6 +713,52 @@ def test_failed_prompt_after_reasoning_strip_preserves_rollback(client, monkeypa
     assert "previous question" in str(client.sends[-1]) and "new prompt" in str(client.sends[-1])
 
 
+def test_discard_uses_suffix_flags_for_both_views_without_leaking_text(client, monkeypatch):
+    same = {"role": "user", "content": "same private message"}
+    note = {"role": "user", "content": "private Chat notice"}
+    tail = [same, note, same]
+    client.items = [same, *tail]
+    client.rollback = [note, same, *tail]
+    client.edited_pending = True
+    client.prompt_tail = [True, False, True]
+    with client.private_planner() as planner:
+        pure = planner.pure
+
+        def check(module, function, **facts):
+            assert facts == dict(edited=True, fallback=True, tail=[True, False, True])
+            return pure(module, function, **facts)
+
+        monkeypatch.setattr(planner, "pure", check)
+        client.discard_prompts(planner)
+    assert client.items == [same, note] and client.rollback == [note, same, note]
+    assert not client.prompt_tail
+
+
+@pytest.mark.parametrize("slots", [[-1, -1], [-3], [-2, -1], [0, 1], [-3, -4]])
+def test_invalid_discard_plan_cannot_remove_accepted_or_notice_rows(client, slots):
+    planner = Mock()
+    planner.pure.return_value = dict(slots=slots, both=False)
+    client.items = [{"role": "user", "content": text} for text in ("prior", "draft", "notice", "draft")]
+    client.prompt_tail = [True, False, True]
+    with pytest.raises(stream.HistoryError, match="pending prompt plan"):
+        client.discard_prompts(planner)
+    assert len(client.items) == 4 and client.prompt_tail == [True, False, True]
+
+
+def test_stream_acceptance_cannot_restore_history_or_bill_a_bad_receipt(client, monkeypatch):
+    opening = stream.StreamTurn.open_batch
+
+    def corrupt(self, action):
+        action["accepted"]["rollback"] = "restore"
+        return opening(self, action)
+
+    monkeypatch.setattr(stream.StreamTurn, "open_batch", corrupt)
+    client.script = ["done"]
+    with pytest.raises(stream.HistoryError, match="acceptance"):
+        client.run_turn()
+    assert not client.meta["model_calls"]
+
+
 def test_cost_limit_before_first_attempt_does_not_queue_an_instruction(client):
     client.cfg.update(max_cost_usd=1)
     client.meta["cost_usd"] = 1

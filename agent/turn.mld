@@ -22,7 +22,10 @@ exe @viewOpening(cfg, batch, blanks) = [
     cost: @batch.journal.cost_usd, latency: @batch.journal.latency_s
   }
   let @empty = @batch.disposition == "empty" ? { count: @blanks, retry: @batch.more } : {}
-  => { ...@empty, ...@charge, calls: @batch.calls, pending: @batch.pending, disposition: @batch.disposition }
+  => {
+    ...@empty, ...@charge, calls: @batch.calls, pending: @batch.pending, disposition: @batch.disposition,
+    accepted: @editTransition("accepted", {}, {})
+  }
 ]
 
 exe @openingPlan(cfg, batch, blanks) = [

@@ -244,10 +244,6 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
-# The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
-UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
-                      r"must be followed by tool messages responding to each|number of function response parts|"
-                      r"not the same number of function calls and responses", re.I)
 
 
 IMAGE_TOKENS_EST = 1500                # a rough per-image figure for the display's estimate (not billed, not sent)
@@ -401,18 +397,6 @@ def estimate_context(value: Any) -> int:
     return (chars(value) + 3) // 4
 
 
-def context_overflow(exc: Any) -> bool:
-    body = str(getattr(exc, "body", ""))
-    if re.search(r"rate limit|too many requests|throttl", body, re.I):
-        return False
-    return (getattr(exc, "status", None) == 413 or getattr(exc, "code", None) == "context_length_exceeded"
-            or bool(re.search(r"context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|"
-                              r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
-                              r"maximum prompt length|exceeded model token limit|context window exceeds|"
-                              r"reduce the length of the messages|exceeds the available context size|"
-                              r"exceeded the model's context size", body, re.I)))
-
-
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
@@ -422,30 +406,6 @@ class ModelError(Exception):
         self.body = body
         self.code = _auth.error_code(body)
         self.retried_s = 0.0
-
-    def rejects_transcript_edit(self) -> bool:
-        if self.status == 400:
-            # The same diagnostic patterns as the native adapter, without forwarding provider text to the loop.
-            message = error_detail(self.body).lower()
-            return any(re.search(pattern, message) for pattern in CATALOG["edit_rejections"])
-        if self.status == 422:
-            # Only content-schema diagnostics identify the edited history, not tool definitions or model settings.
-            message = error_detail(self.body)
-            return bool(re.search(r"\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?(?=\s|:|$)", message, re.I)
-                        and re.search(r"\b(?:missing field|invalid type|unknown variant|unknown field)\b",
-                                      message, re.I))
-        # A gateway can accept the HTTP request and reject its tool history inside the stream.
-        if self.status != 200 or self.code not in ("validation_error", "invalid_request_error"):
-            return False
-        message = error_detail(self.body)
-        return ("no tool call found for function call output" in message.lower()
-                or bool(UNPAIRED.search(message)))
-
-
-def image_input_error(body: str) -> bool:
-    """Some gateways report image validation as an HTTP 200 stream with an unknown error code."""
-    return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
-                          r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
 
 
 def _connection_problem(exc: BaseException | None) -> str:
@@ -1102,9 +1062,9 @@ class StreamHost(SessionHost):
         """Keep each attachment and its local receipt together, including across WebSocket acknowledgements."""
         message = PendingMessage(text, list(images or []), queue_id)
         with self._inbox_lock:
+            kind = "images" if message.images else "behind" if any(row.images for row in self._inbox) else "text"
             self._inbox.append(message)
-            # Do not let a later text steer overtake an image waiting for the next call.
-            steer = self._steer if not any(row.images for row in self._inbox) else None
+            steer = self._steer if self.steering_rules["live"][kind] else None
         if steer is not None:
             steer(message)
 
@@ -1453,21 +1413,6 @@ class StreamHost(SessionHost):
                 self.save_transcript()
         self.observe("model_call", turn=self.pending_turn or m["turn"])
 
-    def rejection_facts(self, exc):
-        # Provider errors can quote private inputs. The planner receives only fixed diagnostic flags.
-        context = (exc.code == "context_length_exceeded" or re.search(
-            r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
-            r"exceeded the model's context size", exc.body, re.I))
-        message = error_detail(exc.body).lower()
-        reasoning = exc.status == 400 and (exc.code == "invalid_encrypted_content" or any(
-            re.search(pattern, message) for pattern in CATALOG["reasoning_rejections"]))
-        return dict(http=exc.status, overflow=context_overflow(exc), context=bool(context),
-                    usage=exc.code == USAGE_LIMIT_CODE, unpaired=bool(UNPAIRED.search(exc.body)),
-                    effort=bool(re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I)),
-                    image=image_input_error(exc.body), edit=self.edited_pending and exc.rejects_transcript_edit(),
-                    vision=bool(re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)),
-                    reasoning=reasoning)
-
     def apply_stream_repair(self, kind, exc, note):
         if kind == "pairs":
             return bool(self.repair_tool_pairs())
@@ -1503,9 +1448,6 @@ class StreamHost(SessionHost):
             return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                     f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
         return "error", self.failure_text(exc)
-
-    def begin_response(self):
-        self.edited_pending = False      # the API accepted what we sent
 
     def save_stream_checkpoint(self, record=None):
         self.save_transcript()

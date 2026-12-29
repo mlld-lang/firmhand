@@ -16,6 +16,37 @@ exe @providerCode(code) = [
   => { code: @known ? @code : null, status: @status, permanent: @permanent, capacity: @capacity }
 ]
 
+>> Native providers match here. SDKs and sockets apply the same patterns locally: diagnostics can echo
+>> credentials or prompt text. The live loop needs only these bits and an allowlisted code.
+exe @diagnostics(message) = [
+  let @hits = for @key, @pattern in @catalog.diagnostics => { key: @key, hit: @message.match(@pattern) ? true : false }
+  let @flags = @hits.reduce({ ...@acc, [@item.key]: @item.hit }, {})
+  => {
+    ...@flags, explicit: @catalog.edit_rejections.some(@message.match(@item)),
+    reasoning: @catalog.reasoning_rejections.some(@message.match(@item))
+  }
+]
+
+exe @diagnose(http, code, flags) = [
+  let @f = @flags
+  let @validation = @code == "validation_error" || @code == "invalid_request_error"
+  let @unpaired = @f.missing || @f.pairs || @f.counts
+  let @history = @unpaired || @f.orphan
+  >> Generic validation failures never authorize restoring a possibly redacted transcript.
+  let @edit = match @http [
+    400 => @f.explicit || @history
+    422 => @f.path && @f.schema
+    null => @validation && @history
+    * => false
+  ]
+  let @image = @f.image || @f.data || @code.match(/^invalid_image(_\w+)?$/)
+  let @reasoning = @http == 400 && (@code == "invalid_encrypted_content" || @f.reasoning)
+  => {
+    effort: @f.effort, unpaired: @unpaired, edit: @edit && !@f.effort, reasoning: @reasoning,
+    image: @image ? true : false, vision: @f.vision
+  }
+]
+
 >> HTTP dates use IMF-fixdate rather than the RFC 3339 format accepted by parseTime.
 exe @retryAfter(raw, clock) = [
   if !@raw.isString() [ => null ]
@@ -142,4 +173,4 @@ exe @delayPlan(failure, previous, clock, limit, budget, deadline) = [
   => { state: @counters, event: @event }
 ]
 
-export { @providerCode, @retryAfter, @transportFailure, @retryPlan, @delayPlan }
+export { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure, @retryPlan, @delayPlan }

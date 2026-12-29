@@ -533,6 +533,18 @@
       "google-vertex-anthropic"
     ]
   ],
+  "diagnostics": {
+    "effort": "\\b(effort|reasoning_effort)\\b",
+    "path": "\\b(messages|input)(\\[[0-9]+\\]|\\.[0-9]+)(\\.content)?(\\s|:|$)",
+    "schema": "\\b(missing field|invalid type|unknown variant|unknown field)\\b",
+    "orphan": "no tool call found for function call output",
+    "missing": "no tool output found for function call|ids were found without .*tool_result",
+    "pairs": "must be followed by tool messages responding|number of function response parts",
+    "counts": "not the same number of function calls and responses",
+    "image": "input_image image_url normalization error|\\binvalid image\\b|\\binvalid_image(_\\w+)?\\b",
+    "data": "\\bimage data\\b.*\\b(invalid|valid image|decode)\\b",
+    "vision": "\\b(image|vision|multimodal)\\b"
+  },
   "reasoning_rejections": [
     "\\b(invalid|malformed|rejected) (encrypted )?reasoning[ _](content|details|items?|signature)\\b",
     "\\b(invalid|malformed|rejected) (encrypted[ _](content|reasoning)|thinking[ _]signature)\\b",
@@ -544,10 +556,7 @@
   "edit_rejections": [
     "^\\s*(invalid|malformed|bad) (copilot |conversation |chat )?(transcript|history)\\b",
     "^\\s*(conversation |chat )?(transcript|history) (is |was )?(invalid|malformed|rejected)\\b",
-    "\\b(messages|input)(\\[\\d+\\]|\\.\\d+)(\\.content)?: *(missing field|invalid type|unknown (variant|field))\\b",
-    "no tool call found for function call output|no tool output found for function call",
-    "ids were found without .*tool_result|must be followed by tool messages responding",
-    "number of function response parts|not the same number of function calls and responses"
+    "\\b(messages|input)(\\[\\d+\\]|\\.\\d+)(\\.content)?: *(missing field|invalid type|unknown (variant|field))\\b"
   ],
   "provider_codes": {
     "permanent": [

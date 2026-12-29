@@ -100,9 +100,11 @@ def test_minimax_m4_keeps_gateway_routing_and_request_overrides():
 
 
 def test_future_model_generations_preserve_capabilities_without_hardcoded_bumps():
-    # OpenAI GPT-7+ stays steerable
-    assert providers.Responses().steerable(_dummy_agent("gpt-7-astra", "https://api.openai.com/v1")) is True
-    assert providers.Responses().steerable(_dummy_agent("gpt-4o", "https://api.openai.com/v1")) is False
+    from firmhand.host.stream import steering_rules
+    for model, allowed in (("gpt-7-astra", True), ("gpt-4o", False), ("org/GPT-10", True), ("gpt-7x", False)):
+        client = _dummy_agent(model)
+        client.steering_rules = steering_rules()
+        assert providers.Responses().steerable(client) is allowed
     # Claude 6+ takes mid-conversation system messages
     assert providers.takes_system("claude-opus-6") is True
     assert providers.takes_system("my-gw-claude-sonnet-6-5") is True

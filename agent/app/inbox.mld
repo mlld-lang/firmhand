@@ -24,4 +24,12 @@ exe @streamInbox(client) = [
   }
 ]
 
-export { @inbox, @streamInbox }
+>> Match public destination facts locally, including during a locked browser state read. A transport
+>> refusal disables even an explicit opt-in. Images and text behind them wait for the next call.
+exe @steeringRules() = {
+  off: [false, "off"], on: [true, "on"],
+  automatic: { host: "api.openai.com", model: "^gpt-([6-9]|[0-9]{2,})([.-]|$)" },
+  live: { text: true, images: false, behind: false }
+}
+
+export { @inbox, @streamInbox, @steeringRules }

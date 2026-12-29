@@ -169,13 +169,17 @@ class Responses:
         true or false."""
         cfg = agent.cfg
         setting = cfg.get("mid_turn_steering", "auto")
-        if setting in (False, "off") or not getattr(agent, "steerable", False) or getattr(agent, "_ws_off", False):
+        if not getattr(agent, "steerable", False) or getattr(agent, "_ws_off", False):
             return False
-        if setting in (True, "on"):
+        rules = agent.steering_rules
+        if setting in rules["off"]:
+            return False
+        if setting in rules["on"]:
             return True
         host = urllib.parse.urlparse(str(cfg.get("api_base") or "")).hostname
         slug = str(cfg.get("model") or "").split("/")[-1].lower()
-        return host == "api.openai.com" and bool(re.match(r"gpt-(?:[6-9]|\d{2,})(?:[.\-]|$)", slug))
+        auto = rules["automatic"]
+        return host == auto["host"] and bool(re.match(auto["model"], slug))
 
     def ws_responses(self, agent: Any, url: str, headers: dict[str, str], body: dict[str, Any]
                      ) -> Iterator[tuple[dict[str, Any], list[PendingMessage]]]:

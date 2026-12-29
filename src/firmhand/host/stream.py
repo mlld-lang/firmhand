@@ -5,6 +5,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import ssl
 import time
 from functools import cache
@@ -20,6 +21,12 @@ from .sessions import conversation, has_history, native_context, status_facts
 from .stream_history import Recorder, restore
 from .transfer import Destination
 from .workspace import WorkspaceTools
+
+
+@cache
+def steering_rules():
+    with pinned_project(AGENT_DIR), contextlib.closing(History(interpreter(), project())) as planner:
+        return planner.pure("app/inbox.mld", "steeringRules")
 
 
 @cache
@@ -70,6 +77,26 @@ def rejection_diagnostic(error):
     return agent.ModelError(error.status, json.dumps({"error": diagnostic}))
 
 
+def diagnostic_flags(error):
+    # The same private pattern matches as retry.mld, without moving even a truncated error over RPC.
+    message = agent.error_detail(error.body).lower()
+    catalog = providers.CATALOG
+    flags = {key: bool(re.search(pattern, message)) for key, pattern in catalog["diagnostics"].items()}
+    flags["explicit"] = any(re.search(pattern, message) for pattern in catalog["edit_rejections"])
+    flags["reasoning"] = any(re.search(pattern, message) for pattern in catalog["reasoning_rejections"])
+    flags["reasoning"] |= error.code == "invalid_encrypted_content"
+    body = error.body.lower()
+    context = re.search(r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
+                        r"exceeded the model's context size", body)
+    overflow = re.search(r"context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|"
+                         r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
+                         r"maximum prompt length|exceeded model token limit|context window exceeds|"
+                         r"reduce the length of the messages|exceeds the available context size|"
+                         r"exceeded the model's context size", body)
+    return dict(http=error.status, diagnostics=flags, overflow=bool(overflow), context=bool(context),
+                throttled=bool(re.search(r"rate limit|too many requests|throttl", body)))
+
+
 def result_text(provider, item, key, withheld):
     # Only a single result for the pending slot can enter history, never extra content alongside a marker.
     match provider, item:
@@ -95,6 +122,7 @@ def result_text(provider, item, key, withheld):
 class StreamingClient(agent.StreamHost):
     def __init__(self, root=agent.H):
         super().__init__(root)
+        self.steering_rules = steering_rules()
         self.destination = Destination()
         self.prompt_tail = []
         self.sdk_display = None
@@ -203,15 +231,19 @@ class StreamingClient(agent.StreamHost):
         if self.prompt_tail and len(self.items) > before:
             self.prompt_tail.append(False)
 
-    def discard_prompts(self):
-        # Prefix repairs can move the pending inputs, and Chat notes are themselves user rows. Track the
-        # appended suffix, never match by text or role: an identical earlier prompt may already be accepted.
+    def discard_prompts(self, planner):
         if not self.prompt_tail:
             return
-        copies = [self.items]
-        if self.edited_pending and self.rollback is not None:
-            copies.append(self.rollback)
-        slots = [i - len(self.prompt_tail) for i, prompt in enumerate(self.prompt_tail) if prompt]
+        plan = planner.pure("edits.mld", "discardPlan", tail=self.prompt_tail, edited=self.edited_pending,
+                            fallback=self.rollback is not None)
+        slots = plan.get("slots")
+        size = len(self.prompt_tail)
+        if (not isinstance(slots, list) or len(slots) != sum(self.prompt_tail)
+                or any(type(i) is not int or not -size <= i < 0 or not self.prompt_tail[i] for i in slots)
+                or slots != sorted(set(slots))
+                or plan.get("both") is not (self.edited_pending and self.rollback is not None)):
+            raise HistoryError("Invalid pending prompt plan")
+        copies = [self.items, self.rollback] if plan["both"] else [self.items]
         for rows in copies:
             if len(rows) < len(self.prompt_tail) or any(rows[i].get("role") != "user" for i in slots):
                 raise HistoryError("Invalid pending prompt boundary")
@@ -802,12 +834,11 @@ class StreamTurn(WorkspaceTools):
                 facts.update(kind="network", local=agent.refused_here(exc, host.cfg.get("api_base")),
                              disconnected=agent.connection_failure(exc))
         if isinstance(self.error, agent.ModelError):
-            facts.update(host.rejection_facts(rejection_diagnostic(self.error)))
+            facts.update(diagnostic_flags(rejection_diagnostic(self.error)), edited=host.edited_pending)
             repair = getattr(exc, "repair", None)
             if isinstance(repair, dict):
                 # Native SSE discards the original error after classifying it in the provider interpreter.
-                facts["edit"] |= host.edited_pending and repair.get("edit") is True
-                facts["image"] |= repair.get("images") is True
+                facts["repair"] = {k: repair.get(k) is True for k in ("edit", "images")}
         facts["websocket"] = getattr(host, "_last_transport", None) == "websocket" and not host._ws_off
         self.facts = facts
         return {"failure": facts, "serial": self.serial}
@@ -944,8 +975,10 @@ class StreamTurn(WorkspaceTools):
                 or not number(balance["model_latency_s"]) or not number(action.get("latency"))
                 or "cost" not in action or (action["cost"] is not None and not number(action["cost"]))):
             raise HistoryError("Invalid streaming charge")
+        accepted = History.validate_edit("accepted", action.get("accepted"))
         host.meta["turn"], host.pending_turn = host.pending_turn, None
-        host.begin_response()
+        host.edited_pending = accepted["edited"]
+        host.rollback = None
         host.meta.update({k: int(v) for k, v in totals.items()})
         host.meta.update(balance)
         host.context_est = None
@@ -1136,7 +1169,7 @@ class StreamTurn(WorkspaceTools):
         outcome = json.loads(frame["result"]["output"])
         status = outcome["status"]
         if outcome["discard"]:
-            host.discard_prompts()
+            host.discard_prompts(self.planner)
         if self.failure and status in ("unaccepted", "refused", "empty"):
             return self.failure
         if status in ("stopped_max_turns", "stopped_max_cost"):

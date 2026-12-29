@@ -647,3 +647,16 @@ def test_reasoning_repair_keeps_required_tool_signatures(provider_call):
     fixed = plan(rows)["items"]
     assert fixed[:-1] == [msg, tool] and fixed[-1]["role"] == "developer"
     assert plan(fixed) is None
+
+
+@pytest.mark.parametrize("message", [
+    "messages[10].content: invalid type", "no tool output found for function call",
+    "invalid image or invalid reasoning signature", "invalid history", "reasoning_effort: invalid image",
+    "number of function response parts is wrong", "the image data could not decode", "invalid input[0].name",
+])
+def test_private_and_native_diagnostic_matches_agree(provider_call, message):
+    from firmhand.host.stream import diagnostic_flags
+    from firmhand.runtime.agent import ModelError
+    flags = diagnostic_flags(ModelError(400, message))["diagnostics"]
+    assert all(type(value) is bool for value in flags.values())
+    assert provider_call("diagnostics", module="./retry.mld", message=message) == flags

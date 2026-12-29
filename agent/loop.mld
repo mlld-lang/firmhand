@@ -8,7 +8,7 @@ import { @sdkBody, @sdkReply } from "./providers/copilot.mld"
 import { @complete, @digest, @failure } from "./providers/openai.mld"
 import { @apiComplete } from "./providers/completion.mld"
 import { @settings } from "./settings.mld"
-import { @retryPlan, @providerCode } from "./retry.mld"
+import { @retryPlan, @providerCode, @diagnose } from "./retry.mld"
 import { @received, @responsePlan } from "./response.mld"
 import { @openingPlan, @commitPlan } from "./turn.mld"
 import { @advance, @userItem, @recoveryNotes, @turnRoute } from "./transcript.mld"
@@ -104,10 +104,15 @@ exe @recover(failure, serial, repair) = [
 exe @failureFacts(result) = [
   let @facts = @result.failure
   let @category = @providerCode(@facts.code)
+  let @http = @facts.http == 200 ? null : @facts.http
+  let @bits = @facts.diagnostics ? @diagnose(@http, @facts.code ?? "", @facts.diagnostics) : {}
   => {
-    ...@facts, permanent: @category.permanent, capacity: @category.capacity, rate: @category.status == "rate_limit",
+    ...@facts, ...@bits, edit: @facts.edited && (@bits.edit || @facts.repair.edit),
+    image: @bits.image || @facts.repair.images,
+    permanent: @category.permanent, capacity: @category.capacity, rate: @category.status == "rate_limit",
     usage: @facts.usage || @category.status == "usage_limit",
-    overflow: @facts.overflow || @category.status == "context_full"
+    overflow: @category.status == "context_full" ||
+      (!@facts.throttled && (@facts.http == 413 || @facts.overflow))
   }
 ]
 
