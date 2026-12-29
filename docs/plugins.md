@@ -13,6 +13,9 @@ Proposed entry point: `$FIRMHAND_HOME/init.mld` (normally `~/.firmhand/init.mld`
 users extend or override them. Move built-ins such as skill discovery onto the same interfaces incrementally.
 Keep machine-managed state, credentials and session history separate. Firmhand never rewrites the user's program.
 
+Firmhand can ship a standard set of plugins enabled by default. They use the same interfaces as user-installed
+plugins. Shipping a plugin does not make it a core dependency or mark it required for a session.
+
 For example, this illustrates composition, **not a settled API or an available package**:
 
 ```mlld
@@ -44,6 +47,9 @@ can read run inputs. Do not claim isolation between plugins until the runtime bo
   A passive observer cannot approve work. A missing verdict is not an allow.
 - **Provide** skills and explicit mlld functions for services such as decision lookup. Expose only the intended
   interface to model scripts. Keep recording, session binding and guard callbacks private to the parent.
+- **Contribute named user actions** such as initializing a project, reviewing changes or invoking a skill.
+  A terminal can present `/init` and `/review`; Fray can offer the same actions in a command palette. Clients
+  choose the syntax. Registration alone neither runs the action nor exposes a new tool to the model.
 - **Contribute context** through independently configurable, attributed additions: trusted static system prompt
   addenda, initial session context and runtime messages. Do not promote service responses to system instructions,
   fabricate user messages or rewrite history. Model-visible changes need separate review before implementation.
@@ -110,6 +116,22 @@ Use a disposable repository with a rule requiring the model to read a pinned ski
 
 Firmhand supplies the facts. Opgate owns policy interpretation, evidence extraction, receipts and Git integration.
 Test against a local fake first, then verify the adapter against Opgate itself. No real model calls are needed.
+
+## Workspace history acceptance case
+
+Use a disposable worktree to test a plugin that provides snapshots, diffs and undo. The trusted host supplies
+scoped file operations. A passive notification after a write is too late to guarantee a checkpoint.
+
+1. Run one interaction with several tool batches. Delay checkpoint acknowledgment and verify that no operation
+   covered by the checkpoint can change files before it is ready. If preparation fails, apply the availability
+   rules above. Never claim undo coverage for work that proceeded without a checkpoint.
+2. Compare the files with the checkpoint. Viewing the diff, reopening the session or
+   [revising working context](native-application.md#context-revisions-and-rewind) must not restore files.
+3. Edit a changed file by hand. Request undo and verify the client shows the conflict. Cancellation leaves files
+   untouched. Require explicit authorization for the selected restoration, including any overwrite, and preserve
+   intervening edits for recovery. Record the restoration as a new effect, not a deletion of prior history.
+4. Lose the reply after a restore changes a file. Resume and verify the outcome is reported as unknown and the
+   restore is not repeated.
 
 ## Dependencies and open decisions
 

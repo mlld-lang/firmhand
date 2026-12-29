@@ -34,6 +34,18 @@ a host can run several independent sessions concurrently. Only one writer may ad
 3. **Switch or close.** End the instance, close its plugin resources and release ownership. Switching back means
    resuming with fresh live state, not reusing another session's callbacks, pending questions or MCP connection.
 
+## Context revisions and rewind
+
+Distinguish three intents even if a client offers them together:
+
+- **Revise working context.** Validate an edit or restore an earlier checkpoint as a new revision in the same
+  session. Record its source and author. The next request uses the revised context; earlier events stay on tape.
+- **Fork a conversation.** Start a new session from a verified checkpoint. Leave the original session intact.
+- **Restore workspace files.** Request a separate, authorized write through a capability such as
+  [workspace history](plugins.md#workspace-history-acceptance-case). Neither revising nor forking changes files.
+
+None of these actions erases policy history or establishes that an earlier operation never happened.
+
 ## One governed execution path
 
 Today [dispatch.mld](../agent/dispatch.mld) chooses between the host workspace service and
@@ -77,6 +89,24 @@ Use mlld's native `ask` for Firmhand, plugin and model questions. Show the origi
 asker and support both waiting for an answer and continuing unrelated work. The asker owns whether to ask again
 on resume. A model question never grants authority; policy reviews remain separate. If a headless host cannot
 answer a blocking question, return it unresolved or stop safely. Never assume consent or replay the operation.
+
+### Input delivery
+
+Track each submission, including steering, by a stable identity rather than its text. **Accepted** means the
+application took responsibility for the input. It is **pending** while awaiting delivery. On interruption,
+failure or handoff, report what the owner can establish:
+
+- **Delivered:** the input reached the provider through a request or live steering. Do not queue it again.
+- **Undelivered:** the input is known not to have been sent. Return it to the authorized client as an editable
+  draft, preserving order and attachments. Sending it requires a new submission.
+- **Uncertain:** delivery may have occurred. Surface the uncertainty; never infer non-delivery from a lost reply
+  or automatically resubmit the input.
+
+### Headless output
+
+Headless JSON is a client projection of the same application events, not a separate event producer. Preserve
+ordering, durable identities and the explicit interaction outcome. Apply recipient restrictions before encoding.
+Printing a question or event does not answer it or acknowledge a write.
 
 ## First acceptance test: hand off a session after a lost reply
 
