@@ -27,7 +27,7 @@ with model authorship and host modules in an isolated temporary directory, witho
 `-p`, `--chat` and `--tui` use the configured provider and run scripts in the current directory.
 Run the launcher from a trusted installation. To work in another folder, invoke it by absolute path from there.
 
-The console, module and frozen launchers enter `firmhand.host.driver.console`. Interactive sessions use
+The console and module launchers enter `firmhand.host.driver.console`. Interactive sessions use
 `app/launcher.mld` for session transitions and `app/application.mld` for the prompt loop. One-shot prompts go
 straight to the same agent driver. The Python host supplies credentials, verified history, file and session locks,
 hooks, transport, rendering and immediate cancellation. Only the workspace adapter runs model scripts, in a
@@ -287,7 +287,7 @@ set of environment variables to the script process. Editing the session's `mlld_
   reclaimed, or are returned or dropped on interruption. The terminal loads the table once before reading the first
   prompt. Both threads can then claim entries atomically without waiting for mlld under a queue lock. The
   prompt reader holds shared shell output only for the current chat; it never opens a model turn by itself.
-- `app/stream.mld` specializes the same lifecycle for the web/desktop and ACP controllers. They cache the
+- `app/stream.mld` specializes the same lifecycle for the web and ACP controllers. They cache the
   pure table per client type. Web accepts steering and separate follow-up turns; ACP rejects a second prompt.
   Live WebSocket receipts and boundary delivery carry the local draft ID, never sent to the provider. A failed
   or stopped turn drains the transport inbox and returns unclaimed drafts with their images. The host reserves
@@ -523,7 +523,7 @@ against Python reference behavior using loopback fake providers and a mocked Cop
 
 ### Streaming clients
 
-Web, desktop and ACP enter `loop.mld` through `host.stream.StreamingClient`. Sessions use the same private
+Web and ACP enter `loop.mld` through `host.stream.StreamingClient`. Sessions use the same private
 conversation tape as the console and standalone launcher. `session-view.mld` converts between canonical tape
 items and provider-shaped editing views. An unchanged `transcript.json` can be reused when its digest matches
 the checkpoint; a missing file is reconstructed from the tape. Rewinds and shared shell context update the
@@ -541,7 +541,7 @@ including for a bare array of items. Branch and rewind locate the selected messa
 changing either one. Only matching positions and counts go to the cut planner; the rollback buffer is not
 part of the streaming exchange.
 
-Web, desktop and ACP pin the provider, endpoint, gateway account and sign-in to a session-scoped
+Web and ACP pin the provider, endpoint, gateway account and sign-in to a session-scoped
 fingerprint. A changed destination (including a replaced API key), or an older conversation without a pin,
 requires confirmation before the next submission. The web composer keeps a cancelled draft; ACP uses
 `session/request_permission` with one-time choices. Approval is bound to the destination and working file,

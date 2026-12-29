@@ -143,7 +143,7 @@ Both suites must pass before merging code changes. In addition:
 - Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
 - Keep a change, its tests and its documentation together. Split work where reviewers can evaluate a distinct
   outcome on its own, not to meet a target number of open PRs or stack layers.
-- For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
+- For visual or interactive changes (CLI/TUI, web UI, HTML export), attach a before/after screenshot,
   terminal snippet, or short recording in the pull request description.
 
 AI-assisted pull requests are welcome. Please test the change yourself, describe in plain language what changed and
@@ -154,13 +154,12 @@ loads [AGENTS.md](AGENTS.md), and disclose AI assistance in the pull request tem
 
 ```
 agent/                   canonical mlld agent, providers, tool dispatch and conversation history
-src/firmhand/host/       driver.console launches the CLI; stream.py adapts the loop for web, desktop and ACP
+src/firmhand/host/       driver.console launches the CLI; stream.py adapts the loop for web and ACP
 src/firmhand/runtime/    shared stdlib session, workspace and transport primitives
 src/firmhand/cli.py      utility commands; ui.py rendering; tui.py input and pickers;
                          session.py sessions and first-message context; export.py the HTML export
 src/firmhand/control.py  a session driven by a program; server.py and web/ the browser interface on top of it
 src/firmhand/mcp.py      MCP client behind `firmhand mcp`
-desktop/                 Electron shell around `firmhand web`
 src/firmhand/prompt.md   hosted system prompt; agent/prompt.md is the standalone source
 src/firmhand/integrations/harbor.py   Harbor adapter for benchmark runs
 tests/                   offline tests against scripted fake model APIs
@@ -180,4 +179,4 @@ Security problems are not reported in issues: see [SECURITY.md](SECURITY.md).
 
 ## Releases
 
-See [the release checklist](docs/releasing.md) for mandatory checks, desktop dependency overrides and platform targets.
+See [the release checklist](docs/releasing.md) for mandatory checks and platform targets.

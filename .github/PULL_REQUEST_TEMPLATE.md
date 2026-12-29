@@ -9,7 +9,7 @@
 - Before: what happens today?
 - After: what changes for the user? -->
 
-## Visual proof (UI / TUI / Web / Desktop / export changes)
+## Visual proof (UI / TUI / Web / export changes)
 
 <!-- Attach a before/after screenshot, terminal snippet, or short recording. Write "N/A" for backend-only changes. -->
 

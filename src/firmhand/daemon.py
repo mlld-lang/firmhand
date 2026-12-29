@@ -1,7 +1,7 @@
-"""The browser interface's server kept running in the background, for the desktop app.
+"""Background server for `firmhand web --background`.
 
-Quitting the app (or closing its window) leaves the server, and every turn running in it, going; opening the app
-again finds the server through ~/.firmhand/web.json and shows the same page. The server ends by itself once nothing
+Closing a browser tab leaves the server and its running turns intact. The next invocation finds the server
+through ~/.firmhand/web.json and returns its address. The server ends by itself once nothing
 has run in it and no page has been open for IDLE_S. A server of an older build is replaced when it is idle, and
 kept (and used) while it is working, so an update never cuts a running turn.
 """
@@ -12,7 +12,6 @@ import http.client
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -37,10 +36,6 @@ def build_id() -> str:
         return os.environ["FIRMHAND_WEB_BUILD"]
     root = Path(__file__).resolve().parent
     h = hashlib.sha256()
-    if getattr(sys, "frozen", False):
-        with open(sys.executable, "rb") as binary:
-            for block in iter(lambda: binary.read(1_000_000), b""):
-                h.update(block)
     for p in sorted(root.rglob("*")):
         if p.is_file() and "__pycache__" not in p.parts and p.suffix not in (".pyc",):
             h.update(str(p.relative_to(root)).encode())
@@ -107,10 +102,9 @@ def ensure(cwd: Path) -> dict[str, Any]:
         pass
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(log_fd, "ab") as log:
-        command = ([sys.executable, "web", "--daemon"] if getattr(sys, "frozen", False)
-                   else pylaunch.module_command("firmhand", "web", "--daemon"))
+        command = pylaunch.module_command("firmhand", "web", "--daemon")
         subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, env=pylaunch.child_env(),
-                         stdout=log, stderr=log, start_new_session=True)   # its own session: it outlives the app
+                         stdout=log, stderr=log, start_new_session=True)   # its own session: it outlives the launcher
     end = time.time() + START_TIMEOUT_S
     while time.time() < end:
         state = read_state()

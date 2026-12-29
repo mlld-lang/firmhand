@@ -835,7 +835,7 @@ def cmd_acp(args: argparse.Namespace) -> int:
 
 
 def cmd_web(args: argparse.Namespace) -> int:
-    """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
+    """Serve the browser interface or return the address of a background server."""
     from firmhand import daemon, server
     if args.daemon:
         return daemon.serve(Path.cwd())
@@ -1133,7 +1133,6 @@ def credential_commands(sub: Any, *, google: bool = True) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
-        # The frozen launcher and python -m firmhand.cli share the installed entry point.
         from firmhand.host.driver import console
         return console()
     raw = list(argv)
@@ -1203,11 +1202,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
     p.add_argument("--background", action="store_true",
-                   help="for the desktop app: use the server running in the background, or start one that outlives "
-                        "the app, and print its address as one JSON line")
+                   help="start or reuse a background server and print its address as one JSON line")
     p.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)   # the background server itself
-    p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
-                   "(what the desktop app uses)")
+    p.add_argument("--json", action="store_true", help="print the address as one JSON line without opening a browser")
     p.set_defaults(func=cmd_web)
     p = sub.add_parser("stats", help="token use: Firmhand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")

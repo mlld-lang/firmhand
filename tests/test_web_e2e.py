@@ -943,7 +943,7 @@ def test_web_e2e_a_failed_turn_is_tried_again_with_the_same_message(tmp_path, is
     assert json.dumps(bodies[1]["input"]).count("count the files") == 1
 
 
-def test_web_e2e_find_in_the_conversation_opens_folded_work_and_the_sidebar_searches_conversations(
+def test_web_e2e_sidebar_searches_conversations(
         tmp_path, isolated_home, chrome_page):
     srv = FakeResponses([[call("mlld", 1, source="run cmd { echo needle-in-output }")],
                          [say("All done, nothing else.")]])
@@ -956,14 +956,6 @@ def test_web_e2e_find_in_the_conversation_opens_folded_work_and_the_sidebar_sear
         # the turn is folded (the runs inside it stand open, for the one click that opens it)
         assert chrome_page.eval("[...document.querySelectorAll('#log > details')].every((d) => !d.open)")
         assert not chrome_page.eval("[...document.querySelectorAll('#log .step')].some((d) => d.checkVisibility())")
-        chrome_page.eval("openFind()")                    # the desktop app's ⌘F
-        chrome_page.call("Input.insertText", {"text": "NEEDLE-in"})
-        # two: the command and its output
-        chrome_page.wait_for("document.getElementById('findcount').textContent === '1 of 2'")
-        assert chrome_page.eval("CSS.highlights.get('find-here').size") == 1
-        assert chrome_page.eval("[...document.querySelectorAll('#log details')].some((d) => d.open)")
-        _press(chrome_page, "Escape", 27)
-        assert chrome_page.eval("document.getElementById('findbar').hidden && document.activeElement.id") == "input"
         chrome_page.eval("search(true)")                  # ⌘K: words of the reply, not of the name
         chrome_page.call("Input.insertText", {"text": "nothing else"})
         chrome_page.wait_for("Boolean(document.querySelector('#sessions .row.hit .line'))", timeout=10)
@@ -1074,7 +1066,7 @@ def test_web_e2e_two_tabs_on_one_session_stay_in_step(tmp_path, isolated_home, c
         c = hub.controller(sid)
         c.send("sleep a while")                             # from the other tab (the API, as it would)
         chrome_page.wait_for(busy)                           # this tab shows the model working: Esc can stop it
-        chrome_page.eval("openFind()")                       # Esc closes what is open, before it stops anything
+        chrome_page.eval("search(true)")                       # Esc closes what is open, before it stops anything
         _press(chrome_page, "Escape", 27)
         assert chrome_page.eval(busy) and not chrome_page.eval("view.state.stopping")
         chrome_page.wait_for(f"!{busy}", timeout=20)

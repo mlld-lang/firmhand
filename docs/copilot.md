@@ -38,7 +38,7 @@ code. Authorize the sign-in in your browser; `--no-browser` prints the URL witho
 selects a specific model from `firmhand models --provider copilot`.
 Reasoning effort is sent only to models whose Copilot capabilities support it; Auto uses its own routing defaults.
 
-In the terminal, `/login` also offers GitHub Copilot. In the browser or desktop interface, open **Models → Add
+In the terminal, `/login` also offers GitHub Copilot. In the browser interface, open **Models → Add
 connection → GitHub Copilot**. Both ask the same storage question before a device code is shown, and the device code
 stays visible until sign-in finishes. The backend running that
 interface must have the optional SDK installed; installing it into a different Python environment is not enough.
@@ -82,7 +82,7 @@ Images must use inline data URLs, not remote URLs or paths.
 
 The mlld agent converts the editable transcript into SDK history events. All clients receive only progress while
 Copilot is working. After the final managed-policy check, mlld validates the message chunks, joins the answer and
-de-duplicates tool requests by ID. Web, desktop and ACP show the accepted answer once, not provisional text or
+de-duplicates tool requests by ID. Web and ACP show the accepted answer once, not provisional text or
 reasoning. Interrupting the request leaves no partial answer. Visible conversation and tool history are preserved,
 not provider-private opaque reasoning state. The SDK's request serializer still belongs to the official runtime;
 this is not a promise of byte-identical requests across different backends.

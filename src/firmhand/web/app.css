@@ -119,21 +119,6 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 #app.drawer { grid-template-columns: 264px minmax(0, 1fr) minmax(380px, 42%); }
 #side { background: var(--side); border-right: 1px solid var(--hair); padding: 16px 12px 12px; display: flex;
         flex-direction: column; gap: 8px; min-height: 0; }
-.drag { display: none; }
-/* in the desktop app on macOS there is no title bar: the window's buttons sit over the sidebar, and the top edges
-   of the page are what the window is dragged by */
-.desktop.mac #side { padding-top: 46px; }
-.desktop.mac .drag { display: block; position: absolute; top: 0; left: 0; width: 264px; height: 40px;
-                     -webkit-app-region: drag; }
-.desktop.mac #head, .desktop.mac #drawer > header { -webkit-app-region: drag; }
-.desktop.mac #head button, .desktop.mac #head h1, .desktop.mac #drawer > header button {
-  -webkit-app-region: no-drag; }
-/* what opens over the page is clicked, not dragged by. The window's drag regions are worked out from the page
-   under a dialog or a menu, and win over it: Settings' close button, over the header in a window 800 points tall,
-   moved the window instead of closing. While one is open, the edges are not drag regions at all. */
-.desktop.mac dialog, .desktop.mac .pop, .desktop.mac #toasts, .desktop.mac #scrim { -webkit-app-region: no-drag; }
-.desktop.mac:has(dialog[open]) :is(#head, #drawer > header, .drag),
-.desktop.mac:has(body > .pop) :is(#head, #drawer > header, .drag) { -webkit-app-region: no-drag; }
 .brand { display: flex; align-items: center; justify-content: space-between; padding: 2px 0 12px 8px; }
 .brand-tools { display: flex; gap: 2px; }
 .logo { display: block; line-height: 0; }
@@ -285,18 +270,6 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 #log > * { max-width: 760px; margin-left: auto; margin-right: auto; }
 #latest { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + 10px);
           box-shadow: var(--shadow); z-index: 2; }
-
-/* ---- find in the conversation (the desktop app's ⌘F: Electron has none of its own) ---- */
-#findbar { position: absolute; top: 52px; right: 16px; z-index: 5; display: flex; align-items: center; gap: 4px;
-           padding: 4px 6px; background: var(--raised); border: 1px solid var(--hair);
-           border-radius: 10px; box-shadow: var(--shadow); max-width: calc(100% - 32px); }
-#findbar[hidden] { display: none; }
-#findtext { width: 220px; min-width: 0; border: 0; outline: 0; background: none; color: var(--ink); font: inherit;
-            font-size: 13px; padding: 4px 6px; }
-#findcount { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; min-width: 44px;
-             text-align: right; }
-::highlight(find) { background: color-mix(in srgb, var(--amber) 35%, transparent); color: inherit; }
-::highlight(find-here) { background: var(--amber); color: #000; }
 
 /* ---- welcome ---- */
 .welcome { padding: 24px 0 0; text-align: center; color: var(--muted); }
@@ -843,7 +816,6 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
 #app.noside.drawer { grid-template-columns: minmax(0, 1fr) minmax(380px, 42%); }
 #app.noside #side { display: none; }
 #app.noside #menu { display: inline-flex; }
-.desktop.mac #app.noside #head { padding-left: 84px; }   /* clear of the window's buttons */
 #scrim { display: none; position: fixed; inset: 0; z-index: 11; background: rgba(10, 10, 14, .4); }
 /* the sidebar over the page, on a phone and beside the drawer below */
 @media (max-width: 1320px) and (min-width: 761px) {
@@ -855,7 +827,6 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
   #app.drawer.nav #side { transform: none; box-shadow: var(--shadow); }
   #app.drawer.nav #scrim { display: block; }
   #app.drawer #menu { display: inline-flex; }
-  .desktop.mac #app.drawer #head { padding-left: 84px; }
 }
 @media (max-width: 760px) {
   #app, #app.drawer, #app.noside, #app.noside.drawer { grid-template-columns: minmax(0, 1fr); }
@@ -866,7 +837,6 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
   #drawer { position: fixed; inset: 0 0 0 auto; width: min(640px, 100vw); z-index: 12; box-shadow: var(--shadow); }
   #menu { display: inline-flex; }
   #head, #log, #dock { padding-left: 14px; padding-right: 14px; }
-  .desktop.mac #head { padding-left: 84px; }          /* clear of the window's buttons */
   #hint span:last-child { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -912,8 +882,6 @@ dialog.picture::backdrop { background: rgba(10, 10, 14, .78); }
 .picture-scale { min-width: 4em; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
 .picture-actions { display: flex; gap: 4px; padding-left: 12px; border-left: 1px solid rgba(255, 255, 255, .24); }
 .picture-actions .icon, .picture-close { width: 32px; padding: 0; }
-.picture-menu { cursor: default; color: var(--ink); }
-.picture-menu kbd { margin-left: auto; color: var(--muted); font: inherit; font-size: 12px; }
 .picture-stage { grid-area: 2 / 1; display: flex; align-items: center; justify-content: center; min-width: 0;
                  min-height: 0; overflow: hidden; touch-action: none; user-select: none; overscroll-behavior: contain; }
 .picture-stage img { display: block; flex: none; max-width: 100%; max-height: 100%;
@@ -1012,8 +980,6 @@ a, .file-open { color: var(--link); }
 #thumbs .file-card { position: relative; flex: 0 1 232px; min-width: 0; max-width: 100%; margin: 0;
   align-self: flex-start; border: 1px solid var(--hair); border-radius: 12px; background: var(--raised);
   overflow: hidden; }
-#thumbs .file-card-preview { display: block; width: 100%; height: 112px; object-fit: cover; object-position: top;
-  background: var(--side); border-bottom: 1px solid var(--hair); }
 #thumbs .file-card-caption { display: flex; align-items: center; gap: 9px; padding: 11px 8px 11px 12px; }
 #thumbs .file-card-type { display: flex; flex: none; color: var(--muted); }
 #thumbs .file-card-type .i { width: 24px; height: 24px; }
@@ -1089,7 +1055,7 @@ a, .file-open { color: var(--link); }
 #side { position: relative; }
 #drawer { position: relative; }
 .resize-handle { position: absolute; top: 0; bottom: 0; width: 7px; z-index: 4; touch-action: none;
-  cursor: col-resize; -webkit-app-region: no-drag; }
+  cursor: col-resize; }
 .resize-side { right: -3px; }
 .resize-drawer { left: -3px; }
 .resize-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px;
@@ -1124,8 +1090,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 
 /* the opening animation (splash.js): the page's background, light or dark, until the logo flies to the sidebar */
-#splash { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: center; background: var(--bg);
-          -webkit-app-region: no-drag; }
+#splash { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: center; background: var(--bg); }
 #splash svg { display: block; width: min(56vw, 600px); height: auto; overflow: visible; transform-origin: 0 0;
               will-change: transform; }
 #splash .word { opacity: 0; }
@@ -1165,7 +1130,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 .pop { animation: pop-in var(--swift) var(--ease); transform-origin: top right; }
 #popup.menu { animation: rise-in var(--swift) var(--ease); }
 .timeline-preview { animation: pop-in var(--swift) var(--ease); transform-origin: left center; }
-#findbar { animation: rise-in var(--swift) var(--ease); }
 #notice { animation: rise-in var(--swift) var(--ease); }
 #latest { animation: latest-in var(--swift) var(--ease); }
 @keyframes latest-in { from { opacity: 0; transform: translateX(-50%) translateY(6px); } }

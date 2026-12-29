@@ -1,11 +1,13 @@
-# Browser and desktop interface
+# Browser interface
 
-The browser and desktop share the same interface. These controls are for the person using Firmhand; they do not
-add model tools, change messages, or introduce automatic agent workflows.
+These controls are for the person using Firmhand. They do not add model tools, change messages, or introduce
+automatic agent workflows.
 
-Both clients require [a separate mlld installation](../README.md#running) on the machine running `firmhand web`.
-The server needs `mlld` on its `PATH` or `FIRMHAND_MLLD_BIN` set to the executable’s absolute path. A desktop
-launcher may use a different `PATH` from your terminal.
+Run `firmhand web` on a machine with [mlld installed](../README.md#running).
+The server needs `mlld` on its `PATH` or `FIRMHAND_MLLD_BIN` set to the executable’s absolute path.
+Use `firmhand web --json` to print the address without opening a browser, or `firmhand web --background` to
+start or reuse a background server and print its address as JSON. Keep that address private: it grants access
+to your sessions and the ability to run commands as you.
 
 ## Composer and appearance
 
@@ -16,7 +18,7 @@ launcher may use a different `PATH` from your terminal.
   until the current turn finishes. When idle, either sends immediately. **Shift-Enter** inserts a new line.
   The shortcuts appear beside the composer. Queued text and images can be taken back before delivery;
   stopping or a failed turn returns unstarted follow-ups to the input.
-- Attach up to eight PNG, JPEG, GIF or WebP images per message, up to 20 MB each. The browser, desktop and
+- Attach up to eight PNG, JPEG, GIF or WebP images per message, up to 20 MB each. The browser and
   terminal keep images within the 4 MB sending budget byte-for-byte. Larger images are optimized locally without
   changing the file on disk. Hover over the thumbnail to see the before and after sizes.
   Resizing accepts up to 40 megapixels, preserves aspect ratio and limits the longest edge to 4096 pixels.
@@ -101,7 +103,7 @@ launcher may use a different `PATH` from your terminal.
   It appears in the running status and in Activity, independently of reasoning summaries. The script and
   output are still available by expanding the work. The latest description stays through subsequent model calls,
   until another description or the turn ends; turns without descriptions keep the usual fallback.
-- Web and desktop do not display intermediate reasoning summaries, either live or in historical work. Work uses
+- The browser does not display intermediate reasoning summaries, either live or in historical work. Work uses
   script descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
   the terminal's `/thinking` setting remains independent.
 - Inside expanded work, each mlld step uses its description as its title when available. Open the step to inspect
@@ -122,15 +124,12 @@ launcher may use a different `PATH` from your terminal.
   already-generated suggestions: returning restores the cached result without another model request. Results are
   cached per completed turn, including failures and cancellations.
 
-- Images and text files attach their contents. Other desktop files (including spreadsheets and PDFs) appear as
-  removable cards with a filename, type and size; macOS/Windows add a system thumbnail when available. They send
-  a local file reference, not the thumbnail or binary contents. The full path is in the card's tooltip, not the
-  editable message; hold Shift while dropping to insert the path as text instead. Browser-only drops of binary
-  files still require placing the file in the project and mentioning it with **@**.
+- Images and text files attach their contents. For other files, such as spreadsheets and PDFs, place the file
+  in the project and mention it with **@**. The browser cannot get its local path from a drop.
 - Sent local-file references appear as filename/type pills above the message text, including older conversations
   and after a reload. Only standalone absolute file references are collapsed; prose, shell commands and code blocks
   stay as written. Copy and retry retain the original text/paths; editing and rewinding restore attachment controls.
-- A pending content read blocks sending; remove its chip to cancel it. Native thumbnails never block sending.
+- A pending content read blocks sending; remove its chip to cancel it.
   Attachments stay with their original draft when switching conversations and are restored after a reload.
 - The model picker groups **Favorites**, **Recent** and **All models**. The star on a model's row (shown under the
   pointer, and always on a favorite) adds or removes it; Cmd/Ctrl-D does the same for the highlighted model. Recent
@@ -174,7 +173,7 @@ temporary projects and fake responses, never the person's chats, credentials or 
 | Suggestions | Delayed file suggestions after ordinary text, a slash command, Escape, or conversation switch |
 | Send/stop | Late acknowledgements cannot restore finished spinners; Escape during shell startup is retained |
 | Search | Async results cannot remove a pressed row between pointer down and click |
-| Sidebar | Hidden controls excluded from Tab; Escape closes the top overlay; native shortcuts respect modals |
+| Sidebar | Hidden controls excluded from Tab; Escape closes the top overlay; keyboard shortcuts respect modals |
 | Layout | Three header buttons, compact first-level menus, aligned sidebar controls, narrow widths, both themes |
 | Sequences | A fixed seed combines 42 real pointer/keyboard actions and checks popup, panel and draft invariants |
 | Daily journey | Draft + attachment → tools/settings → other chat → new draft → original chat → terminal → reload |

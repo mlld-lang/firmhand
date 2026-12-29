@@ -2,7 +2,7 @@
 
 **Firmhand can change files and run commands without asking for approval.** The model acts through mlld
 scripts. Stopping a turn does not undo a write, a network request or a Git push. After an interruption,
-inspect the workspace before retrying. Browser and desktop snapshots are not backups.
+inspect the workspace before retrying. Browser snapshots are not backups.
 
 For an untrusted repository or unattended work, run the **whole application** in a container or VM. Mount only
 what the task needs, use separate credentials and restrict network access. Review changes, including Git hooks
@@ -13,7 +13,7 @@ and configuration, before running anything on your host.
 - **Terminal, `--chat` and `-p`:** the Python host runs model scripts in a separate mlld process with the
   workspace box enabled and a [limited set of environment variables](../src/firmhand/runtime/shellenv.py).
   The host keeps provider credentials out of that process. Environment filtering does not prevent file access.
-- **Browser, desktop and ACP:** model scripts run unboxed by default and can inherit your environment, including
+- **Browser and ACP:** model scripts run unboxed by default and can inherit your environment, including
   API keys. `shell_environment_policy` can filter variables, but unboxed commands can still use files, network
   access and credentials available to your OS account.
 - **[Standalone launcher](../agent/README.md#standalone-workspace-execution):** `agent/direct.sh` defaults to
@@ -56,8 +56,7 @@ Check the destination before authorizing an account or provider change. For a te
   `session/request_permission` confirms a context transfer, not individual script executions.
 - **MCP:** review servers in your configuration and those supplied by ACP clients. Local servers can run code
   as you. Remote servers receive the arguments sent to them. Results can become part of the conversation.
-- **Other network requests:** browser and desktop clients can send public link hostnames to Google's favicon
-  service. `firmhand models --sync` contacts the configured catalog. Published desktop builds can check GitHub
-  for updates.
+- **Other network requests:** the browser client can send public link hostnames to Google's favicon
+  service. `firmhand models --sync` contacts the configured catalog.
 
 Do not report vulnerabilities in public issues. See [SECURITY.md](../SECURITY.md).

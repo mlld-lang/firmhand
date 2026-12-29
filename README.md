@@ -49,7 +49,7 @@ firmhand --resume SESSION_ID          # resume a specific session
 
 ## How it works
 
-The terminal, headless CLI, browser, desktop and ACP clients share one mlld agent loop. Each script starts
+The terminal, headless CLI, browser and ACP clients share one mlld agent loop. Each script starts
 with fresh bindings. File changes persist. In the terminal, use `/tool` to inspect the latest script and its
 result, or `/context` to see the current working transcript.
 

@@ -26,8 +26,9 @@ def test_visual_change_with_screenshot_or_code_snippet_passes():
     ) == []
 
 
-def test_desktop_docs_and_package_json_do_not_require_visual_proof():
-    assert hygiene.evaluate_pr(["desktop/README.md", "desktop/package.json"], "Updated docs.", "docs/desktop") == []
+def test_web_docs_and_metadata_do_not_require_visual_proof():
+    files = ["src/firmhand/web/README.md", "src/firmhand/web/model-icons.json"]
+    assert hygiene.evaluate_pr(files, "Updated docs.", "docs/web") == []
 
 
 def test_changelog_edit_reminded_except_on_release_branches():

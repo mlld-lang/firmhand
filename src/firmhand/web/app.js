@@ -1,4 +1,4 @@
-// The page of `firmhand web` and of the desktop app. No dependencies: it talks to server.py with fetch and one
+// The page of `firmhand web`. No dependencies: it talks to server.py with fetch and one
 // EventSource per open session, and draws what control.py reports. md.js turns text into markup.
 "use strict";
 
@@ -82,7 +82,6 @@ const activityGlyph = () => {
   svg.prepend(defs);
   return svg;
 };
-const desktop = window.firmhandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
   cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
@@ -310,7 +309,7 @@ function notice(text, { copyDiag = false } = {}) {
     btn.type = "button";
     btn.style.marginLeft = "10px";
     btn.addEventListener("click", () => {
-      const payload = { version: view.overview?.version, platform: desktop?.platform || "web",
+      const payload = { version: view.overview?.version, platform: "web",
                         session: view.session, errors: view.diag };
       copy(JSON.stringify(payload, null, 2), "diagnostics copied");
     });
@@ -603,7 +602,7 @@ function openDialog(build, cls = "") {
         if (!dialog.open && (!document.activeElement || document.activeElement === document.body)) input.focus();
       });
     };
-    // Native menu commands and callers can close the element without using this dialog's buttons.
+    // Callers can close the element without using this dialog's buttons.
     const closed = () => { if (!dialog.open) done(null); };
     dialog.addEventListener("close", closed);
     dialogResolve = done;
@@ -1376,7 +1375,6 @@ async function savePicture({ url, title, path }) {
 const showPicture = (url, title, path) => showPictures([{ url, title, path }], 0);
 function showPictures(pictures, at) {
   let cleanup = () => {};
-  const sid = view.session;
   return openDialog((box, done) => {
     box.setAttribute("aria-label", "Image preview");
     const header = el("div", "picture-header");
@@ -1513,33 +1511,8 @@ function showPictures(pictures, at) {
       else paint();
     };
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
-    // Browsers already offer an image menu. Electron leaves the right-click to the page.
-    if (desktop) stage.addEventListener("contextmenu", async (event) => {
-      if (!loaded || event.target !== img) return;
-      event.preventDefault();
-      const picture = img, current = pictures[at], { path } = current;
-      const rows = [
-        ["Copy image", () => copyPicture(picture), "", `${MOD}C`],
-        ["Save image as…", () => savePicture(current), "", `${MOD}S`],
-      ];
-      if (sid && path) {
-        try {
-          const info = await api(`/api/sessions/${sid}/file-info?path=${encodeURIComponent(path)}`);
-          rows.push("-");
-          if (info.can_preview) rows.push(["Open in Preview", () => fileAction(sid, path, "preview")]);
-          else if (info.can_open) rows.push(["Open with default app", () => fileAction(sid, path, "open")]);
-          rows.push([info.reveal_label, () => fileAction(sid, path, "reveal")],
-                    ["Copy path", () => copy(info.path, "file path copied")]);
-        } catch { /* The displayed pixels are still copyable if the file is gone. */ }
-      }
-      if (alive && img === picture) {
-        picture.tabIndex = -1;
-        popMenu(picture, rows, "picture-menu", event);
-      }
-    });
     const show = (next) => {
       if (next < 0 || next >= pictures.length) return;
-      if (box.querySelector(".picture-menu")) closeMenus();
       at = next;
       const { url, title } = pictures[at], held = document.activeElement;
       name.textContent = name.title = title;
@@ -1574,13 +1547,8 @@ function showPictures(pictures, at) {
         const key = event.key.toLowerCase();
         if (!event.shiftKey && (key === "c" || key === "s")) {
           event.preventDefault(); event.stopPropagation();
-          if (box.querySelector(".picture-menu")) leaveMenu();
           if (loaded && !event.repeat) (key === "c" ? copyImage : save).click();
         }
-        return;
-      }
-      if (box.querySelector(".picture-menu")) {
-        if (event.key === "Escape") { event.preventDefault(); leaveMenu(); }
         return;
       }
       const sideways = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
@@ -1603,7 +1571,6 @@ function showPictures(pictures, at) {
     resize.observe(stage);
     cleanup = () => {
       alive = false; resize.disconnect(); pointers.clear();
-      if (box.querySelector(".picture-menu")) closeMenus();
     };
     show(at);
   }, "picture").finally(() => cleanup());
@@ -2026,11 +1993,9 @@ function showEvent(ev) {
   }
 }
 
-// A turn ended in session *id*: while the person is elsewhere the Dock (or taskbar) says so, and with notifications
-// on, the system does; a click on it brings the window up on that session.
+// A notification opens the finished session, even if the person has switched tabs.
 function ended(id, title, body) {
   const away = document.hidden || !document.hasFocus();
-  if (away && desktop && desktop.attention) desktop.attention();
   if (view.notify !== "system") return;
   if (!away) {                                        // in sight: only one the person is not looking at is said
     if (id !== view.session) {
@@ -2038,17 +2003,11 @@ function ended(id, title, body) {
     }
     return;
   }
-  if (desktop && desktop.notify) {                    // the app's own card (desktop/notice.js), in the page's look
-    desktop.notify(title || "Firmhand", body, id, { ok: body === "The model is done.",
-      dark: getComputedStyle(document.documentElement).colorScheme === "dark", lang: document.documentElement.lang });
-    return;
-  }
   if (!window.Notification || Notification.permission !== "granted") return;
   try {
     const note = new Notification(title || "Firmhand", { body, tag: `firmhand-${id}` });
     note.onclick = () => {
       window.focus();
-      if (desktop && desktop.focus) desktop.focus();
       note.close();
       if (id && id !== view.session) guard(openSession)(id);
     };
@@ -3037,7 +2996,7 @@ function sessionRow(s, meta) {
   row.append(name, el("span", "meta", s.archived ? `archived · ${meta}` : meta), more);
   const open = () => { $("app").classList.remove("nav"); drawSideButtons(); guard(openSession)(s.id); };
   row.addEventListener("click", open);
-  // a right-click (or the keyboard's menu key) opens the row's own menu, where a desktop app has it
+  // a right-click (or the keyboard's menu key) opens the row's own menu
   row.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     closeMenus();
@@ -3953,23 +3912,10 @@ function drawThumbs() {
   }
 }
 
-// Local file cards keep paths out of the editable message. Only the path goes to the model, not the thumbnail;
-// images and text keep their existing content-attachment behavior. Shift-drop explicitly inserts editable paths.
-const filePreviews = new WeakMap();
+// Editing or taking back a message restores its local paths as removable cards.
 function localFileCard(file, index) {
   const card = el("figure", "file-card");
   card.title = file.path;
-  const preview = el("img", "file-card-preview");
-  preview.alt = "";
-  preview.hidden = true;
-  const showPreview = (url) => {
-    if (!/^data:image\/png;base64,/.test(url || "")) return;
-    preview.onload = () => { preview.hidden = false; };
-    preview.onerror = () => { preview.hidden = true; };
-    preview.src = url;
-  };
-  showPreview(file.preview);
-  filePreviews.get(file)?.then(showPreview);
   const caption = el("figcaption", "file-card-caption");
   const type = el("span", "file-card-type");
   type.innerHTML = fileIcon(file.name);
@@ -3986,11 +3932,11 @@ function localFileCard(file, index) {
   remove.append(icon("close"));
   remove.addEventListener("click", () => { view.files.splice(index, 1); drawThumbs(); input.focus(); });
   caption.append(type, info, remove);
-  card.append(preview, caption);
+  card.append(caption);
   return card;
 }
 
-// A browser cannot tell the page where a binary file lives. Desktop references never read it as text or upload it.
+// A browser cannot tell the page where a binary file lives.
 const TEXT_MAX = 200_000;
 const TEXTISH = new RegExp("\\.(txt|md|markdown|rst|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|"
   + "scss|less|js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|m|mm|php|pl|lua|r|sql|sh|bash|"
@@ -4002,16 +3948,8 @@ const TEXT_MIME =
 const isText = (file) => /^text\//.test(file.type)
   || TEXT_MIME.test(file.type) || TEXTISH.test(file.name)
   || /^(Makefile|Dockerfile|LICENSE|README|Gemfile|Procfile)$/i.test(file.name);
-const pathOf = (file) => (desktop && desktop.pathFor ? desktop.pathFor(file) : "");
 
 const quotePath = (path) => /\s/.test(path) ? JSON.stringify(path) : path;
-function insertPaths(paths) {
-  const at = input.selectionStart, text = paths.map(quotePath).join(" ");
-  const before = input.value.slice(0, at), after = input.value.slice(input.selectionEnd);
-  const pad = before && !/\s$/.test(before) ? " " : "";
-  setInput(before + pad + text + (after.startsWith(" ") ? "" : " ") + after, (before + pad + text).length + 1);
-  grow();
-}
 
 const attachmentReads = [];
 const pendingAttachments = () => attachmentReads.filter((r) => r.key === draftKey() && !r.error);
@@ -4070,37 +4008,17 @@ async function imageCopy(file, read, budget) {
                                 mime: blob.type, data, url: URL.createObjectURL(blob) };
 }
 
-function attach(files, asPaths = false) {
-  const paths = [], key = draftKey(), texts = view.files, images = view.images;
+function attach(files) {
+  const key = draftKey(), texts = view.files, images = view.images;
   // Hold the original draft's arrays, not view: a slow file read must never land in another conversation.
   draftFiles[key] = texts;
   draftImages[key] = images;
   for (const file of files) {
-    const path = pathOf(file);
-    if (path && asPaths) { paths.push(path); continue; }
     const image = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
     const text = !/^image\//.test(file.type) && isText(file);
     if (!text && !image) {
-      if (path) {
-        if (texts.some((f) => f.path === path)) continue;
-        const attached = { name: file.name, size: file.size, path };
-        texts.push(attached);
-        if (desktop?.thumbnailFor) {
-          // A slow/unavailable system preview must not block sending, move drafts, or resurrect a removed file.
-          const preview = Promise.resolve().then(() => desktop.thumbnailFor(file)).catch(() => "").then((url) => {
-            if (texts.includes(attached) && /^data:image\/png;base64,/.test(url || "")) {
-              attached.preview = url;
-              saveDrafts();
-            }
-            return url;
-          });
-          filePreviews.set(attached, preview);
-        }
-        continue;
-      }
       attachmentReads.push({ key, name: file.name, error: "Requires a local file path" });
-      toast(`${file.name}: only images and text files go with a message here. Put it in the project and mention `
-        + "it with @, or attach it as a local file in the desktop app");
+      toast(`${file.name}: only images and text files can be attached. Put it in the project and mention it with @.`);
       continue;
     }
     const read = { key, name: file.name || "image", image };
@@ -4123,7 +4041,6 @@ function attach(files, asPaths = false) {
     }).catch((err) => { if (!read.cancelled) read.error = err.message || "Could not read this file"; })
       .finally(() => { saveDrafts(); if (draftKey() === key) drawThumbs(); });
   }
-  if (paths.length) { insertPaths(paths); toast("Paths inserted only — file contents are not attached"); }
   drawThumbs();
 }
 
@@ -4306,7 +4223,7 @@ async function send(mode = "steer") {
     connect("chatgpt");
     return;
   }
-  // Development windows can load new UI files against an older service that silently ignores mode.
+  // Older servers may silently ignore mode and deliver a queued follow-up as a steering message.
   if (mode === "queue" && !view.overview?.message_modes?.includes("queue")) {
     notice("This running service cannot queue a separate turn. Your message has not been sent. "
       + "Wait for running tasks to finish, then restart the local service; reloading the window is not enough.");
@@ -4536,7 +4453,6 @@ function help() {
                   [NEW_KEY, "new session"], [`${MOD}K`, "sessions, projects and actions"],
                   [`${MOD}B`, "show or hide the sidebar"],
                   [`${MOD},`, "settings"], [`${MOD}/`, "this list"], ["F2", "rename this session"],
-                  ...(desktop ? [[`${MOD}F`, "find in this conversation"]] : []),
                   ["@", "mention a file"], ["!command", "run in your own shell and share it"],
                   ["!!command", "run without sharing"], ...COMMANDS.map(([k, d]) => [k, d]),
                   ...view.commands.map((c) => [`/${c.name}`, `${c.description} (sent to the model)`])];
@@ -5295,7 +5211,7 @@ async function rewindPreview(id, n) {
   const base = `/api/sessions/${id}`;
   try { return await api(`${base}/rewind-preview?n=${n}`); }
   catch (error) { if (error.httpStatus !== 404) throw error; }
-  // Source-mode desktop can show new UI while an older service keeps a turn alive. Its existing diff API
+  // An older server may still be finishing a turn. Its existing diff API
   // can preview a recorded checkpoint; never substitute the latest turn for the message the person chose.
   const { history, state } = await api(base);
   if (state && atWork(state)) throw new Error("This waits until the model is done.");
@@ -5795,23 +5711,8 @@ async function openSettings(tab = null, adding = null) {
           let shown = control, detail = words.detail;
           if (!supported) {
             detail = words.restart;
-            if (window.firmhandDesktop?.restartService) {
-              shown = el("button", "btn", "Restart service…");
-              shown.type = "button";
-              shown.addEventListener("click", async () => {
-                if (!await confirmDialog("Restart local service?", "Running agent tasks block restart. Local terminals "
-                  + "will be closed. Conversations and saved drafts are kept.", "Restart")) return;
-                shown.disabled = true;
-                try {
-                  keepDraft(); saveDrafts(); await window.firmhandStorage.flush();
-                  await window.firmhandDesktop.restartService();
-                } catch (err) { toast(err.message); }
-                finally { shown.disabled = false; }
-              });
-            } else {
-              shown = el("span", "hand", "Restart required");
-              detail += " Stop and restart firmhand web, then reopen its address.";
-            }
+            shown = el("span", "hand", "Restart required");
+            detail += " Stop and restart firmhand web, then reopen its address.";
           }
           const row = card(words.title, detail, shown);
           row.classList.add(`${cls}-setting`);
@@ -5866,16 +5767,13 @@ async function openSettings(tab = null, adding = null) {
         pane.append(el("h3", "", "Notifications"));
         const blocked = "Notifications are blocked for this page: allow them in the browser's settings for this "
           + "site, then turn this on again.";
-        // the desktop app notifies through its own process, not the page's permission (which an unsigned build denies)
-        const web = !(desktop && desktop.notify);
-        if (web && v.notify === "system" && window.Notification && Notification.permission === "denied") {
+        if (v.notify === "system" && window.Notification && Notification.permission === "denied") {
           notifyNote = blocked;
         }
         pane.append(card("When a reply is ready", "A notification, while you are in another window or conversation",
           toggle(v.notify === "system", async (on) => {
             notifyNote = "";
-            if (on && !web) set("notify", "system");
-            else if (on) {
+            if (on) {
               if (!window.Notification) { notifyNote = "This browser cannot show notifications."; draw(); return; }
               const answer = Notification.permission === "default" ? await Notification.requestPermission()
                 : Notification.permission;
@@ -6091,9 +5989,8 @@ new ResizeObserver(markStuck).observe($("sessions"));
 $("drawer-close").append(icon("close"));
 $("hide-side").append(icon("side"));
 $("settings").prepend(icon("gear"));
-const NEW_KEY = desktop ? `${MOD}N` : `⇧${MOD}O`;
+const NEW_KEY = `⇧${MOD}O`;
 $("new").querySelector("kbd").textContent = NEW_KEY;
-if (desktop) document.documentElement.classList.add("desktop", desktop.platform === "darwin" ? "mac" : "other");
 
 // Safari/WebKit can emit keyCode 229 with isComposing === false when confirming an IME candidate.
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);
@@ -6175,7 +6072,7 @@ document.addEventListener("drop", (event) => {
   event.preventDefault();                             // never let the window navigate to the file
   dragDepth = 0;
   $("composer").classList.remove("drop");
-  attach([...event.dataTransfer.files], event.shiftKey);    // with Shift, in the desktop app: their paths
+  attach([...event.dataTransfer.files]);
   input.focus();
 });
 const stop = () => {
@@ -6377,7 +6274,6 @@ const openFolder = guard(async (folder) => {
   const loading = view.opening = loadOverview(folder);
   try { await loading; } finally { if (view.opening === loading) view.opening = null; }
   if (load !== folderLoad) return;                    // another project was chosen since
-  if (desktop && desktop.rememberFolder) desktop.rememberFolder(view.cwd);   // where the app starts next time
   if (view.session || view.sending) return;           // a message sent meanwhile: its conversation is the page
   const typed = input.value !== shown ? input.value : null;
   clearSession(true);                                 // again: the welcome names the folder, its draft back
@@ -6389,9 +6285,8 @@ const newConversation = () => {
   return openFolder(null);
 };
 const addProject = guard(async (folder) => {
-  const picked = folder || (desktop ? await desktop.pickFolder()
-    : await askText("Add a project", "A folder on this machine to work in, as a path.", view.cwd || "",
-                    { action: "Add" }));
+  const picked = folder || await askText("Add a project", "A folder on this machine to work in, as a path.",
+                                         view.cwd || "", { action: "Add" });
   if (!picked) return;
   await openFolder((await api("/api/projects", { path: picked })).path);
 });
@@ -6426,7 +6321,6 @@ document.addEventListener("keydown", (event) => {
   if (composing(event)) return;                       // Esc that ends a composition (pinyin, kana) stops nothing
   if (event.key === "Escape" && !dialog.open) {
     if (document.querySelector(".pop")) leaveMenu();
-    else if (!$("findbar").hidden) closeFind();
     else if (app.classList.contains("nav") && sideOver()) { app.classList.remove("nav"); drawSideButtons(); }
     else if (view.drawer) closeDrawer();
     else if (view.shelling) api(at("interrupt"), {}).catch(() => {});
@@ -6455,113 +6349,6 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-// ---- find in the conversation -------------------------------------------------------------------------------------
-// The desktop app has no find of its own; the browser's does not open folded work. Matches are marked with the CSS
-// highlight API, so the page itself is not changed, and a match in folded work opens its fold.
-const finder = { ranges: [], at: -1 };
-function findMatches() {
-  const q = $("findtext").value.toLowerCase();
-  finder.ranges = [];
-  if (q) {
-    const walk = document.createTreeWalker(log, NodeFilter.SHOW_TEXT);
-    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
-      const text = node.data.toLowerCase();
-      for (let i = text.indexOf(q); i >= 0; i = text.indexOf(q, i + q.length)) {
-        const range = new Range();
-        range.setStart(node, i);
-        range.setEnd(node, i + q.length);
-        finder.ranges.push(range);
-      }
-    }
-  }
-  finder.at = finder.ranges.length ? Math.min(Math.max(finder.at, 0), finder.ranges.length - 1) : -1;
-  showMatch();
-}
-function showMatch() {
-  const marks = window.CSS && CSS.highlights;
-  const here = finder.ranges[finder.at];
-  if (marks) {
-    marks.set("find", new Highlight(...finder.ranges));
-    if (here) marks.set("find-here", new Highlight(here)); else marks.delete("find-here");
-  }
-  $("findcount").textContent = !$("findtext").value ? "" : here ? `${finder.at + 1} of ${finder.ranges.length}`
-    : "none";
-  if (!here) return;
-  for (let n = here.startContainer.parentElement; n && n !== log; n = n.parentElement) {
-    if (n.tagName === "DETAILS" && !n.open) n.open = true;
-  }
-  // A match can sit deep inside command output, itself inside the bounded work panel. Centre the text, not
-  // its containing <pre>, from the innermost scrollport out so it is visible through every clipping edge.
-  for (let n = here.startContainer.parentElement; n; n = n.parentElement) {
-    const style = getComputedStyle(n);
-    const rect = here.getClientRects()[0] || here.getBoundingClientRect();
-    const box = n.getBoundingClientRect();
-    if (/auto|scroll/.test(style.overflowY) && n.scrollHeight > n.clientHeight) {
-      n.scrollTop += rect.top + rect.height / 2 - box.top - n.clientTop - n.clientHeight / 2;
-    }
-    if (/auto|scroll/.test(style.overflowX) && n.scrollWidth > n.clientWidth) {
-      n.scrollLeft += rect.left + rect.width / 2 - box.left - n.clientLeft - n.clientWidth / 2;
-    }
-    if (n === log) break;
-  }
-  view.stuck = false;
-  syncLatest();
-}
-function stepMatch(by) {
-  if (!finder.ranges.length) return findMatches();
-  finder.at = (finder.at + by + finder.ranges.length) % finder.ranges.length;
-  showMatch();
-}
-function openFind() {
-  $("findbar").hidden = false;
-  $("findtext").focus();
-  $("findtext").select();
-  findMatches();
-}
-function closeFind() {
-  $("findbar").hidden = true;
-  finder.ranges = [];
-  if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
-  input.focus();
-}
-$("findtext").addEventListener("input", () => { finder.at = 0; findMatches(); });
-$("findtext").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
-  if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeFind(); }
-});
-$("findprev").addEventListener("click", () => stepMatch(-1));
-$("findnext").addEventListener("click", () => stepMatch(1));
-$("findclose").addEventListener("click", closeFind);
-document.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented || dialog.open) return;
-  const mod = event.metaKey || event.ctrlKey;
-  if (!mod || event.altKey) return;
-  const key = event.key.toLowerCase();
-  if (key === "f" && !event.shiftKey && desktop) { event.preventDefault(); openFind(); }   // a browser has its own
-  else if (key === "g" && !$("findbar").hidden) { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
-});
-
-if (desktop && desktop.onCommand) {                   // the application menu's items
-  desktop.onCommand((name, value) => {
-    if (dialog.open) {
-      if (name === "settings" && dialog.classList.contains("settings")
-          && !document.querySelector("dialog.stacked[open]")) dialog.focus();
-      return;
-    }
-    if (name === "new") clearSession();
-    else if (name === "settings") openSettings();
-    else if (name === "find") commandPalette();
-    else if (name === "findtext") openFind();
-    else if (name === "findnext" || name === "findprev") {
-      if ($("findbar").hidden) openFind(); else stepMatch(name === "findnext" ? 1 : -1);
-    }
-    else if (name === "folder" && value) addProject(value);
-    else if (name === "sidebar") toggleSide();
-    else if (name === "workbench") window.firmhandWorkbench?.open(value);
-    else if (name === "session" && value && value !== view.session) guard(openSession)(value);   // its notification
-  });
-}
-
 // Back to the page: the session open is seen now (the tab's mark goes), and what changed meanwhile is drawn.
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && view.overview) drawSessions();
@@ -6582,9 +6369,8 @@ window.addEventListener("hashchange", () => {
   try {
     // the folder last looked at (a server kept in the background was started in some other one)
     const last = (() => { try { return localStorage.getItem("firmhand.cwd"); } catch { return null; } })();
-    const saved = desktop?.lastFolder ? await desktop.lastFolder() : desktop ? null : undefined;
-    const folder = last === "null" ? null : last || saved;
-    await loadOverview(folder).catch(() => loadOverview(desktop ? null : undefined));
+    const folder = last === "null" ? null : last || undefined;
+    await loadOverview(folder).catch(() => loadOverview());
     if (sessionLoad !== initialLoad || view.session) {
       // Navigation may still be loading; startup must not cancel the person's selection.
     } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);

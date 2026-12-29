@@ -27,7 +27,7 @@ def test_documentation_allowlist(path):
 
 
 @pytest.mark.parametrize('path', [
-    'src/firmhand/ui.py', 'src/firmhand/prompt.md', 'desktop/README.md', '.github/workflows/ci.yml',
+    'src/firmhand/ui.py', 'src/firmhand/prompt.md', 'agent/README.md', '.github/workflows/ci.yml',
     'tests/test_ci.py', 'pyproject.toml', 'uv.lock', 'AGENTS.md', 'docs/script.py', 'docs/site.js',
     'docs/package.json', 'README.py', 'new-file',
 ])
@@ -50,7 +50,7 @@ def test_docs_only_changes_skip_heavy_checks_but_mixed_changes_do_not(event):
 @pytest.mark.parametrize('event,ref,workflow', [
     ('push', 'refs/tags/v1.0', 'Release'),
     ('push', 'refs/tags/v1.0', 'CI'),
-    ('workflow_dispatch', 'refs/heads/main', 'Desktop release (explicit)'),
+    ('workflow_dispatch', 'refs/heads/main', 'Another release caller'),
     ('workflow_dispatch', 'refs/heads/main', 'CI'),
     ('push', 'refs/heads/main', 'Another release caller'),
     ('workflow_call', 'refs/heads/main', 'CI'),
@@ -223,7 +223,7 @@ def test_real_collection_partitions_every_test_once_including_custom_browser_fix
     assert core and browser and core.isdisjoint(browser)
     assert core | browser == all_tests
     assert any(node.startswith('tests/test_web_e2e_more.py::') for node in browser)
-    assert any(node.startswith('tests/test_desktop_notice_page.py::') for node in browser)
+    assert any(node.startswith('tests/test_web_workbench.py::') for node in browser)
     assert any(node.startswith('tests/test_web_timeline.py::') for node in browser)
     for module in ('test_web_math_ui', 'test_web_feel', 'test_web_attachments'):
         imported_fixture_tests = {node for node in all_tests if node.startswith(f'tests/{module}.py::')}

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from firmhand import server
 from test_server import Client
@@ -118,12 +117,6 @@ def test_preview_uses_different_cookie_host_and_blocks_service_origin(client, ch
     assert "49199" in chrome_page.eval("document.querySelector('.dev-preview').src")
     sandbox = chrome_page.eval("document.querySelector('.dev-preview').getAttribute('sandbox')")
     assert "allow-top-navigation" not in sandbox
-
-
-def test_native_and_page_search_use_the_same_switcher():
-    source = (Path(server.__file__).parent / "web" / "app.js").read_text()
-    native = source[source.index('desktop.onCommand((name, value)'):]
-    assert 'else if (name === "find") commandPalette();' in native
 
 
 def test_remapped_shortcut_replaces_default_and_handles_document_events(client, chrome_page):

@@ -82,17 +82,17 @@ def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, i
 
 
 @pytest.mark.parametrize("saved", [None, "project"])
-def test_desktop_restores_selection_or_starts_with_no_project(tmp_path, chrome_page, saved):
+def test_browser_restores_last_folder_or_no_project(tmp_path, chrome_page, saved):
     httpd, hub = server.make_server(tmp_path, 0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         folder = str(tmp_path) if saved else None
-        chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {
-            "source": "window.firmhandDesktop = {rememberFolder() {}, "
-                      f"lastFolder: async () => {json.dumps(folder)}}};",
+        script = chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {
+            "source": f"localStorage.setItem('firmhand.cwd', {json.dumps(folder)});",
         })
         chrome_page.navigate(server.address(httpd, hub))
         chrome_page.wait_for("Boolean(view.overview)")
+        chrome_page.call("Page.removeScriptToEvaluateOnNewDocument", script)
         assert chrome_page.eval("view.cwd") == folder
         assert chrome_page.eval("document.getElementById('conversations-heading').textContent") == "Conversations"
         assert chrome_page.eval("document.querySelectorAll('#conversations .proj').length") == 0

@@ -10,7 +10,7 @@ import sys
 import time
 
 
-CHECKS = ('scope', 'quality', 'mlld', 'core', 'browser', 'runtime-python39', 'install-script', 'desktop-dependencies')
+CHECKS = ('scope', 'quality', 'mlld', 'core', 'browser', 'runtime-python39', 'install-script')
 
 
 def documentation(path):

@@ -14,7 +14,3 @@ node_modules/
 .env.*
 .claude/
 .llm/
-
-# Self-contained desktop CLI build output
-/desktop/runtime/
-/desktop/.pyinstaller/

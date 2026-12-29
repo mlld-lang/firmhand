@@ -176,24 +176,22 @@ def test_hidden_sidebar_is_not_keyboard_reachable_and_escape_closes_the_top_laye
     assert daily.eval("!$('side').contains(document.activeElement)")
 
 
-def test_native_shortcuts_respect_the_same_modal_boundary_as_page_keys(client, chrome_page):
-    chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {"source":
-        "window.firmhandDesktop = {platform: 'linux', onCommand: fn => window.nativeCommand = fn};"})
+def test_page_shortcuts_respect_modal_boundaries(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)
     key(chrome_page, ",", 2)
     chrome_page.wait_for("Boolean(dialog.querySelector('[data-tab=account].on'))")
-    for command in ["new", "find", "findtext", "sidebar"]:
-        chrome_page.eval(f"nativeCommand({json.dumps(command)})")
+    for shortcut in ("n", "k", "b"):
+        key(chrome_page, shortcut, 2)
         assert chrome_page.eval(f"dialog.open && view.session === {json.dumps(sid)}")
-        assert chrome_page.eval("dialog.classList.contains('settings') && $('findbar').hidden")
+        assert chrome_page.eval("dialog.classList.contains('settings')")
     chrome_page.eval("void confirmDialog('Delete?', 'Keep this confirmation', 'Delete')")
     chrome_page.wait_for("Boolean(document.querySelector('dialog.stacked[open]'))")
-    chrome_page.eval("nativeCommand('new')")
+    key(chrome_page, "n", 2)
     assert chrome_page.eval("dialog.open && Boolean(document.querySelector('dialog.stacked[open]'))")
     key(chrome_page, "Escape")
     click(chrome_page, "[aria-label='Close settings']")
-    chrome_page.eval("nativeCommand('new')")
+    key(chrome_page, "n", 2)
     chrome_page.wait_for("view.session === null")
     assert not chrome_page.exceptions
 

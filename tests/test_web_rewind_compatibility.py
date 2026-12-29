@@ -1,4 +1,4 @@
-"""A new desktop UI must work with a service that is still running the older API."""
+"""The browser UI must work with a service that is still running the older API."""
 from __future__ import annotations
 
 import pytest

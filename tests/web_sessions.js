@@ -121,7 +121,7 @@ const cases = {
     const b = browser();
     b.context.location.hash = "";
     let overview;
-    Object.assign(b.context, {desktop: null, loadOverview: () => new Promise(resolve => { overview = resolve; }),
+    Object.assign(b.context, {loadOverview: () => new Promise(resolve => { overview = resolve; }),
       withCwd: (path) => path,
       setInterval() {}});
     const startup = vm.runInContext(app.slice(app.indexOf("(async function start()")), b.context);
@@ -144,7 +144,7 @@ const cases = {
     const b = browser();
     b.context.location.hash = "";
     let dismissed = 0;
-    Object.assign(b.context, {desktop: null, loadOverview: async () => {}, withCwd: (path) => path,
+    Object.assign(b.context, {loadOverview: async () => {}, withCwd: (path) => path,
       setInterval() {}, hidePopup() { dismissed += 1; }});
     const startup = vm.runInContext(app.slice(app.indexOf("(async function start()")), b.context);
     await tick();

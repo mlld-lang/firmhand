@@ -1,12 +1,12 @@
 # CI: fast feedback, complete checks
 
 The normal entry point is [CI](../.github/workflows/ci.yml). It runs for every PR and every push to `main`.
-The release workflows reuse it **on the release commit**, not on an unrelated green revision of `main`.
+The PyPI release workflow reuses it **on the release commit**, not on an unrelated green revision of `main`.
 
 ```text
 change scope ──┐
 quick checks ──┴─► minimum mlld ──► core + browser ──┐
-                 └► runtime/install/dependencies ────┴─► CI result
+                 └► runtime/install ─────────────────┴─► CI result
 ```
 
 ## What runs
@@ -17,7 +17,7 @@ quick checks ──┴─► minimum mlld ──► core + browser ──┐
 | Minimum mlld | Restore or build `mlld-cli` at the pinned revision on Linux and macOS for the core and browser jobs |
 | Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
 | Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
-| Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
+| Runtime / install | Python 3.9 imports, installer smoke test |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
 Core and browser are disjoint test sets. The default `pytest -q` still runs their union. CI does not retry failed
@@ -31,9 +31,8 @@ docs, an unknown file type, a missing diff base, or any release caller takes the
 into documentation is still a source change. We do **not** skip the workflow with `paths-ignore`: every PR gets a
 final check, including docs-only PRs.
 
-Superseded PR runs and ordinary `main` runs are cancelled. Release callers have separate concurrency groups and are
-not cancelled by ordinary CI runs. Desktop packaging relies on the shared source checks instead of running the full
-suite again on all three packaging runners; native dependency and built-binary smoke checks remain in place.
+Superseded PR runs and ordinary `main` runs are cancelled. Release checks have their own concurrency group
+so ordinary CI runs do not cancel them.
 
 ## Required-check migration
 
@@ -78,7 +77,7 @@ forks can read the default branch's cache. Never cache the checkout, Cargo tree,
 
 On a miss, only pushes or manual runs on `main` or `v*` tags in `mlld-lang/firmhand` can build. The isolated
 job uses `MLLD_DEPLOY_KEY`, a read-only deploy key for `mlld-lang/mlld`, only at checkout. The normal GitHub
-token cannot read a different private repository. Release callers forward just that key to CI.
+token cannot read a different private repository. The release workflow forwards just that key to CI.
 
 PRs (including Dependabot) require an exact cache hit. If GitHub evicts a binary, run
 `gh workflow run ci.yml --ref main`, wait for both **Minimum mlld** jobs to succeed, then rerun the failed
@@ -97,12 +96,8 @@ from a red badge alone:
 - A test assertion needs investigation; a passing rerun is evidence of instability, not proof of a fix.
 - Browser startup or communication errors need the failure diagnostics and runner timings. Do not solve them by
   disabling assertions or endlessly increasing waits.
-- A failed npm audit is a dependency issue. Do not omit build dependencies or run `npm audit fix --force` blindly.
-  Accept an advisory in `.github/scripts/npm_audit.py` only after confirming that the installed code is unaffected
-  (see `docs/releasing.md`).
 - A green shared CI followed by a red publishing job is a **release** failure. PyPI `invalid-publisher` requires the
-  maintainer to configure the matching trusted publisher/environment in PyPI. Linux deb packaging requires valid
-  package homepage and maintainer metadata. Neither is fixed by rerunning the test suite.
+  maintainer to configure the matching trusted publisher/environment in PyPI.
 
 Compare actual job and queue timings after rollout before promising a wall-clock target. The workflow reduces
 repeated work and splits browser tests; runner availability and the slowest shard still determine elapsed time.
