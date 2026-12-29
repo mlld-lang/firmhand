@@ -4,7 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   workflow_call:
+    secrets:
+      MLLD_DEPLOY_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -79,20 +83,45 @@ jobs:
     if: needs.scope.outputs.full == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      MLLD_REV: a7713618cfd4368fed3bdbe884740cfca5a908fc # #719, including #723
+      CAN_BUILD: >-
+        ${{ github.repository == 'mlld-lang/firmhand' &&
+            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+            (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
+      # Forks can read main's cache. Share only the executable, never the checkout or Cargo build tree.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: binary
+        with:
+          key: mlld-cli-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.MLLD_REV }}
+          path: ${{ runner.temp }}/mlld
+      - name: Require a trusted build on a cache miss
+        if: steps.binary.outputs.cache-hit != 'true' && env.CAN_BUILD != 'true'
+        run: |
+          echo "::error::No cached mlld for $MLLD_REV. Run CI on main to warm its cache, then retry."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.binary.outputs.cache-hit != 'true' && env.CAN_BUILD == 'true'
         with:
           repository: mlld-lang/mlld
-          ref: a7713618cfd4368fed3bdbe884740cfca5a908fc # #719, including #723
+          ref: ${{ env.MLLD_REV }}
+          ssh-key: ${{ secrets.MLLD_DEPLOY_KEY }}
           persist-credentials: false
-      - run: |
-          cargo build --locked --release -p mlld-cli --bin mlld-cli
+      - name: Build the pinned interpreter
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          # Compiler diagnostics can include private source lines in this public workflow.
+          if ! cargo build --locked --release -p mlld-cli --bin mlld-cli >"$RUNNER_TEMP/build.log" 2>&1; then
+            echo "::error::mlld build failed. Reproduce at $MLLD_REV in a private checkout."
+            exit 1
+          fi
           cp target/release/mlld-cli "$RUNNER_TEMP/mlld"
-          "$RUNNER_TEMP/mlld" --version
+      - run: '"$RUNNER_TEMP/mlld" --version'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mlld-${{ matrix.os }}

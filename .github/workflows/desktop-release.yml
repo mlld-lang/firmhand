@@ -23,6 +23,8 @@ concurrency:
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
+    secrets:
+      MLLD_DEPLOY_KEY: ${{ secrets.MLLD_DEPLOY_KEY }}
 
   package:
     needs: checks

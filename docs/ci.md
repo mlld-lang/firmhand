@@ -14,7 +14,7 @@ quick checks ──┴─► minimum mlld ──► core + browser ──┐
 | Check | Coverage |
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
-| Minimum mlld | Build `mlld-cli` at the pinned revision on Linux and macOS for the core and browser jobs |
+| Minimum mlld | Restore or build `mlld-cli` at the pinned revision on Linux and macOS for the core and browser jobs |
 | Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
 | Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
 | Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
@@ -69,12 +69,23 @@ randomized `hash()`. Collection tests verify that the two suites cover every tes
 fixtures stay in the browser suite, and shards cover that suite without overlap. Run the same shard number/count to
 reproduce a CI failure; no parallel-test plugin is needed.
 
-## Reading a red check
+## Minimum mlld cache
 
-If **Minimum mlld** fails at checkout with `Repository not found`, check whether `mlld-lang/mlld` and the
-pinned revision are accessible to the runner. The default workflow token is scoped to Firmhand, even within
-the same organization. Core and browser jobs depend on that build; a skipped job does not verify either suite.
-Do not expose private source or credentials to public pull requests.
+For each OS and runner architecture, CI caches the executable at the full `MLLD_REV` commit in `ci.yml`.
+A hit skips both checkout and compilation. On either path the job checks `mlld --version` and uploads the
+executable as a one-day artifact for all core and browser jobs on that platform. Treat the binary as public:
+forks can read the default branch's cache. Never cache the checkout, Cargo tree, build logs or credentials.
+
+On a miss, only pushes or manual runs on `main` or `v*` tags in `mlld-lang/firmhand` can build. The isolated
+job uses `MLLD_DEPLOY_KEY`, a read-only deploy key for `mlld-lang/mlld`, only at checkout. The normal GitHub
+token cannot read a different private repository. Release callers forward just that key to CI.
+
+PRs (including Dependabot) require an exact cache hit. If GitHub evicts a binary, run
+`gh workflow run ci.yml --ref main`, wait for both **Minimum mlld** jobs to succeed, then rerun the failed
+PR jobs. A new pin needs a trusted build of that revision; running an older pin cannot warm its cache.
+Bump the cache key's `v1` prefix if the build recipe changes without a revision change.
+
+## Reading a red check
 
 Browser jobs first restore Chrome's `.app` bundle on macOS and check that its renderer responds. An invalid browser
 installation fails immediately at that step, rather than timing out once per test. Startup failures also close the

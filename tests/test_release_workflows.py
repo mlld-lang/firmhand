@@ -29,7 +29,11 @@ def job(source, name):
 def test_publishers_require_the_shared_checks_on_the_release_ref(workflow, publisher):
     source = (WORKFLOWS / workflow).read_text()
     checks = job(source, "checks")
-    assert checks.strip() == "uses: ./.github/workflows/ci.yml"
+    assert checks.strip().splitlines() == [
+        "uses: ./.github/workflows/ci.yml",
+        "    secrets:",
+        "      MLLD_DEPLOY_KEY: ${{ secrets.MLLD_DEPLOY_KEY }}",
+    ]
     publishing = job(source, publisher)
     assert "    needs: checks\n" in publishing
     assert not re.search(r"^    (if|continue-on-error):", publishing, re.MULTILINE)
@@ -152,7 +156,7 @@ def test_core_and_browser_use_the_same_pinned_minimum_mlld():
     source = (WORKFLOWS / "ci.yml").read_text()
     build = job(source, "mlld")
     assert "repository: mlld-lang/mlld" in build and "persist-credentials: false" in build
-    revision = re.search(r"ref: ([a-f0-9]{40})\b", build).group(1)
+    revision = re.search(r"MLLD_REV: ([a-f0-9]{40})\b", build).group(1)
     for doc in ("README.md", "agent/README.md"):
         assert revision[:10] in (ROOT / doc).read_text()
     assert "cargo build --locked --release -p mlld-cli" in build
@@ -164,6 +168,28 @@ def test_core_and_browser_use_the_same_pinned_minimum_mlld():
         for part in (build, section):
             assert "os: [ubuntu-latest, macos-latest]" in part
             assert "name: mlld-${{ matrix.os }}" in part
+
+
+def test_mlld_cache_only_shares_the_pinned_executable_and_never_checks_out_on_a_pr():
+    source = (WORKFLOWS / "ci.yml").read_text()
+    build = job(source, "mlld")
+    assert "  workflow_dispatch:\n" in source
+    assert "github.repository == 'mlld-lang/firmhand'" in build
+    assert "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')" in build
+    assert "(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))" in build
+    cache, cold, checkout, compile_step, verify, upload = build.split("\n      - ")[1:]
+    assert "actions/cache@" in cache and "restore-keys:" not in cache
+    assert "key: mlld-cli-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.MLLD_REV }}" in cache
+    for step in (cache, upload):
+        assert re.findall(r"(?m)^ +path: (.*)$", step) == ["${{ runner.temp }}/mlld"]
+    miss = "if: steps.binary.outputs.cache-hit != 'true'"
+    assert miss + " && env.CAN_BUILD != 'true'" in cold and "exit 1" in cold
+    assert miss + " && env.CAN_BUILD == 'true'" in checkout
+    assert source.count("secrets.MLLD_DEPLOY_KEY") == 1
+    assert "ssh-key: ${{ secrets.MLLD_DEPLOY_KEY }}" in checkout
+    assert "ref: ${{ env.MLLD_REV }}" in checkout
+    assert miss in compile_step and "cargo build --locked" in compile_step
+    assert '"$RUNNER_TEMP/mlld" --version' in verify and "if:" not in verify
 
 
 def test_one_required_result_checks_skips_and_failures_without_skipping_the_workflow():
