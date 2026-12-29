@@ -230,6 +230,11 @@ The new connection uses its own model defaults unless overridden. A saved sessio
   credential arguments or shell contents. It decides login restrictions, shell sharing and recall eligibility.
   A separate pure call in the pinned controller interpreter keeps ordinary prompts independent of a failed
   local command module. Editing, paste expansion and attachment handling stay in the terminal.
+- `app/lifecycle.mld` builds the terminal state machine before the editor starts. It gates input during
+  resume, local dialogs and session switches, and defines when the editor can signal an interrupt or share
+  shell output. The host applies the transitions under the inbox lock, not through an RPC on the signal path.
+  Recovery invalidates unfinished submissions and shell jobs from the failed turn. A draft still being
+  prepared stays editable; late shell output stays local. Each new chat starts with a fresh terminal.
 - `app/inbox.mld` defines which entries start a prompt, wait for one, steer at a tool boundary, can be
   reclaimed, or are discarded on interruption. The terminal loads the table once before reading the first
   prompt. Both threads can then claim entries atomically without waiting for mlld under a queue lock. The

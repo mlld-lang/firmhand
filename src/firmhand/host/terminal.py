@@ -299,6 +299,7 @@ class ResumeScreen:
         # Change focus, layout and key bindings together on the terminal's event loop.
         app = self.host.app
         app.layout, app.key_bindings = self.chat
+        self.host.messages.advance("reveal")
         self.host.resume = None
         app.invalidate()
         self.done.set()
@@ -393,6 +394,7 @@ class Composer(tui.InputArea):
 
     def _submit(self):
         host, buf = self.host, self.buffer
+        generation = host.messages.generation
         draft = buf.text.rstrip()
         text = draft.lstrip()
         if not text or self.finding or host.loading or host.switch or host.picker:
@@ -414,10 +416,7 @@ class Composer(tui.InputArea):
                 host.renderer.notice(clean(note), "warn" if action == "warn" else "dim")
                 return
             case {"action": "prompt", "history": True} if not bangs and (not slash or path) and not host.needs_login:
-                self._remember(draft, literal=True)
-                buf.reset()
-                self._text_changed()
-                self._queue(text, draft)
+                self._queue(text, draft, generation)
                 return
             case {"action": "shell", "share": bool(share), "history": bool(recall)} if bangs:
                 # A malformed plan must never make private input shareable or eligible for recall.
@@ -426,7 +425,7 @@ class Composer(tui.InputArea):
                         self._remember(draft, literal=False)
                     buf.reset()
                     self._text_changed()
-                    host.start_shell(text[bangs:], share)
+                    host.start_shell(text[bangs:], share, generation)
                     return
             case {"action": str(action)} if command:
                 buf.reset()
@@ -461,8 +460,8 @@ class Composer(tui.InputArea):
             host._choose(command, *arg.split())
         elif action == "credentials" and command in self.credentials and not arg:
             host.viewing = False
-            host.loading = True
-            self.app.exit(result=command)
+            if host.messages.advance("local"):
+                self.app.exit(result=command)
         elif action == "preference" and command in self.preferences:
             host._preference(command, arg)
         elif action == "local":
@@ -474,15 +473,20 @@ class Composer(tui.InputArea):
         else:
             host.renderer.notice("Could not process local command.", "warn")
 
-    def _queue(self, text, draft):
+    def _queue(self, text, draft, generation):
         host = self.host
-        host.viewing = False
-        host.waiting = False
         expanded, images, labels, problems = host.compose(text)
         for problem in problems:
             host.renderer.notice(clean(problem), "warn")
         message = attachments.Message(expanded, tuple(data for _, data in images), tuple(labels))
-        host.messages.put(Queued(message, draft, host.images, host.image_paths, host.pastes))
+        entry = Queued(message, draft, host.images, host.image_paths, host.pastes)
+        if not host.messages.submit(entry, generation):
+            self.flash("Message not sent. Press Enter again to submit.")
+            return
+        self._remember(draft, literal=True)
+        self.buffer.reset()
+        self._text_changed()
+        host.viewing = False
         host.images, host.image_paths, host.pastes = {}, {}, {}
         host.log.bottom()
 
@@ -575,14 +579,14 @@ class Composer(tui.InputArea):
 class ShellJob:
     """Only a submitted composer command can start a local shell, never a queued model message."""
 
-    def __init__(self, host, command, share):
+    def __init__(self, host, command, share, generation):
         self.command = command
         self.output = []
         self.expanded = False
         self.process = None
         self.lock = threading.Lock()
         self.cancelled = False
-        self.task = host.app.create_background_task(self.run(host, share))
+        self.task = host.app.create_background_task(self.run(host, share, generation))
         self.task.add_done_callback(lambda _: host.shell_finished())
 
     def started(self, process):
@@ -593,7 +597,7 @@ class ShellJob:
                 return
         inputs.stop_shell(process)
 
-    async def run(self, host, share):
+    async def run(self, host, share, generation):
         try:
             limit = int(host.cfg.get("tool_output_max_chars") or 40000)
             rc, output = await asyncio.to_thread(inputs.run_shell, self.command, host.cwd, limit,
@@ -611,8 +615,11 @@ class ShellJob:
         host.renderer.shell(self.command, rc, clean(output))
         if share:
             result = dict(command=self.command, output=output.rstrip(), exit=rc)
-            host.messages.put(attachments.Message("", shared=result))
-            later = "at its next step" if host.busy else "with your next message"
+            delivery = host.messages.submit(attachments.Message("", shared=result), generation)
+            if not delivery:
+                host.renderer.notice("Turn stopped. Shell output not shared.", "warn")
+                return
+            later = "at its next step" if delivery == "boundary" else "with your next message"
             host.renderer.info(Text(f"The model will see this output {later} (!! runs without sharing).", style="dim"))
 
 
@@ -627,9 +634,59 @@ class Queued:
 
 
 class Inbox(queue.Queue):
-    """Only the editor can reclaim the tail. The launcher claims from the head."""
+    """Apply the pinned lifecycle and claim input under the same lock. No RPCs while locked."""
 
-    rules = None
+    def __init__(self):
+        super().__init__()
+        self.rules = None
+        self.state = {}
+        self.generation = 0
+
+    def start(self, plan):
+        if not isinstance(plan, dict) or not isinstance(plan.get("states"), dict):
+            raise HistoryError("Could not load terminal lifecycle.")
+        states = plan["states"]
+        for row in states.values():
+            if not isinstance(row, dict) or not isinstance(row.get("on"), dict) or any(
+                    not isinstance(target, str) or target not in states for target in row["on"].values()):
+                raise HistoryError("Invalid terminal lifecycle.")
+        for key in ("initial", "shutdown"):
+            if not isinstance(plan.get(key), str) or plan[key] not in states:
+                raise HistoryError("Invalid terminal lifecycle.")
+        self.final = states[plan["shutdown"]]
+        self.states = states
+        self.state = states[plan["initial"]]
+
+    def _step(self, event):
+        target = self.state.get("on", {}).get(event)
+        if target is None:
+            return False
+        self.state = self.states[target]
+        return True
+
+    def advance(self, event):
+        with self.mutex:
+            return self._step(event)
+
+    def submit(self, entry, generation):
+        # An input RPC or shell process can outlive a failed turn. Never silently restart it.
+        with self.not_empty:
+            if generation != self.generation:
+                return None
+            if isinstance(entry, Queued):
+                if not self._step("submit"):
+                    return None
+                delivery = "queued"
+            elif isinstance(entry, attachments.Message):
+                delivery = self.state.get("share")
+                if delivery not in ("next", "boundary"):
+                    return None
+            else:
+                raise HistoryError("Invalid terminal submission.")
+            self._put(entry)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+            return delivery
 
     @staticmethod
     def kind(entry):
@@ -652,20 +709,49 @@ class Inbox(queue.Queue):
     def take_back(self):
         with self.mutex:
             entry = self.queue[-1] if self.queue else None
-            if isinstance(entry, Queued) and self.kind(entry) in self.rules["restore"]:
+            if self.state.get("steer") and isinstance(entry, Queued) and self.kind(entry) in self.rules["restore"]:
                 return self.queue.pop()
             return None
 
-    def drain(self, action):
+    def _drain(self, action):
         claimed = []
-        with self.mutex:
-            while self.queue and self.kind(self.queue[0]) in self.rules[action]:
-                entry = self.queue[0]
-                if not isinstance(entry, (Queued, attachments.Message)):
-                    raise HistoryError("Invalid inbox transition.")
-                self.queue.popleft()
-                claimed.append(entry.message if isinstance(entry, Queued) else entry)
+        while self.queue and self.kind(self.queue[0]) in self.rules[action]:
+            entry = self.queue[0]
+            if not isinstance(entry, (Queued, attachments.Message)):
+                raise HistoryError("Invalid inbox transition.")
+            self.queue.popleft()
+            claimed.append(entry.message if isinstance(entry, Queued) else entry)
         return claimed
+
+    def steering(self):
+        with self.mutex:
+            return self._drain("steer") if self.state.get("steer") else []
+
+    def recover(self, event):
+        with self.mutex:
+            if not self._step(event):
+                return False, False
+            if self.state.get("discard"):
+                self.generation += 1
+                discarded = self._drain("discard")
+            else:
+                discarded = []
+            return bool(discarded), self.state.get("reportCut", False)
+
+    def receive(self):
+        # Don't expose a transient idle, empty inbox to /new while claiming a late steering draft.
+        with self.not_empty:
+            self.not_empty.wait_for(self._qsize)
+            entry = self.queue[0]
+            action = self.rules["prompt"].get(self.kind(entry))
+            if action in ("send", "leave") and not self._step(action):
+                raise HistoryError("Invalid terminal prompt transition.")
+            return action, self._get()
+
+    def finish(self):
+        with self.mutex:
+            self.state = self.final
+            self.generation += 1
 
 
 class Terminal(ui.PasteBuffer):
@@ -678,13 +764,10 @@ class Terminal(ui.PasteBuffer):
         self.needs_login = False
         self.sessions = sessions
         self.controller = History(binary or os.environ.get("FIRMHAND_MLLD_BIN", "mlld"), project())
-        self.loading = False
         self.picker = []
         self.picker_kind = None
         self.selected = self.turn = 0
         self.switch = None
-        # The terminal can receive input before the main thread enters its first prompt.
-        self.waiting = not resuming
         settings = session.load_settings()
         self.theme_setting = settings.get("theme") if settings.get("theme") in style.THEMES else "auto"
         self.terminal_theme = None
@@ -711,7 +794,6 @@ class Terminal(ui.PasteBuffer):
         self.messages = Inbox()
         if first is not None:
             # argv is literal prompt text, never an editor command or a shell shortcut.
-            self.waiting = False
             self.messages.put(Queued(attachments.Message(first), first, {}, {}, {}))
         self.shell = None
         self.directory = None
@@ -724,7 +806,6 @@ class Terminal(ui.PasteBuffer):
         self.cfg = config if config is not None else session.new_config(Path.cwd(), interactive=False)
         if not resuming:
             self.configure(self.cfg["model"], self.cfg.get("reasoning_effort"), self.cfg.get("context_window"))
-        self.busy = self.stopping = False
         self.turn_t0 = 0.0
         self.ready = threading.Event()
         self.closed = threading.Event()
@@ -738,6 +819,22 @@ class Terminal(ui.PasteBuffer):
         self.banner = ui.Deferred(self._welcome)
         self.console.print(self.banner, overflow="ellipsis", no_wrap=True)
         self.renderer.printed = True
+
+    @property
+    def waiting(self):
+        return self.messages.state.get("waiting", False)
+
+    @property
+    def loading(self):
+        return self.messages.state.get("loading", False)
+
+    @property
+    def busy(self):
+        return self.messages.state.get("busy", False)
+
+    @property
+    def stopping(self):
+        return self.messages.state.get("stopping", False)
 
     def _welcome(self):
         drawn = not self.console.options.ascii_only and self.console.width >= brand.WIDTH + 24
@@ -773,13 +870,13 @@ class Terminal(ui.PasteBuffer):
             return entry.draft
         return None
 
-    def start_shell(self, text, share):
+    def start_shell(self, text, share, generation):
         command = self.expand_pastes(text).strip()
         self.images, self.image_paths, self.pastes = {}, {}, {}
         if command:
             self.viewing = False
             self.log.bottom()
-            self.shell = ShellJob(self, command, share)
+            self.shell = ShellJob(self, command, share, generation)
 
     def shell_finished(self):
         if self.shell.task.cancelled():
@@ -816,8 +913,7 @@ class Terminal(ui.PasteBuffer):
                 self.flash("No completed scripts in this group yet.")
 
     def interrupt(self):
-        if not self.stopping:
-            self.stopping = True
+        if self.messages.advance("interrupt"):
             os.kill(os.getpid(), signal.SIGINT)
 
     def set_target(self, label, cfg):
@@ -892,9 +988,7 @@ class Terminal(ui.PasteBuffer):
             case {"action": "copy", "index": int(index), "code": bool(code), "label": str(label)} if command == "/copy":
                 self._copy(self.replies[index], code, label)
             case {"action": "export"} if command == "/export":
-                self.waiting = False
-                self.loading = True
-                self.messages.put((command, arg))
+                self._local_request((command, arg))
             case {"action": "display"}:
                 self._display(command)
             case _:
@@ -1067,6 +1161,17 @@ class Terminal(ui.PasteBuffer):
         except (HistoryError, OSError):
             return None
 
+    def _local_request(self, request):
+        if self.messages.advance("local"):
+            self.messages.put(request)
+        else:
+            self.renderer.notice("Could not process local command.", "warn")
+
+    def _switch(self, action, target):
+        if self.messages.advance("switch"):
+            self.switch = (action, target)
+            self.messages.put(None)
+
     def _dispatch(self, kind, **event):
         self.viewing = False
         plan = self._plan(kind, **event)
@@ -1082,9 +1187,7 @@ class Terminal(ui.PasteBuffer):
                     self.query = ""
                     self.all_models = self.picker
             case {"action": "select"} if kind == "target":
-                self.waiting = False
-                self.loading = True
-                self.messages.put((event["command"], *event["args"]))
+                self._local_request((event["command"], *event["args"]))
             case {"action": "warn", "text": str(text)}:
                 self.renderer.notice(clean(text), "warn")
             case {"action": "save", "value": value, "note": str(note)} if kind == "preference":
@@ -1092,19 +1195,15 @@ class Terminal(ui.PasteBuffer):
             case {"action": "stay"}:
                 return
             case {"action": "browse"} | {"action": "rename", "title": str()}:
-                self.waiting = False
-                self.loading = True
-                self.messages.put(self.BROWSE if plan["action"] == "browse" else ("rename", plan["title"]))
-            case {"action": "new"}:
-                self.switch = ("new", None)
-            case {"action": "fork", "turn": int(turn)}:
-                self.switch = ("fork", turn)
-            case {"action": "resume", "id": str(target)} if target == event.get("selected"):
-                self.switch = ("resume", target)
+                self._local_request(self.BROWSE if plan["action"] == "browse" else ("rename", plan["title"]))
+            case {"action": "new"} if kind == "navigation":
+                self._switch("new", None)
+            case {"action": "fork", "turn": int(turn)} if kind == "navigation":
+                self._switch("fork", turn)
+            case {"action": "resume", "id": str(target)} if kind == "navigation" and target == event.get("selected"):
+                self._switch("resume", target)
             case _:
                 self.renderer.notice("Could not process local command.", "warn")
-        if self.switch:
-            self.messages.put(None)
 
     def _run(self):
         # The agent must stay on the main thread for SIGINT. Only the editor reads the tty.
@@ -1118,10 +1217,9 @@ class Terminal(ui.PasteBuffer):
                     if action not in Composer.credentials:
                         break
                     if accounts.Dialog(self.store, self).manage(action):
-                        self.waiting = False
                         self.messages.put((action,))
                     else:
-                        self.loading = False
+                        self.messages.advance("done")
         except EOFError:
             pass
         except Exception as exc:
@@ -1134,7 +1232,14 @@ class Terminal(ui.PasteBuffer):
             self.messages.put(None)
 
     def __enter__(self):
-        self.thread.start()
+        # Start the state machine before enabling the editor, which can submit before the first prompt.
+        try:
+            plan = self._call("lifecycle.mld", "lifecycle", resuming=self.resume is not None, first=bool(self.queued))
+            self.messages.start(plan)
+            self.thread.start()
+        except BaseException:
+            self.controller.close()
+            raise
         self.ready.wait()
         return self
 
@@ -1146,6 +1251,7 @@ class Terminal(ui.PasteBuffer):
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._stop)
         self.thread.join()
+        self.messages.finish()
         self.controller.close()
         # InputArea holds the alternate screen across prompts; only the outer host should release it.
         out = self.app.output
@@ -1319,25 +1425,20 @@ class Terminal(ui.PasteBuffer):
             else:
                 self.renderer.interrupted()
         self.renderer.tool = None
-        self.busy = self.stopping = False
-        self.waiting = True
+        self.messages.advance("ready")
         self.app.invalidate()
         # Held output belongs to this prompt reader only. Leaving the chat drops it.
         shared = []
         while True:
-            entry = self.messages.get()
-            action = self.messages.rules["prompt"].get(self.messages.kind(entry))
+            action, entry = self.messages.receive()
             if action == "hold" and isinstance(entry, attachments.Message):
                 shared.append(entry.shared or entry.text)
                 continue
             if action == "leave" and entry is None:
-                self.waiting = False
                 return None
             if action == "send" and isinstance(entry, Queued):
-                self.waiting = False
                 self.turn_t0 = time.time()
                 self.renderer("model_call", {})
-                self.busy = True
                 message = entry.message
                 self._message(message.text, user=True, labels=message.labels)
                 if shared:
@@ -1360,14 +1461,13 @@ class Terminal(ui.PasteBuffer):
                 self.console.print(clean(message), style="dim")
                 if self.closed.is_set():
                     return None
-            self.loading = False
-            self.waiting = True
+            self.messages.advance("done")
             self.app.invalidate()
 
     def steering(self):
-        return self.messages.drain("steer")
+        return self.messages.steering()
 
-    def interrupted(self):
+    def interrupted(self, event="interrupted"):
         self._wait_stage(cut=True)
         self._clear_preview()
         self.viewing = False
@@ -1378,15 +1478,17 @@ class Terminal(ui.PasteBuffer):
                 entry.status = "outcome unknown"
                 self.renderer.tool = None
                 self._publish_tool(entry)
-        if self.messages.drain("discard"):
+        discarded, report = self.messages.recover(event)
+        if discarded:
             self.console.print("Pending messages discarded. Send a new message to continue.", style="warn")
+        if report:
+            self.renderer.interrupted()
 
     def failed(self, error):
-        self.interrupted()
+        self.interrupted("failed")
         self.renderer.retrying = self.renderer.call_state = None
         self.renderer.settle(finished=False)
         self.renderer.close_turn(Text(clean(error), style="err"))
-        self.busy = False
 
     def _wait_stage(self, *, cut):
         if not self.stage_closed.is_set():

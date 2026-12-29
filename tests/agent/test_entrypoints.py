@@ -96,12 +96,11 @@ def test_positional_prompt_uses_native_terminal_once(launch, tmp_path, monkeypat
     for stream in (sys.stdin, sys.stdout):
         monkeypatch.setattr(stream, "isatty", lambda: True)
 
-    def enter(screen):
+    def close_input(screen):
         screen.messages.put(None)
-        return screen
+        screen.ready.set()
 
-    monkeypatch.setattr(Terminal, "__enter__", enter)
-    monkeypatch.setattr(Terminal, "__exit__", lambda screen, *_: screen.controller.close())
+    monkeypatch.setattr(Terminal, "_run", close_input)
     with create_app_session(input=DummyInput(), output=DummyOutput()):
         assert run.console() == 0
     request, = server.requests
