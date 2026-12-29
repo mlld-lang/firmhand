@@ -627,17 +627,45 @@ class Queued:
 
 
 class Inbox(queue.Queue):
-    """The editor can reclaim a steering message only until the launcher takes it."""
+    """Only the editor can reclaim the tail. The launcher claims from the head."""
+
+    rules = None
+
+    @staticmethod
+    def kind(entry):
+        if isinstance(entry, Queued):
+            return "draft"
+        if isinstance(entry, attachments.Message):
+            return "shared"
+        return "close" if entry is None else "local"
 
     def pending(self):
         with self.mutex:
             return [entry.draft for entry in self.queue if isinstance(entry, Queued)]
 
+    def configure(self, rules):
+        if not (isinstance(rules, dict) and isinstance(rules.get("prompt"), dict)
+                and all(isinstance(rules.get(k), list) for k in ("steer", "discard", "restore"))):
+            raise HistoryError("Could not load terminal inbox rules.")
+        self.rules = rules
+
     def take_back(self):
         with self.mutex:
-            if self.queue and isinstance(self.queue[-1], Queued):
+            entry = self.queue[-1] if self.queue else None
+            if isinstance(entry, Queued) and self.kind(entry) in self.rules["restore"]:
                 return self.queue.pop()
             return None
+
+    def drain(self, action):
+        claimed = []
+        with self.mutex:
+            while self.queue and self.kind(self.queue[0]) in self.rules[action]:
+                entry = self.queue[0]
+                if not isinstance(entry, (Queued, attachments.Message)):
+                    raise HistoryError("Invalid inbox transition.")
+                self.queue.popleft()
+                claimed.append(entry.message if isinstance(entry, Queued) else entry)
+        return claimed
 
 
 class Terminal(ui.PasteBuffer):
@@ -1022,18 +1050,19 @@ class Terminal(ui.PasteBuffer):
 
     def _plan(self, kind, **event):
         facts = dict(waiting=self.waiting, pending=not self.messages.empty())
-        # A broken local command module must not prevent the next ordinary prompt. Use the same trusted
-        # snapshot for both calls: the editor thread doesn't inherit the launcher's project ContextVar.
         if kind == "submit":
             facts["needsLogin"] = self.needs_login
-            module, function = "input.mld", "submit"
-        else:
-            facts.update(session=self.session_id, turn=self.turn)
-            module, function = "controller.mld", "dispatch"
+            return self._call("input.mld", "submit", event=dict(kind=kind, **event), facts=facts)
+        facts.update(session=self.session_id, turn=self.turn)
+        return self._call("controller.mld", "dispatch", event=dict(kind=kind, **event), facts=facts)
+
+    def _call(self, module, function, **args):
+        # Use the same trusted snapshot on both threads, but keep input and delivery independent of
+        # broken local command imports. The editor doesn't inherit the launcher's project ContextVar.
         source = self.controller.directory / "app" / module
         try:
             result = self.controller.request("call", module=str(source), function=function, noEffects=True,
-                                             args=dict(event=dict(kind=kind, **event), facts=facts), timeout_s=2)
+                                             args=args, timeout_s=2)
             return result.get("value") if isinstance(result, dict) else None
         except (HistoryError, OSError):
             return None
@@ -1277,6 +1306,8 @@ class Terminal(ui.PasteBuffer):
         self.viewing = True
 
     def prompt(self, answer=None):
+        if self.messages.rules is None:
+            self.messages.configure(self._call("inbox.mld", "inbox"))
         self._wait_stage(cut=not answer)
         self._clear_preview()
         if answer:
@@ -1291,15 +1322,29 @@ class Terminal(ui.PasteBuffer):
         self.busy = self.stopping = False
         self.waiting = True
         self.app.invalidate()
-        # If the last tool boundary has passed, a shell result waits for a real submission instead of
-        # starting a new model turn. It never becomes an editable draft or crosses into another chat.
+        # Held output belongs to this prompt reader only. Leaving the chat drops it.
         shared = []
-        entry = self.messages.get()
-        while entry is self.BROWSE or isinstance(entry, (tuple, attachments.Message)):
-            if isinstance(entry, attachments.Message):
+        while True:
+            entry = self.messages.get()
+            action = self.messages.rules["prompt"].get(self.messages.kind(entry))
+            if action == "hold" and isinstance(entry, attachments.Message):
                 shared.append(entry.shared or entry.text)
-                entry = self.messages.get()
                 continue
+            if action == "leave" and entry is None:
+                self.waiting = False
+                return None
+            if action == "send" and isinstance(entry, Queued):
+                self.waiting = False
+                self.turn_t0 = time.time()
+                self.renderer("model_call", {})
+                self.busy = True
+                message = entry.message
+                self._message(message.text, user=True, labels=message.labels)
+                if shared:
+                    return attachments.Message(message.text, message.images, message.labels, tuple(shared))
+                return message
+            if action != "handle" or not (entry is self.BROWSE or isinstance(entry, tuple)):
+                raise HistoryError("Invalid inbox transition.")
             if entry is self.BROWSE:
                 self.selected = 0
                 self.picker = self.sessions()
@@ -1318,31 +1363,9 @@ class Terminal(ui.PasteBuffer):
             self.loading = False
             self.waiting = True
             self.app.invalidate()
-            entry = self.messages.get()
-        self.waiting = False
-        if entry is not None:
-            self.turn_t0 = time.time()
-            self.renderer("model_call", {})
-            self.busy = True
-            message = entry.message
-            self._message(message.text, user=True, labels=message.labels)
-            if shared:
-                return attachments.Message(message.text, message.images, message.labels, tuple(shared))
-            return message
-        return None
 
     def steering(self):
-        messages = []
-        while True:
-            try:
-                entry = self.messages.get_nowait()
-            except queue.Empty:
-                break
-            if entry is None:
-                self.messages.put(None)
-                break
-            messages.append(entry if isinstance(entry, attachments.Message) else entry.message)
-        return messages
+        return self.messages.drain("steer")
 
     def interrupted(self):
         self._wait_stage(cut=True)
@@ -1355,7 +1378,7 @@ class Terminal(ui.PasteBuffer):
                 entry.status = "outcome unknown"
                 self.renderer.tool = None
                 self._publish_tool(entry)
-        if self.steering():
+        if self.messages.drain("discard"):
             self.console.print("Pending messages discarded. Send a new message to continue.", style="warn")
 
     def failed(self, error):

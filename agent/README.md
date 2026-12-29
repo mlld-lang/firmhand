@@ -230,6 +230,10 @@ The new connection uses its own model defaults unless overridden. A saved sessio
   credential arguments or shell contents. It decides login restrictions, shell sharing and recall eligibility.
   A separate pure call in the pinned controller interpreter keeps ordinary prompts independent of a failed
   local command module. Editing, paste expansion and attachment handling stay in the terminal.
+- `app/inbox.mld` defines which entries start a prompt, wait for one, steer at a tool boundary, can be
+  reclaimed, or are discarded on interruption. The terminal loads the table once before reading the first
+  prompt. Both threads can then claim entries atomically without waiting for mlld under a queue lock. The
+  prompt reader holds shared shell output only for the current chat; it never opens a model turn by itself.
 - `app/controller.mld` dispatches terminal events in a separate, credential-free interpreter. `navigation.mld`
   plans session changes. `targets.mld` selects the model, provider and effort menus from displayable catalog data.
   `preferences.mld` plans display and input changes, including toggles and their persistent values.

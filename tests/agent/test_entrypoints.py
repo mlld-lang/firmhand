@@ -101,7 +101,7 @@ def test_positional_prompt_uses_native_terminal_once(launch, tmp_path, monkeypat
         return screen
 
     monkeypatch.setattr(Terminal, "__enter__", enter)
-    monkeypatch.setattr(Terminal, "__exit__", lambda *_: None)
+    monkeypatch.setattr(Terminal, "__exit__", lambda screen, *_: screen.controller.close())
     with create_app_session(input=DummyInput(), output=DummyOutput()):
         assert run.console() == 0
     request, = server.requests

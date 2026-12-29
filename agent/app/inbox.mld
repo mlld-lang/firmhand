@@ -1,0 +1,10 @@
+>> Decide at consumption, not Enter: a turn can finish before the next tool boundary.
+>> The host can apply these transitions atomically without a round trip under the inbox lock.
+exe @inbox() = {
+  prompt: { draft: "send", shared: "hold", local: "handle", close: "leave" },
+  steer: ["draft", "shared"],
+  discard: ["draft", "shared"],
+  restore: ["draft"]
+}
+
+export { @inbox }
