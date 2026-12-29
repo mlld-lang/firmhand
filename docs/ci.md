@@ -71,6 +71,11 @@ reproduce a CI failure; no parallel-test plugin is needed.
 
 ## Reading a red check
 
+If **Minimum mlld** fails at checkout with `Repository not found`, check whether `mlld-lang/mlld` and the
+pinned revision are accessible to the runner. The default workflow token is scoped to Firmhand, even within
+the same organization. Core and browser jobs depend on that build; a skipped job does not verify either suite.
+Do not expose private source or credentials to public pull requests.
+
 Browser jobs first restore Chrome's `.app` bundle on macOS and check that its renderer responds. An invalid browser
 installation fails immediately at that step, rather than timing out once per test. Startup failures also close the
 browser and its temporary profile. `--version` alone is not enough: Chrome can print its version while unable to render.

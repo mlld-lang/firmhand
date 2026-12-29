@@ -1,12 +1,12 @@
 # Security
 
+[Report a vulnerability privately](https://github.com/mlld-lang/firmhand/security/advisories/new) using GitHub's
+**Report a vulnerability** form. Include the affected version, client, operating system and steps to reproduce
+with synthetic data. Do not include credentials, session files, logs or private project contents.
+
 **Do not post vulnerability details in public issues, pull requests or discussions.** Firmhand is an independent
 fork of [Microsoft Freehand](https://github.com/microsoft/FreeHand). Microsoft's reporting process is for
 vulnerabilities affecting its products, not for issues specific to this fork.
-
-This repository does not currently list a dedicated private reporting address. If you do not already have a
-private way to reach the maintainer, ask for a private contact method without describing the vulnerability.
-Do not share credentials, session files, logs or private project contents.
 
 ## What to report
 
