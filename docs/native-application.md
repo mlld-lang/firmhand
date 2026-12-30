@@ -74,8 +74,10 @@ presenting the summary as a quotation. Local recall should not require a graph s
 
 ## Runtime baseline
 
-[mlld #747](https://github.com/mlld-lang/mlld/pull/747) merged as `66d63d5043`. The two-host handoff test can
-proceed on a build containing that merge. Firmhand still needs to integrate and verify the shared execution path.
+[mlld #758](https://github.com/mlld-lang/mlld/pull/758) merged as `9a16f295b0`. This is the minimum build for
+both hosts. It includes [#752](https://github.com/mlld-lang/mlld/pull/752), which accounts for untrusted
+`log`, stderr and `bail` diagnostics on the project session, not just stdout. A clean result or untrusted data
+written only to a file does not by itself influence the next check. The parent can still restrict both results.
 
 - **Working directory:** use `commandCwd: "invocation"` for live requests and `workspaceRun.invocationDirectory`
   for child files and commands. Neither moves the project policy root. The outer setting does not configure the child.
@@ -90,11 +92,11 @@ proceed on a build containing that merge. Firmhand still needs to integrate and 
 
 ## One governed execution path
 
-Today [dispatch.mld](../agent/dispatch.mld) chooses between the host workspace service and
+The terminal and minimal Fray [fixtures](../tests/agent/test_handoff.py) use [governed.mld](../agent/governed.mld)
+with owner-supplied project bindings. These are private integrations, not a project launch switch. The shipped
+[dispatch.mld](../agent/dispatch.mld) still uses the [host checks](../src/firmhand/host/workspace.py) or
 [direct.mld](../agent/direct.mld). The [standalone launcher](../agent/direct.sh) refuses mlld projects, including
-those found in an ancestor. Keep that refusal until the native route matches the
-[host checks](../src/firmhand/host/workspace.py).
-Build plugin support on the shared route, not once per host.
+those found in an ancestor. Build plugin support on the shared route, not once per host.
 
 For each tool call, in batch order:
 
