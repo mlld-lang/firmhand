@@ -43,8 +43,13 @@ def test_publishers_require_the_shared_checks_on_the_release_ref(workflow, publi
 def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dependencies():
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
+    assert "platforms: ${{ steps.scope.outputs.platforms }}" in job(source, "scope")
+    for name in ("mlld", "core", "browser"):
+        section = job(source, name)
+        assert "os: ${{ fromJSON(needs.scope.outputs.platforms) }}" in section
+        assert "runs-on: ${{ matrix.os }}" in section
+
     tests = job(source, "core")
-    assert "os: [ubuntu-latest, macos-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -v --suite=core" in tests
     quality = job(source, "quality")
@@ -52,7 +57,6 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
         assert command in quality
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
-    assert "os: [ubuntu-latest, macos-latest]" in browser
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
@@ -166,7 +170,6 @@ def test_core_and_browser_use_the_same_pinned_minimum_mlld():
         assert "actions/download-artifact@" in section
         assert section.index("$GITHUB_PATH") < section.index(f"--suite={name}")
         for part in (build, section):
-            assert "os: [ubuntu-latest, macos-latest]" in part
             assert "name: mlld-${{ matrix.os }}" in part
 
 
