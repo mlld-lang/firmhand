@@ -279,9 +279,21 @@ def test_parallel_shards_report_progress_before_any_worker_finishes(monkeypatch,
     assert ci.run_parallel(2, [sys.executable, '-c', 'print("worker output")']) == 0
     output = capsys.readouterr().out
     assert output.startswith('Starting 2 parallel shards')
-    assert output.index('0/2 finished; running: 1, 2') < output.index('worker output')
+    assert output.index('0/2 finished; running: 1, 2') < output.index('=== Shard')
     assert output.count('worker output') == 2
     assert output.rstrip().endswith('2/2 finished; running: none')
+
+
+def test_worker_diagnostics_are_visible_before_exit(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    def lines():
+        yield 'stalled test\n'
+        assert '[1/1] stalled test' in capsys.readouterr().out
+
+    worker = SimpleNamespace(stdout=lines(), wait=lambda: 0)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: nullcontext(worker))
+    assert ci.run_parallel(1, ['pytest']) == 0
 
 
 def test_core_job_uses_in_runner_parallel_shards():

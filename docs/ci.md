@@ -22,9 +22,10 @@ quick checks ──┴─► minimum mlld ──► core + browser ──┐
 
 Core and browser are disjoint test sets. The default `pytest -q` still runs their union. CI does not retry failed
 tests automatically, turn errors into warnings, or accept a missing browser. JUnit results and the 20 slowest test
-phases are recorded; a test stalled for two minutes dumps thread stacks. Browser failures also retain screenshots
-and bounded diagnostic state. Artifact names include
-the platform and shard so that results cannot overwrite one another.
+phases are recorded; a test stalled for two minutes dumps thread stacks. Core jobs have a 60-minute budget and
+stream test progress and diagnostics with a shard prefix, even if a worker never produces its JUnit report.
+Browser failures also retain screenshots and bounded diagnostic state. Artifact names include the platform and shard
+so that results cannot overwrite one another.
 
 A small allowlist of root documentation and files under `docs/` takes the quick path. A source change mixed with
 docs, an unknown file type, a missing diff base, or any release caller takes the full path. Renaming a source file

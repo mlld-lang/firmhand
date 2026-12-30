@@ -88,8 +88,11 @@ def run_parallel(shards, command):
             if arg.startswith('--junitxml='):
                 Path(arg.split('=', 1)[1]).parent.mkdir(parents=True, exist_ok=True)
         cmd.append(f'--shard={index}/{shards}')
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return proc.returncode, proc.stdout
+        # A stalled worker may never exit. Surface progress and faulthandler traces while it is alive.
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+            for line in proc.stdout:
+                print(f'[{index}/{shards}] {line.rstrip()}', flush=True)
+            return proc.wait()
 
     started = time.monotonic()
     print(f'Starting {shards} parallel shards', flush=True)
@@ -100,10 +103,8 @@ def run_parallel(shards, command):
             done, _ = wait(running, timeout=30, return_when=FIRST_COMPLETED)
             for future in done:
                 index = running.pop(future)
-                code, output = future.result()
+                code = future.result()
                 print(f'=== Shard {index}/{shards} (exit {code}) ===')
-                if output:
-                    print(output, end='' if output.endswith('\n') else '\n')
                 failed = failed or code != 0
             elapsed = int(time.monotonic() - started)
             remaining = ', '.join(map(str, running.values())) or 'none'
