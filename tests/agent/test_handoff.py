@@ -13,7 +13,7 @@ import pytest
 import fakes
 from firmhand.host import driver
 
-from .support import history_events
+from .support import history_events, replay_screen
 
 
 TASK = "Read the ledger, append one entry, then check the ledger."
@@ -263,6 +263,39 @@ sys.exit(driver.main(["-p", sys.argv[4]]))
     assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
     assert not Path("third.txt").exists()
 
+    server.script.append([fakes.say("Recovered.")])
+    assert fray("Review.", resume=original.name) == original.name
+    assert len(server.requests) == 3
+    assert server.requests[-1]["prompt_cache_key"] == first["prompt_cache_key"]
+    check_recovery(original, tape, server.requests[-1]["input"])
+    assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
+    assert not Path("third.txt").exists()
+
+
+def check_recovery(session, before, sent):
+    after = history_events(session)
+    assert after[:len(before)] == before
+    assert tool_events(after) == tool_events(before)
+    assert attempt_trace(session, after) == attempt_trace(session, before)
+    writes = [event for event in after[len(before):] if event["producer"] == "host"]
+    assert [event["type"] for event in writes] == ["firmhand.context", "message", "assistant_turn", "firmhand.context"]
+    batch, = [e["payload"]["data"] for e in before if e["type"] == "firmhand.batch"]
+    repair = writes[0]["payload"]["data"]
+    assert repair["turn"] == batch["turn"] == 1
+    assert repair["usage"] == batch["usage"]
+    # Stateless Responses requests strip provider item IDs, not call IDs.
+    assert sent[:-1] == [{k: v for k, v in row.items() if k != "id"} for row in repair["replace"]]
+    assert [row["call_id"] for row in sent if row.get("type") == "function_call"] == IDS
+    outputs = [row for row in sent if row.get("type") == "function_call_output"]
+    assert [row["call_id"] for row in outputs] == IDS
+    saved = [e["payload"]["raw_value"]["data"] for e in before if e["type"] == "tool_result"]
+    assert [row["output"] for row in outputs[:len(saved)]] == saved
+    if len(saved) == 1:
+        assert "Outcome unknown" in outputs[1]["output"]
+    assert outputs[2]["output"] == "Not started: the agent stopped before dispatch."
+    assert fakes.meta(session)["model_calls"] == 2
+    assert fakes.meta(session)["tool_calls"] == 2
+
 
 @pytest.mark.parametrize("host", ["terminal", "standalone"])
 def test_reused_call_and_source_get_new_attempts(handoff, fray, host):
@@ -284,6 +317,16 @@ def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeyp
     prepared = observe_prepared(tmp_path)
     server, sessions = handoff
     intent = boundary == "intent"
+    if host == "terminal":
+        # Anchor this writer's tape inside the session, not at the fixture's enclosing home project.
+        open_history = driver.History.open
+
+        def open_local(self):
+            (self.directory / "mlld-config.json").write_text("{}")
+            open_history(self)
+
+        monkeypatch.setattr(driver.History, "open", open_local)
+
     if host == "terminal" and intent:
         # The workspace callback returns after execution. Lose the owner's write reply before it can start.
         request = driver.History.request
@@ -327,6 +370,45 @@ def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeyp
     assert item["call_id"] == last["tool_use_id"] and item["output"] == last["raw_value"]["data"]
     assert not any(row.get("type") == "function_call_output" for row in server.requests[0]["input"])
     assert not any(event["type"] == "firmhand.context" for event in tape)
+    assert Path("ledger.txt").read_bytes() == (b"initial\n" if intent else b"initial\nentry\n")
+    assert not Path("third.txt").exists()
+
+    # Lose the repair reply too. The next writer must see a complete checkpoint, not a new submission.
+    pending = replay_screen(session)
+    assert pending["recovery"] and pending["saved_len"] == 1
+    resume = ["--resume", session.name, "-p", "Review."]
+    if host == "terminal":
+        record = driver.History.record
+
+        def stop(self, records):
+            record(self, records)
+            if records[-1].get("type") == "firmhand.context":
+                raise SystemExit(73)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(driver.History, "record", stop)
+            with pytest.raises(SystemExit, match="73"):
+                driver.main(resume)
+    else:
+        lost = '@last.type == "firmhand.context" ? false : (@bound ? @last : true)'
+        store.write_text(original.replace("@bound ? @last : true", lost))
+        fray("Review.", resume=session.name, reject="Could not save standalone session")
+        store.write_text(original)
+    repaired = history_events(session)
+    writes = [e["type"] for e in repaired[len(tape):] if e["producer"] == "host"]
+    assert writes == ["firmhand.context"]
+    reopened = replay_screen(session)
+    assert reopened["recovery"] is None
+    for field in ("items", "tail_count", "saved_len", "previous", "withheld"):
+        assert reopened[field] == pending[field]
+    assert history_events(session) == repaired
+    assert len(server.requests) == 1 and fakes.meta(session)["model_calls"] == 1
+    if host == "terminal":
+        assert driver.main(resume) == 0
+    else:
+        assert fray("Review.", resume=session.name) == session.name
+    assert len(server.requests) == 2
+    check_recovery(session, tape, server.requests[-1]["input"])
     assert Path("ledger.txt").read_bytes() == (b"initial\n" if intent else b"initial\nentry\n")
     assert not Path("third.txt").exists()
 

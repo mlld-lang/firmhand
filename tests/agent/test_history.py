@@ -123,6 +123,128 @@ def save_result(history, call, status, text, security):
     return history.result(key, plan)
 
 
+@pytest.fixture
+def pending_session(tmp_path, monkeypatch, agent_mlld):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FIRMHAND_MLLD_BIN", agent_mlld)
+    directory = tmp_path / "20260101-120000-abc123"
+    directory.mkdir()
+    return directory
+
+
+def pending_tape(directory, binary, *, fault=None, legacy=False, marked=False):
+    owner = "a" * 32
+    (directory / "mlld-config.json").write_text("{}")
+    (directory / ".state").mkdir()
+    (directory / ".state/meta.json").write_text(json.dumps(dict(session_id=owner, turn=2)))
+    ids = ["same", "hidden", "skipped", "later"]
+    tool = run.mlldlive.HostSession.TOOL
+    args = dict(source='output "bad" to "bad.txt"')
+    calls = [dict(type="function_call", name="mlld", call_id=key, arguments=json.dumps(args)) for key in ids]
+
+    def event(kind, **data):
+        return dict(kind="event", type="firmhand." + kind, data=data)
+
+    def opening(turn, output):
+        keys = [item["call_id"] for item in output]
+        reply = dict(kind="assistant", conversation="main", model="local", message=json.dumps(output), toolUseIds=keys)
+        batch = event("batch", turn=turn, ids=keys, output_count=len(output), notes=[], usage=dict(totals={}))
+        return [reply, batch]
+
+    def attempt(turn, slot, token):
+        return dict(session=owner, turn=turn, number=slot, call_id=ids[slot - 1], id=token)
+
+    def call(slot):
+        return dict(kind="tool_call", tool=tool, toolUseId=ids[slot - 1], args=args)
+
+    def result(slot, **fields):
+        return dict(kind="tool_result", tool=tool, toolUseId=ids[slot - 1], **fields)
+
+    with contextlib.closing(run.History(binary, directory)) as history:
+        history.open()
+        history.record([dict(kind="user", conversation="main", text="start")])
+        history.record(opening(1, calls[:1]))
+        old = attempt(1, 1, "old")
+        history.record([call(1)] if legacy else [call(1), event("attempt", **old)])
+        earlier = result(1, value="earlier")
+        history.record([earlier] if legacy else [earlier, event("receipt", **old)])
+        history.record([event("context", turn=1, notes=[], usage=dict(totals={}))])
+        reply, batch = opening(2, calls)
+        if marked:
+            batch["data"]["attempts"] = True
+        if fault == "order":
+            batch["data"]["ids"] = ids[::-1]
+        if fault == "turn":
+            batch["data"]["turn"] = 1
+        history.record([reply, batch])
+        if fault == "duplicate batch":
+            history.record([batch])
+        current = attempt(2, 1, "first")
+        if fault == "foreign":
+            current["session"] = "b" * 32
+        if fault == "reused":
+            current["id"] = old["id"]
+        if fault == "wrong slot":
+            current["number"] = 2
+        if fault == "wrong call":
+            current["call_id"] = ids[1]
+        if fault == "stale attempt":
+            current = old
+        if fault == "orphan":
+            history.record([earlier])
+            return
+        intent = call(1)
+        if fault == "wrong arguments":
+            intent["args"] = dict(source="show 0")
+        history.record([intent] if legacy else [intent, event("attempt", **current)])
+        if fault == "unknown":
+            return
+        failed = result(1, outcome="failed", error="rejected")
+        proof = event("receipt", **(old if fault == "stale receipt" else current))
+        history.record([failed] if legacy or fault == "missing receipt" else [failed, proof])
+        if fault == "duplicate result":
+            history.record([earlier, proof])
+        hidden = attempt(2, 2, "second")
+        history.record([call(2)] if legacy else [call(2), event("attempt", **hidden)])
+        protected = result(2, labels=[".secret"])
+        history.record([protected] if legacy else [protected, event("receipt", **hidden)])
+        history.record([result(3, outcome="failed", error="Not started: the user redirected this batch.")])
+
+
+@pytest.mark.parametrize("legacy,marked", [(True, False), (False, False), (False, True)])
+def test_recover_ordered_pending_results(agent_mlld, pending_session, legacy, marked):
+    pending_tape(pending_session, agent_mlld, legacy=legacy, marked=marked)
+    tape = history_events(pending_session)
+    restored = replay_screen(pending_session)
+    assert restored["withheld"] == ["hidden"]
+    results = [row for row in restored["items"] if row.get("type") == "function_call_output"]
+    assert [(r["call_id"], r["output"]) for r in results] == [
+        ("same", "earlier"), ("same", "rejected"), ("hidden", "[withheld: secret]"),
+        ("skipped", "Not started: the user redirected this batch."),
+        ("later", "Not started: the agent stopped before dispatch."),
+    ]
+    assert history_events(pending_session) == tape
+
+
+def test_reused_id_pending_intent_does_not_borrow_earlier_result(agent_mlld, pending_session):
+    pending_tape(pending_session, agent_mlld, fault="unknown")
+    rows = replay_screen(pending_session)["items"]
+    assert "Outcome unknown" in rows[-4]["output"]
+    assert all("Not started" in row["output"] for row in rows[-3:])
+
+
+@pytest.mark.parametrize("fault", [
+    "order", "turn", "duplicate batch", "foreign", "reused", "wrong slot", "wrong call", "stale attempt",
+    "orphan", "stale receipt", "missing receipt", "duplicate result", "missing bindings", "wrong arguments",
+])
+def test_recovery_rejects_conflicting_evidence(agent_mlld, pending_session, fault):
+    pending_tape(pending_session, agent_mlld, fault=fault, legacy=fault == "missing bindings", marked=True)
+    tape = history_events(pending_session)
+    with pytest.raises(run.HistoryError):
+        replay_screen(pending_session)
+    assert history_events(pending_session) == tape
+
+
 def test_native_tape_record_shapes(launch, tmp_path, monkeypatch):
     # Only the installed module can construct records, even with a same-named file in the session.
     (tmp_path / "recording.mld").write_text('bail "not trusted"')
@@ -147,7 +269,8 @@ def test_native_tape_record_shapes(launch, tmp_path, monkeypatch):
     assert assistant == {"kind": "assistant", "conversation": "main", "model": "fallback",
                          "toolUseIds": ["id"], "stopReason": "incomplete"}
     data = {"turn": 3, "usage": batch["usage"], "account_tag": "account", "notes": []}
-    assert intent == {"kind": "event", "type": "firmhand.batch", "data": {**data, "ids": ["id"], "output_count": 2}}
+    pending = dict(data, attempts=True, ids=["id"], output_count=2)
+    assert intent == {"kind": "event", "type": "firmhand.batch", "data": pending}
     assert call == [{"kind": "tool_call", "tool": tool, "toolUseId": "id", "args": {}}]
     assert failure == [{"kind": "tool_result", "tool": tool, "toolUseId": "id", "labels": [".untrusted"],
                         "outcome": "failed", "error": "rejected"}]

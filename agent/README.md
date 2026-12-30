@@ -404,6 +404,18 @@ from the tape, transcript, terminal and subsequent requests.
 The tape is local and unsigned by default; treat it as private, untrusted data. Keep the entire session together.
 This tape is independent of workspace policy checks. A history write failure stops the run.
 
+On resume, both hosts read the verified tape in slot order after the last completed checkpoint. New batches mark
+`attempts: true`. For older unmarked batches, any recorded attempt or pending receipt also requires paired evidence.
+Only legacy histories without those bindings use ordered calls and outcomes alone. An explicit interruption or
+redirection can skip a slot without intent. Missing or conflicting bindings stop recovery; a provider ID or matching
+script alone cannot identify a result.
+
+A saved result counts even if its acknowledgement was lost. An intent without an outcome stays unknown; unreached
+slots are not started. Neither host reruns a tool or adds a receipt. Before recording new input, the authorized
+writer saves the repaired context, original usage and the length of the recovered transcript tail. If that save
+loses its reply too, the next writer can restore the same editing boundary and count recorded calls without a
+second repair. Inspecting history does not commit a repair.
+
 To recover the working context as of a completed turn, use the session directory name from
 `~/.firmhand/sessions/` (omit `--turn` for the last completed turn):
 
