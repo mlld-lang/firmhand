@@ -188,9 +188,11 @@ class Exchange:
         self.live, self.interface = live, interface
         self.service, self.check, self.error = service, check, error
 
-    def execute(self, payload, *, state=None, prompt=None, write=None):
+    def execute(self, payload, *, state=None, prompt=None, write=None, workspace=None, timeout=float("inf")):
         api = self.interface
         options = {"hostModules": {api.module: api.functions}}
+        if workspace is not None:
+            options.update(workspace)
         if state is not None:
             options["state"] = state
         if prompt is not None:
@@ -228,7 +230,7 @@ class Exchange:
                     send("state:update", path="ack", value=ack)
                 send("ask:answer", askId=ask["askId"], **answer)
 
-        result = req.wait(float("inf"), receive, self.check)
+        result = req.wait(timeout, receive, self.check)
         error = result.get("error") or {}
         if (error.get("code") == "INVALID_REQUEST"
                 and error.get("message", "").startswith("unknown process/execute param 'hostModules'")):

@@ -1,0 +1,35 @@
+>> Private, credential-free Fray fixture. The owner binds these same paths and key in session-request.
+const @key = { name: "firmhand", host: "firmhand", session: "fixture", basePath: ROOT_PATH }
+const @tool = "harness:firmhand/mlld"
+exe @openTape(bin, body) = cmd { "$bin" tape open --stdin --json } with { stdin: @body }
+exe @closeTape(bin, body) = cmd { "$bin" tape close --stdin --json } with { stdin: @body }
+exe @judge(bin, body) = cmd { "$bin" check --stdin --json } with { stdin: @body }
+exe @saveResult(bin, body) = cmd { "$bin" tape record --stdin --json } with { stdin: @body }
+exe @verify(bin, body) = cmd { "$bin" tape verify --stdin --json } with { stdin: @body }
+const @bin = OWNER_BIN
+exe @runs() = [
+  let @tape = @verify(@bin, @key) | @parse.strict
+  if !@tape.verified || !@tape.files.length [ bail "Missing project history" ]
+  => @tape.files.map(`${@item.runId}:${@item.events}`)
+]
+exe @preflight(packet) = [
+  let @request = { ...@key, tool: @tool, toolUseId: @packet.id, args: @packet.args, labels: [".op:tool:w"] }
+  let @opened = @openTape(@bin, @key)
+  let @result = @judge(@bin, @request) | @parse.strict
+  let @closed = @closeTape(@bin, @key)
+  if @result.toolUseId != @packet.id [ bail "Project check failed" ]
+  => { id: @result.toolUseId, verdict: @result.verdict, checked: @runs() }
+]
+exe @record(packet) = [
+  let @history = @runs()
+  if !@packet.checked.every(@history.includes(@item)) [ bail "Project record failed: history changed" ]
+  let @failed = { outcome: "failed", error: @packet.status }
+  let @fields = @packet.status == "ok" ? { value: { outcome: "recorded" } } : @failed
+  let @request = { ...@key, tool: @tool, toolUseId: @packet.id, kind: "tool_result", labels: [], ...@fields }
+  let @opened = @openTape(@bin, @key)
+  let @saved = @saveResult(@bin, @request) | @parse.strict
+  let @closed = @closeTape(@bin, @key)
+  if !@saved.event [ bail "Project record failed" ]
+  => { id: @packet.id, saved: true }
+]
+export { @preflight, @record }

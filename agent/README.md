@@ -653,8 +653,15 @@ The private `workspace-run.mld` binding takes physical directories from the owne
 workspace is the policy root; `workspaceRun.invocationDirectory` selects where child files and commands start.
 `commandCwd: "invocation"` controls the outer request only. The optional private directory is an explicit
 native file grant, not a replacement for the command sandbox. Never reconstruct grants from saved context or
-model arguments. The project route is for isolated integration tests until shared policy checks land; `direct.sh`
-still refuses any project, including one found in an ancestor.
+model arguments.
+
+`governed.mld` pairs the owner’s check and outcome around the bound child with a fresh project ID. Only an
+allow starts the child. The owner closes the project tape during execution but retains the conversation writer
+lock. A successful project marker pairs the check with the already classified run; it does not copy the child’s
+output or the parent’s restrictions. Missing history or a missing receipt stops the batch. The hosted adapter
+(`GovernedProject`) and disposable Fray binding are private integration paths pending diagnostic parity
+([mlld#749](https://github.com/mlld-lang/mlld/issues/749)). Production retains its existing hosted checks;
+`direct.sh` still refuses any project, including one found in an ancestor.
 
 Both launchers use `discovery.mld` to select sources, build the environment, parse skill metadata and limit
 excerpts. The host supplies OS facts and bounded file reads. Standalone reads trust from

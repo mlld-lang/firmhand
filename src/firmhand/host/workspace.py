@@ -1,6 +1,8 @@
 """A workspace policy session shared between host checks and model-authored scripts."""
 import base64
 import contextlib
+import json
+import os
 import re
 import uuid
 from functools import partial
@@ -8,7 +10,13 @@ from pathlib import Path
 
 from firmhand.runtime import mlldlive
 
+from . import project as agent_project
 from .connection import Stop
+from .exchange import Exchange, Interface
+from .history import History
+
+
+WORKSPACE = Interface("hosted-workspace.mld", "@firmhand/project", {"check": ["packet"], "record": ["packet"]})
 
 
 def child_options(planner, cwd, *, storage=None):
@@ -114,6 +122,78 @@ class Project(mlldlive.HostSession):
             with project.opened():
                 project.record(key, result)
         return result
+
+
+class GovernedProject(Project):
+    """Private binding for the two-host gate. Do not replace the production runner before parity."""
+
+    def check(self, host, key, args):
+        with self.opened(host.meta.get("mlld_parent_session")):
+            host.meta.update(mlld_session=self.key["session"], mlld_store=False)
+            host.save_meta()
+            result = self._result(self.live.request("check", tape=self.tape, tool=self.TOOL, toolUseId=key,
+                                                    args=args, labels=[".op:tool:w"]))
+            if result.get("toolUseId") != key or result.get("verdict") not in ("allow", "deny", "ask"):
+                raise ValueError("Invalid project check")
+        self.checked = {row["runId"]: row["events"] for row in self.verify(self.key["session"])}
+        return result["verdict"]
+
+    def record(self, key, status):
+        files = self.verify(self.key["session"])
+        if not self.checked.items() <= {row["runId"]: row["events"] for row in files}.items():
+            raise ValueError("Project history changed during execution")
+        with self.opened():
+            fields = {"value": {"outcome": "recorded"}} if status == "ok" else {"outcome": "failed", "error": status}
+            saved = self._result(self.live.request("tape:record", tape=self.tape, kind="tool_result", tool=self.TOOL,
+                                                   toolUseId=key, labels=[], **fields))
+            if not saved.get("event"):
+                raise ValueError("Missing project record")
+
+    @classmethod
+    def execute(cls, host, live, args, cmd, timeout, write):
+        project = cls.for_tool(host, live)
+        if not project:
+            return host.process_script(live, cmd, timeout, write)
+        with contextlib.closing(History(live.argv[0], host.h)) as planner:
+            options = child_options(planner, live.cwd)
+        options["workspaceRun"]["host_session"] = project.key
+        current = None
+        status = None
+
+        def service(name, packet):
+            nonlocal current, status
+            host._check_cancel()
+            key = packet["id"]
+            if name == "check" and current is None and key and packet["args"] == args:
+                current = key
+                verdict = project.check(host, key, args)
+                if verdict != "allow":
+                    status = "denied"
+                return dict(id=key, verdict=verdict)
+            if name == "record" and current and key == current and status is None:
+                status = packet["status"]
+                if status not in ("ok", "timeout", "error"):
+                    raise ValueError("Invalid workspace status")
+                project.record(key, status)
+                return dict(id=key, saved=True)
+            raise ValueError("Unexpected project callback")
+
+        tick = host._cache_keepalive()
+
+        def poll(done, deadline):
+            host._check_cancel()
+            if tick and done is not None:
+                tick(done, deadline)
+
+        # Never load the governor or its imports from the workspace or the credentialed provider interpreter.
+        with contextlib.closing(mlldlive.LiveMlld(live.argv, str(agent_project()), live.env, os.devnull)) as owner:
+            rpc = Exchange(owner, WORKSPACE, service, poll, RuntimeError)
+            frame = rpc.execute(dict(args=args, timeout=timeout), workspace=options, timeout=timeout + 60)
+        result = json.loads(frame["result"]["output"])
+        if not status or result["status"] != status:
+            raise ValueError("Missing verified project outcome")
+        write(result.get("text", ""))
+        return dict(status=status, security=result.get("security", {}), denials=[])
 
 
 class WorkspaceTools:

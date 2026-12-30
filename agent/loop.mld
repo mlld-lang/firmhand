@@ -329,7 +329,8 @@ exe @turns(start, cfg, harness, services) = [
     let @opened = @openBatch(@start, @cfg, @prior, @response, @harness != null, @services)
     if @opened.stop => done @opened.stop
     let @direct = @harness == null ? null : {
-      harness: @harness, save: @start.save, withheld: @prior.withheld, limit: @start.options.tool_output_max_chars
+      harness: @harness, project: @start.projectPolicy, save: @start.save,
+      withheld: @prior.withheld, limit: @start.options.tool_output_max_chars
     }
     let @results = @dispatch(@turn, @response.calls, @cfg, @services, @direct, @response.cache)
     let @paid = @settled(@batch, @results.cache)
