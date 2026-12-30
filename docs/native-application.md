@@ -36,7 +36,29 @@ a host can run several independent sessions concurrently. Only one writer may ad
 3. **Switch or close.** End the instance, close its plugin resources and release ownership. Switching back means
    resuming with fresh live state, not reusing another session's callbacks, pending questions or MCP connection.
 
+### Completed project handoff (private fixtures)
+
+The [two-owner tests](../tests/agent/test_project_handoff.py) use the terminal and a disposable copy of the
+standalone launcher. Neither enables projects in the shipped standalone launcher. Both owners acquire the
+conversation lock before replay, hold it through child execution and publication, and release it on exit.
+The next owner supplies its own connection, callbacks, authorized policy root and invocation directory.
+It verifies the requested conversation and account before any repair, submission or provider call. A changed
+account still requires explicit transfer; transfer does not authorize another workspace or policy session.
+
+The private `firmhand.project` event binds the directory ID, history key, cache ID, canonical paths, policy
+session and fork origin. The event is evidence to compare with the new owner's grant, not a grant itself.
+After a tool turn, both owners include verified policy run IDs and event counts alongside the context checkpoint:
+verifying only the remaining files would miss a removed run. These checks assume trusted local storage and the
+project's configured tape verification; they do not protect against replacement of both stores. Extra policy
+runs are not proof that an interrupted tool succeeded.
+
+An offline fork keeps the copied prefix's history key and account tags. It gets a new directory, cache ID and
+policy key, with the source's policy history at fork time even when the conversation was rewound. The minimal
+consumer can resume that branch without opening the source for writing. This control covers completed sessions,
+not batch recovery or the [lost-reply test](#first-acceptance-test-hand-off-a-session-after-a-lost-reply).
+
 ### Calling Firmhand from mlld
+
 
 After both hosts pass the [handoff test](#first-acceptance-test-hand-off-a-session-after-a-lost-reply), let an
 mlld program call the same application for one bounded interaction. The caller supplies input, an authorized

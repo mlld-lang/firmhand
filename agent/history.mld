@@ -219,7 +219,13 @@ exe @resumeWindow(saved, file) = [
 const @args = @input.sdk
 const @saved = @restore(@args.session, @args.turn, @args.branch, @args.recover, @args.source)
 const @opening = @args.working && @saved.turn ? @resumeWindow(@saved, @args.working) : null
-const @restored = @opening ? { ...@saved, window: @opening } : @saved
+>> Policy is never rewound. A branch owner appends its own binding after copying the conversation prefix.
+const @owners = @args.recover || @args.branch ? @history.select({
+  host: "firmhand", session: @args.session, type: "firmhand.project"
+}) : []
+const @evidence = @owners.length ? @owners.at(-1).payload.data : null
+const @restored = { ...@saved, "window"?: @opening, "project"?: @evidence }
+
 if @args.timeline && @restored.status != "missing" [
   => { ...@restored, timeline: @timeline(@args.session) }
 ]

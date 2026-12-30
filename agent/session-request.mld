@@ -58,7 +58,9 @@ const @transfer = @plan.transfer
 if @transfer && @launch.args.allowAccountChange != true [
   bail "Provider, endpoint, gateway account or credential changed. Use --allow-account-change to send this context."
 ]
+if @restored.project [ bail "This session requires a governed project owner" ]
 const @facts = @isResume ? null : @contextFacts(@stage)
+
 const @data = { ...@launch, accounts: null, facts: @facts, account: @plan.account, restored: @restored,
                 meta: @meta, plan: @plan, directory: @directory, transfer: @transfer }
 >> direct.sh refuses projects, so here the authorized root is the invocation directory itself.

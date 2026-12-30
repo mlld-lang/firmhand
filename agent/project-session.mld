@@ -1,0 +1,54 @@
+>> The owner grants canonical paths and supplies private metadata under the conversation lock.
+>> A copied conversation keeps its history key, not its directory, cache identity or policy session.
+exe @projectBinding(id, history, workspace, invocation, info, meta, resume) = [
+  let @parent = @meta.mlld_parent_session ?? null
+  let @source = @info.forked_from ?? null
+  let @turn = @info.fork_turn ?? null
+  if @id != @info.id || @invocation != @info.cwd || !@meta.session_id.match(/^[0-9a-f]{32}$/) [
+    bail "Invalid project conversation"
+  ]
+  if !@meta.mlld_session.isString() || !@meta.mlld_session.match(/^[0-9a-f]{32}$/) || @meta.mlld_store [
+    bail "Missing project session"
+  ]
+
+  if @parent == null [
+    if @source != null || @turn != null || @history != @id [ bail "Invalid project origin" ]
+  ] else if !@source || @source == @id || !@turn || @parent == @meta.mlld_session || !@parent.match(/^[0-9a-f]{32}$/) [
+    bail "Invalid project fork"
+  ]
+  let @binding = {
+    id: @id, history: @history, workspace: @workspace, invocation: @invocation, cache: @meta.session_id,
+    session: @meta.mlld_session, parent: @parent, source: @source, turn: @turn
+  }
+  >> Compare before using the key even for a read-only project lookup.
+  if @resume != null && @resume.binding != @binding [ bail "Project binding does not match the conversation" ]
+  => @binding
+]
+
+exe @projectRecord(binding, opened) = [
+  if !@opened.tape || (@binding.parent && @opened.parentRecorded != true) [ bail "Cannot open project lineage" ]
+  => { kind: "event", type: "firmhand.project", data: { binding: @binding, run: @opened.tape } }
+]
+
+exe @verifyProject(recorded, checked) = [
+  let @binding = @recorded.binding
+  if @checked.verified != true || !@checked.files.some(@item.runId == @recorded.run) [
+    bail "Missing or invalid project history"
+  ]
+  let @sources = @checked.starts_from ?? []
+  let @parent = @sources[0]
+  if @binding.parent == null [
+    if @sources.length [ bail "Unexpected project ancestry" ]
+  ] else if @sources.length != 1 || @parent.name != "firmhand" || @parent.host != "firmhand" ||
+            @parent.session != @binding.parent || @parent.error [
+    bail "Invalid project ancestry"
+  ]
+  >> Verification alone cannot detect removal of an entire run file. Permit additional runs from
+  >> an interrupted submission, but require every run witnessed at the last committed tool turn.
+  let @runs = @checked.files.map(`${@item.runId}:${@item.events}`)
+  let @prior = @recorded.runs ?? []
+  if !@prior.every(@runs.includes(@item)) [ bail "Incomplete project history" ]
+  => { kind: "event", type: "firmhand.project", data: { ...@recorded, runs: @runs } }
+]
+
+export { @projectBinding, @projectRecord, @verifyProject }
