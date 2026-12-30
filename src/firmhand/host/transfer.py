@@ -52,13 +52,17 @@ def history_tag(host, kind, subject):
         return planner.pure("gateway.mld", "gatewayTag", base=tag, route=route)
 
 
-def matches_auxiliary(link, expected):
-    session_id, tag = expected
+def auxiliary_tag(link, session_id):
     if link.plan or link.sdk:
         kind, identity = ("chatgpt" if link.plan else "copilot"), link.identity
     else:
         kind, identity = ("api_key" if link.access else "none"), link.access
-    return fingerprint(link.cfg, session_id, kind, identity) == tag
+    return fingerprint(link.cfg, session_id, kind, identity)
+
+
+def matches_auxiliary(link, expected):
+    session_id, tag = expected
+    return auxiliary_tag(link, session_id) == tag
 
 
 def identity(host, credentials=None):

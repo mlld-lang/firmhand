@@ -1,0 +1,23 @@
+import { @userItem } from "./transcript.mld"
+
+>> Rebuild text messages rather than copying provider items, references, images or reasoning.
+exe @dialogue(item) = [
+  if @item.type != "message" || !@item.content.isArray() [ => null ]
+  if !["assistant", "user"].includes(@item.role) [ => null ]
+  let @user = @item.role == "user"
+  let @kind = @user ? "input_text" : "output_text"
+  let @parts = for @part in @item.content if @part.type == @kind && @part.text.isString() => @part.text
+  let @text = @parts.join("\n")
+  let @body = @user && @text.startsWith("<context>\n") ? @text.split("\n</context>\n\n").slice(-1)[0] : @text
+  if !@body.trim() [ => null ]
+  => { type: "message", role: @item.role, content: [{ type: @kind, text: @body.slice(-1500) }] }
+]
+
+exe @privateInput(text) = [
+  if @text.isString() [ => [@userItem(@text, [])] ]
+  let @messages = for @item in @text.items => @dialogue(@item)
+  let @recent = @messages.filter(@item != null).slice(-8)
+  => [...@recent, @userItem(@text.question, [])]
+]
+
+export { @privateInput }

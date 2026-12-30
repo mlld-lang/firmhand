@@ -1,17 +1,18 @@
 import { @warming, @settled } from "./warm.mld"
-import { @turnLimit } from "./usage.mld"
+import { @turnLimit, @price } from "./usage.mld"
+import { @privateInput } from "./side.mld"
 import { @dispatch } from "./dispatch.mld"
 import { @images } from "./images.mld"
 import { @repairEdit } from "./session-edits.mld"
 import { @persist, @batchMeta, @beginBatch, @endBatch } from "./session.mld"
 import { @sdkBody, @sdkReply } from "./providers/copilot.mld"
-import { @complete, @digest, @failure } from "./providers/openai.mld"
+import { @complete, @digest, @failure, @tokenUsage } from "./providers/openai.mld"
 import { @apiComplete } from "./providers/completion.mld"
 import { @settings } from "./settings.mld"
 import { @retryPlan, @providerCode, @diagnose } from "./retry.mld"
 import { @received, @responsePlan } from "./response.mld"
 import { @openingPlan, @commitPlan } from "./turn.mld"
-import { @advance, @userItem, @recoveryNotes, @turnRoute } from "./transcript.mld"
+import { @advance, @recoveryNotes, @turnRoute } from "./transcript.mld"
 import { @prepareTool } from "./tools.mld"
 
 >> Keep the conversation here. The driver mirrors it to disk and runs scripts without provider credentials.
@@ -54,11 +55,13 @@ exe @waitForRetry(seconds, services) = [
 ]
 
 >> Optional UI predictions are isolated: no tools, transcript, loop retries or workspace receipts.
-exe @auxiliary(reply) = [
+exe @auxiliary(reply, cfg) = [
   if @reply.status != "completed" [ => { status: "failed" } ]
   let @answer = @digest(@reply)
   let @text = @answer.calls.length || @answer.refused ? "" : @answer.answer
-  => { status: "done", answer: @text }
+  let @tokens = @tokenUsage(@reply.usage)
+  let @cost = @price(@tokens, @cfg.rates, @cfg.long_above, @reply.usage.cost_usd)
+  => { status: "done", answer: @text, usage: { ...@tokens, cost_usd: @cost } }
 ]
 
 >> The host restarts with its saved transcript and a new environment, never with a credential in SDK state.
@@ -156,7 +159,7 @@ exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
     @cfg.provider => @apiComplete(@options, @items)
     * => @complete(@options, @items)
   ]
-  if @cfg.auxiliary [ => { stop: @auxiliary(@reply) } ]
+  if @cfg.auxiliary [ => { stop: @auxiliary(@reply, @cfg) } ]
   if @reply.status == "unsupported_options" && !@prior.no_options [
     => { retry: { ...@prior, no_options: true } }
   ]
@@ -195,7 +198,7 @@ exe @request(start, cfg, harness, services, prior, balance) = [
     let @clock = @now.parseTime()
     if @clock.seconds >= @start.refresh_at [ => { stop: @renew(@prior) } ]
   ]
-  let @items = @cfg.auxiliary ? [@userItem(@start.text, [])] : (@prior.items ?? @start.items)
+  let @items = @cfg.auxiliary ? @privateInput(@start.text) : (@prior.items ?? @start.items)
   let @attempted = @attempt(@start, @cfg, @harness, @services, @prior, @balance, @turn, @items)
   let @problem = @attempted.failure
   if !@problem [ => @attempted ]

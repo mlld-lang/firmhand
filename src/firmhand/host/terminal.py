@@ -322,6 +322,7 @@ class Composer(tui.InputArea):
                   "/rename": "name this conversation"}
     groups = [
         ("Conversation", {"/context": "view the working transcript",
+                          "/btw": "ask a separate billed question · /btw cancel to stop",
                           "/tool": "inspect latest or /tool N · /tool N-M toggles a group",
                           "/copy": ui.COMMANDS["/copy"], "/export": ui.COMMANDS["/export"]}),
         ("Model", {"/model": "switch model", "/provider": "switch provider", "/effort": "change reasoning effort"}),
@@ -456,6 +457,8 @@ class Composer(tui.InputArea):
             host.viewing = False
             if host.messages.advance("local"):
                 self.app.exit(result=command)
+        elif action == "side" and command == "/btw":
+            host.side_question(arg)
         elif action == "preference" and command in self.preferences:
             host._preference(command, arg)
         elif action == "local":
@@ -801,6 +804,7 @@ class Terminal(ui.PasteBuffer):
         options = dict(force_terminal=True, theme=style.rich_theme(palette), markup=False, highlight=False, emoji=False)
         self.console = Console(file=self.log, **options)
         self.working = None
+        self.side_request = self.side_stop = None
         self._viewing = False
         self.preview = tui.ScreenLog()
         self.context = Console(file=self.preview, **options)
@@ -945,6 +949,7 @@ class Terminal(ui.PasteBuffer):
             os.kill(os.getpid(), signal.SIGINT)
 
     def set_target(self, label, cfg):
+        self.stop_side()
         self.provider = label
         self.cfg = cfg
         self.configure(cfg["model"], cfg.get("reasoning_effort"), cfg.get("context_window"))
@@ -1195,8 +1200,61 @@ class Terminal(ui.PasteBuffer):
         else:
             self.renderer.notice("Could not process local command.", "warn")
 
+    def stop_side(self):
+        if self.side_stop:
+            self.side_stop.set()
+            self.side_stop = None
+
+    def side_question(self, text):
+        if not text:
+            return self.renderer.notice("Use /btw QUESTION or /btw cancel.", "dim")
+        if text == "cancel":
+            active = self.side_stop is not None
+            self.stop_side()
+            return self.renderer.notice("Side question cancelled." if active else "No active side question.", "dim")
+        if self.side_stop:
+            return self.renderer.notice("Use /btw cancel before asking another side question.", "dim")
+        request = self.side_request and self.side_request()
+        if not request or self.needs_login or not self.working or request[1][0] != self.session_id:
+            return self.renderer.notice("Start a conversation with a verified account first.", "warn")
+        # The working snapshot excludes queued drafts and provisional streams. Never read pending disk edits.
+        payload = dict(question=text, items=self.working["items"][-48:])
+        self.side_stop = stop = threading.Event()
+        self.app.create_background_task(self._answer_side(request, payload, stop))
+        self.renderer.notice("Asking separately · /btw cancel to stop", "dim")
+
+    async def _answer_side(self, request, payload, stop):
+        from .driver import auxiliary
+
+        config, expected = request
+        usage = {}
+        try:
+            answer = await asyncio.to_thread(auxiliary, config, "", payload, stop, expected=expected,
+                                             usage=usage, root=self.controller.directory)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except Exception:
+            answer = ""
+        finally:
+            if self.side_stop is stop:
+                self.side_stop = None
+        if stop.is_set() or self.closed.is_set() or self.switch or self.session_id != expected[0]:
+            return
+        if not answer:
+            self.renderer.notice("Side question failed. Check the session account.", "warn")
+        else:
+            self.renderer.notice("Side answer", "dim")
+            self.renderer.notice(clean(answer))
+        if usage:
+            cost = usage.get("cost_usd")
+            charge = "price unknown" if cost is None else f"USD {cost:.6f}"
+            counts = f"{usage['input_tokens']} in · {usage['output_tokens']} out"
+            self.renderer.notice(f"Side usage · {counts} · {charge}", "dim")
+
     def _switch(self, action, target):
         if self.messages.advance("switch"):
+            self.stop_side()
             self.switch = (action, target)
             self.messages.put(None)
 
@@ -1253,6 +1311,7 @@ class Terminal(ui.PasteBuffer):
         except Exception as exc:
             self.error = exc
         finally:
+            self.stop_side()
             self.closed.set()
             if self.resume:
                 self.resume.done.set()
