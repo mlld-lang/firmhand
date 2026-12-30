@@ -1,8 +1,10 @@
 """Offline controls for the lost-reply handoff, using the real mlld agent."""
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -323,4 +325,174 @@ def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeyp
     assert attempt_trace(session, tape) == (2, 1 if intent else 2)
     assert not any(event["type"] == "firmhand.context" for event in tape)
     assert Path("ledger.txt").read_bytes() == (b"initial\n" if intent else b"initial\nentry\n")
+    assert not Path("third.txt").exists()
+
+
+def bind_fray_project(root):
+    # A disposable, single-project owner, not a flag or environment switch in the shipped launcher.
+    agent = driver.AGENT_DIR
+    script = agent / "direct.sh"
+    code = script.read_text()
+    script.write_text(code[:code.index("dir=$workspace")] + code[code.index("umask 077"):])
+    owner = Path(__file__).with_name("project-owner.mld").read_text()
+    owner = owner.replace("OWNER_BIN", json.dumps(os.environ["FIRMHAND_MLLD_BIN"]))
+    (agent / "project-owner.mld").write_text(owner.replace("ROOT_PATH", json.dumps(str(root))))
+    entry = agent / "workspace.mld"
+    start = 'import { @preflight, @record } from "./project-owner.mld"\n'
+    bound = '{ ...@start, projectPolicy: { check: @preflight, record: @record } }'
+    entry.write_text(start + entry.read_text().replace("@drive(@start,", f"@drive({bound},"))
+    launch = agent / "session-request.mld"
+    binding = f'''const @paths = @workspaceOptions({json.dumps(str(root))}, @launch.workspace)
+const @keyForProject = {{ name: "firmhand", host: "firmhand", session: "fixture" }}
+const @binding = {{ ...@paths, workspaceRun: {{ ...@paths.workspaceRun, host_session: @keyForProject }} }}'''
+    launch.write_text(launch.read_text().replace(
+        "const @binding = @workspaceOptions(@launch.workspace, @launch.workspace)", binding))
+
+
+@pytest.fixture(params=["terminal", "fray"])
+def governed(request, handoff, fray, monkeypatch, host_env):
+    from firmhand.host import workspace
+
+    if request.param == "terminal":
+        monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
+    else:
+        bind_fray_project(Path.cwd())
+        host_env["MLLD_BOX"] = "off"
+
+    def run(*scripts, fail=False):
+        server, sessions = handoff
+        calls = [fakes.call("mlld", i, source=source) for i, source in enumerate(scripts, 1)]
+        server.script = [calls, [fakes.say("Checked.")]]
+        if request.param == "terminal":
+            assert driver.main(["-p", TASK]) == int(fail)
+        else:
+            fray(TASK, reject="Project record failed" if fail else None)
+        session, = sessions.iterdir()
+        if fail:
+            assert attempt_trace(session, history_events(session)) == (1, 0)
+            assert len(server.requests) == 1
+            return
+        tape = history_events(session)
+        assert attempt_trace(session, tape) == (len(calls), len(calls))
+        _, following = server.requests
+        return [row["output"] for row in following["input"] if row.get("type") == "function_call_output"]
+
+    run.host = request.param
+    return run
+
+
+@pytest.mark.parametrize("label", ["", ".untrusted "])
+def test_project_check_and_outcome(governed, label):
+    Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
+    Path("rules.mld").write_text('''policy @rules = {
+  * { llm: { influence_from: [.untrusted] } }
+  .influenced { deny: [.op:tool:w] }
+}
+export { @rules }
+''')
+    first, second = governed(f'append "one" to "start"\nconst {label}@x = "orchid"\nshow @x',
+                             'append "two" to "next"\nshow "ok"')
+    assert first.startswith("orchid\n[exit 0") and ".untrusted" in first
+    assert Path("start").read_text() == "one\n"
+    assert ("project policy denied" in second) == bool(label)
+    assert Path("next").exists() != bool(label)
+    files = [p.read_text().splitlines() for p in Path(".llm/tapes/firmhand").glob("*.tape.jsonl")]
+    owners = [json.loads(lines[0])["payload"]["host"] for lines in files]
+    assert len({row["session"] for row in owners}) == 1
+    assert sum(row.get("author") == "model" for row in owners) == (1 if label else 2)
+    events = [json.loads(line) for lines in files for line in lines]
+    marks = [e["payload"] for e in events if e["type"] == "tool_result"]
+    pairs = [row for row in marks if row.get("tool") == "harness:firmhand/mlld"]
+    assert len(pairs) == (1 if label else 2)
+    assert all(row["tool_use_id"] not in IDS and row["raw_value"]["data"] == {"outcome": "recorded"} for row in pairs)
+
+
+def test_denial_then_allow(governed):
+    Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
+    Path("rules.mld").write_text('''guard @restrict = match [
+  @input[0].includes("forbidden") => deny "no"
+  * => allow
+]
+policy @rules = { .op:tool:w { before: @restrict } }
+export { @rules }
+''')
+    denied, allowed = governed('append "no" to "forbidden"', 'append "yes" to "allowed"\nshow "done"')
+    assert "project policy denied" in denied and not Path("forbidden").exists()
+    assert allowed.startswith("done\n[exit 0") and Path("allowed").read_text() == "yes\n"
+
+
+def test_unresolved_review(governed):
+    Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
+    Path("rules.mld").write_text('policy @rules = { .op:tool:w { ask: "review" } }\nexport { @rules }')
+    review, = governed('append "no" to "forbidden"')
+    assert "requires approval" in review and not Path("forbidden").exists()
+
+
+@pytest.mark.parametrize("fault", ["record", "history"])
+def test_missing_project_record(governed, monkeypatch, fault):
+    from firmhand.host.workspace import GovernedProject
+
+    Path("mlld-config.json").write_text("{}")
+    if governed.host == "terminal":
+        if fault == "record":
+            monkeypatch.setattr(GovernedProject, "record", Mock(side_effect=RuntimeError("record failed")))
+        else:
+            record = GovernedProject.record
+
+            def stale(project, key, status):
+                project.checked["missing"] = 1
+                return record(project, key, status)
+
+            monkeypatch.setattr(GovernedProject, "record", stale)
+    else:
+        owner = driver.AGENT_DIR / "project-owner.mld"
+        target = "!@saved.event" if fault == "record" else "checked: @runs()"
+        change = "true" if fault == "record" else 'checked: ["missing:1"]'
+        owner.write_text(owner.read_text().replace(target, change))
+    governed('append "one" to "start"', 'append "two" to "next"', fail=True)
+    assert Path("start").read_text() == "one\n" and not Path("next").exists()
+
+
+def test_cancel_under_writer_lock(governed, handoff, host_env):
+    from firmhand.runtime import agent
+
+    Path("mlld-config.json").write_text("{}")
+    server, sessions = handoff
+    pause = '''append "entry" to "ledger.txt"\nconst @pace = "30s"
+const @wait = for parallel(2, @pace) @i in [1, 2] => @i'''
+    server.script = [[fakes.call("mlld", 1, source=pause), BATCH[2]]]
+    if governed.host == "terminal":
+        writer = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from firmhand.host import driver, workspace
+driver.AGENT_DIR = Path(sys.argv[2])
+workspace.Project = workspace.GovernedProject
+sys.exit(driver.main(["-p", sys.argv[3]]))
+"""
+        command = [sys.executable, "-I", "-c", writer, Path(driver.__file__).parents[2], driver.AGENT_DIR, TASK]
+    else:
+        command = ["/bin/sh", driver.AGENT_DIR / "direct.sh", "--config", sessions.parent / "config.json",
+                   "--task", TASK]
+    ledger = Path("ledger.txt")
+    with subprocess.Popen(command, env=host_env, start_new_session=True) as writer:
+        try:
+            deadline = time.monotonic() + 30
+            while ledger.read_bytes() == b"initial\n":
+                assert writer.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            session, = sessions.iterdir()
+            with pytest.raises(agent.SessionBusy), agent.SessionHost(session)._session_lock():
+                pytest.fail("Conversation writer lock was released during dispatch")
+        finally:
+            if writer.poll() is None:
+                os.killpg(writer.pid, signal.SIGINT if governed.host == "terminal" else signal.SIGTERM)
+                writer.wait(timeout=15)
+    # The terminal acknowledges interruption. The killed Fray writer cannot acknowledge anything.
+    tape = history_events(session)
+    assert attempt_trace(session, tape) == (1, int(governed.host == 'terminal'))
+    if governed.host == 'terminal':
+        assert 'Interrupted by the user' in str(tape)
+    assert len(server.requests) == 1 and ledger.read_bytes() == b"initial\nentry\n"
     assert not Path("third.txt").exists()
