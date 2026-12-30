@@ -67,11 +67,11 @@ exe @assistant(batch, model) = [
 exe @checkpoint(batch, model, notes, replacement, account, pending, rollback) = [
   let @base = {
     turn: @batch.turn, usage: @batch.usage, notes: @notes, account_tag: @account, "selection"?: @batch.selection,
-    "rollback"?: @rollback
+    "rollback"?: @rollback, "recovered_tail"?: @batch.recovered_tail
   }
   let @data = @replacement == null ? @base : { ...@base, replace: @replacement }
   if @pending [
-    let @intent = { ...@data, ids: @batch.calls, output_count: @batch.reply.output.length }
+    let @intent = { ...@data, attempts: true, ids: @batch.calls, output_count: @batch.reply.output.length }
     => [@assistant(@batch, @model), { kind: "event", type: "firmhand.batch", data: @intent }]
   ]
   let @end = { kind: "event", type: "firmhand.context", data: @data }

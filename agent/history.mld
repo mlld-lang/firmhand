@@ -66,39 +66,129 @@ exe @branch(query, end, name, source, totals) = [
   => { images: @urls, info: @info, meta: @meta }
 ]
 
->> A tool_call records dispatch intent, not proof that a process finished or even started.
-exe @recover(query, batch, tail, restored) = [
-  let @calls = @tail.filter(@item.type == "tool_call").map(@item.payload.tool_use_id)
-  let @results = @tail.filter(@item.type == "tool_result" || @item.type == "tool_failed")
-  let @outputs = for @id in @batch.ids [
-    let @result = @results.find(@item.payload.tool_use_id == @id)
-    let @part = @result ? @items(@result, [], null) : []
+>> Only one opening can follow the last committed context. Never select a winner by turn number.
+exe @pendingBatch(query, latest) = [
+  let @after = @latest ? `${@latest.session_id}/${@latest.id}` : null
+  let @open = @history.select({ ...@query, type: "firmhand.batch", "after"?: @after })
+  if !@open.length [ => null ]
+  if @open.length != 1 || @open[0].payload.data.turn != (@latest.payload.data.turn ?? 0) + 1 [
+    bail "Conflicting pending batch"
+  ]
+  => @open[0]
+]
+
+>> Each binding is appended in the same owner write as the preceding record.
+exe @paired(left, right) = [
+  => @left.session_id == @right.session_id && @right.seq == @left.seq + 1
+]
+
+exe @checkIntent(record, call) = [
+  if @record.tool_use_id != @call.call_id || @record.tool != "harness:firmhand/mlld" [
+    bail "Unexpected pending tool slot"
+  ]
+  >> Rejected calls have no prepared arguments. Never re-run validation or evaluate the recorded source.
+  if @record.args [
+    let @parsed = @call.arguments | @parse.strict
+    if @call.name != "mlld" || @record.args != @parsed [ bail "Conflicting tool arguments" ]
+  ]
+  => true
+]
+
+>> Consume one slot at a time: intent and outcome each carry an adjacent binding on modern tapes.
+exe @slot(events, start, key, bound, hidden, call) = [
+  let @first = @events[@start]
+  let @intent = @first.type == "tool_call"
+  if @intent [ @checkIntent(@first.payload, @call) ]
+  let @second = @start + 1
+  let @token = @events[@second]
+  let @attempt = @token.payload.data
+  if @intent && @bound [
+    if @token.type != "firmhand.attempt" || !@paired(@first, @token) || !@attempt.id.isString() || !@attempt.id [
+      bail "Missing tool attempt"
+    ]
+    if @attempt != { ...@key, id: @attempt.id } [ bail "Unexpected tool attempt" ]
+  ]
+  let @index = @start + (@intent ? (@bound ? 2 : 1) : 0)
+  let @result = @events[@index]
+  let @id = @key.call_id
+  if !@result [
     let @text = match [
-      @calls.includes(@id) => "Agent stopped. Outcome unknown; the script may still be running or have changed files."
+      @intent => "Agent stopped. Outcome unknown; the script may still be running or have changed files."
       * => "Not started: the agent stopped before dispatch."
     ]
-    => @result ? @part[0] : { type: "function_call_output", call_id: @id, output: @text }
+    => { next: @index, item: { type: "function_call_output", call_id: @id, output: @text } }
   ]
-  let @hidden = @results.filter(@item.payload.result_withheld == "secret").map(@item.payload.tool_use_id)
-  let @count = @history.select({ ...@query, type: "tool_call" }).length
+  if !["tool_result", "tool_failed"].includes(@result.type) [ bail "Missing tool outcome" ]
+  if @result.type == "tool_result" && @result.payload.tool != "harness:firmhand/mlld" [ bail "Unexpected tool" ]
+  let @item = @items(@result, [], null)[0]
+  if @item.call_id != @id || !@item.output.isString() [ bail "Unexpected tool outcome" ]
+  if @hidden.includes(@id) && @result.payload.result_withheld != "secret" [ bail "Unmasked tool result" ]
+  if !@intent [
+    >> Steering and interruption record an explicit failure without dispatching. A reused protected ID
+    >> can only carry its withheld marker, even for a skipped slot.
+    let @skips = ["Not started: the user redirected this batch.", "Not started: the user interrupted this batch."]
+    let @masked = @hidden.includes(@id) && @result.payload.result_withheld == "secret"
+    if !@masked && (@result.type != "tool_failed" || !@skips.includes(@item.output)) [ bail "Orphan tool result" ]
+  ] else if @bound [
+    let @next = @index + 1
+    let @receipt = @events[@next]
+    if @receipt.type != "firmhand.receipt" || !@paired(@result, @receipt) || @receipt.payload.data != @attempt [
+      bail "Unexpected tool receipt"
+    ]
+  ]
+  => { next: @index + (@intent && @bound ? 2 : 1), item: @item }
+]
+
+exe @recover(query, opening, reply, tail, restored) = [
+  let @batch = @opening.payload.data
+  let @ids = @batch.ids
+  let @output = @reply.payload.message | @parse.strict
+  let @calls = @output.filter(@item.type == "function_call")
+  if !@paired(@reply, @opening) || !@ids.length || @ids.unique() != @ids || @ids != @reply.payload.tool_use_ids ||
+     @ids != @calls.map(@item.call_id) || @ids.some(!@item.isString() || !@item) ||
+     @output.length != @batch.output_count || @restored.items.slice(-@output.length) != @output [
+    bail "Invalid pending assistant turn"
+  ]
+  let @events = @tail.filter(@item.producer == "host")
+  if @batch.attempts != null && @batch.attempts != true [ bail "Invalid batch format" ]
+  >> The first attempt-aware writers didn't mark the batch. Never fall back slot-by-slot.
+  let @attempts = @history.select({ ...@query, type: "firmhand.attempt" }).map(@item.payload.data.id)
+  if @attempts.unique().length != @attempts.length [ bail "Reused tool attempt" ]
+  let @bound = @batch.attempts == true || @attempts.length > 0 || @events.some(@item.type == "firmhand.receipt")
+  let @owner = <.state/meta.json>?
+  if @bound && !@owner.session_id.match(/^[0-9a-f]{32}$/) [ bail "Invalid tool owner" ]
+  let @repaired = loop(endless) [
+    let @prior = @input ?? { next: 0, items: [] }
+    let @index = @prior.items.length
+    if @index == @ids.length => done @prior
+    let @id = @ids[@index]
+    let @key = { session: @owner.session_id, turn: @batch.turn, number: @index + 1, call_id: @id }
+    let @step = @slot(@events, @prior.next, @key, @bound, @restored.withheld, @calls[@index])
+    continue { next: @step.next, items: [...@prior.items, @step.item] }
+  ]
+  if @repaired.next != @events.length [ bail "Unexpected trailing tool evidence" ]
+  let @hidden = @events.filter(@item.payload.result_withheld == "secret").map(@item.payload.tool_use_id)
+  let @withheld = [...@restored.withheld, ...@hidden]
   => {
-    items: [...@restored.items, ...@outputs], withheld: [...@restored.withheld, ...@hidden],
-    tool_calls: @count, tail_count: @batch.output_count + @outputs.length
+    items: [...@restored.items, ...@repaired.items], withheld: @withheld.unique(),
+    tool_calls: @restored.tool_calls, tail_count: @batch.output_count + @ids.length
   }
 ]
 
 >> A pending batch counts for usage and context, but is not forkable until the host commits its repair.
 exe @resume(snapshot, data, totals, pending, latest, unfinished) = [
-  let @tail = @snapshot.tail_count ?? 0
-  if @tail < 0 || @tail > @snapshot.items.length => bail "Invalid recovered transcript boundary"
+  let @tail = @snapshot.tail_count ?? (@unfinished ? 0 : @data.recovered_tail) ?? 0
+  if !@tail.isNumber() || @tail % 1 != 0 || @tail < 0 || @tail > @snapshot.items.length [
+    bail "Invalid recovered transcript boundary"
+  ]
   let @meta = {
     ...@totals, turn: @data.turn, status: "running", finish_summary: null, "tool_calls"?: @snapshot.tool_calls
   }
-  let @repair = @pending ? { turn: @data.turn, usage: @data.usage, selection: @data.selection } : null
+  let @repair = { turn: @data.turn, usage: @data.usage, selection: @data.selection, recovered_tail: @tail }
   => {
     items: @snapshot.items, withheld: @snapshot.withheld, account_tag: @data.account_tag, selection: @data.selection,
     turn: @data.turn, previous: { turn: @data.turn, totals: @totals }, meta: @meta,
-    "view_sha"?: @data.view_sha, recovery: @repair, "rollback"?: @data.rollback,
+    "view_sha"?: @data.view_sha, recovery: @pending ? @repair : null, "rollback"?: @data.rollback,
     tail_count: @tail, saved_len: @snapshot.items.length - @tail,
     fork_turn: @latest.payload.data.turn ?? 0, unfinished: @pending || @unfinished, replace_pending: @unfinished
   }
@@ -126,8 +216,8 @@ exe @restore(session, turn, branchName, recovering, source) = [
   let @query = { host: "firmhand", session: @session }
   let @marks = @history.select({ ...@query, type: "firmhand.context" })
   let @latest = @marks.length > 0 ? @marks.at(-1) : null
-  let @batch = @recovering ? @history.select({ ...@query, type: "firmhand.batch" }).at(-1) : null
-  let @pending = @batch && @batch.payload.data.turn > (@latest.payload.data.turn ?? 0)
+  let @batch = @recovering ? @pendingBatch(@query, @latest) : null
+  let @pending = @batch != null
   let @end = match [
     @pending => @batch
     @turn == null => @latest
@@ -159,8 +249,11 @@ exe @restore(session, turn, branchName, recovering, source) = [
   >> Adopted histories may have protected IDs older than the first native tool_result.
   let @extra = @candidates.map(@item.payload.data.withheld ?? []).flat()
   let @keys = [...@hidden, ...@extra]
-  let @baseState = { items: @rebuilt, withheld: @keys.unique() }
-  let @snapshot = @pending ? @recover(@query, @data, @tail, @baseState) : @baseState
+  >> A repair may have committed before the owner could publish new counters or a working transcript.
+  let @recount = @pending || @data.recovered_tail != null
+  let @count = @recount ? @history.select({ ...@query, type: "tool_call" }).length : null
+  let @baseState = { items: @rebuilt, withheld: @keys.unique(), tool_calls: @count }
+  let @snapshot = @pending ? @recover(@query, @batch, @replies.at(-1), @tail, @baseState) : @baseState
   => @resume(@snapshot, @data, @counters(@data.usage), @pending, @latest, @unfinished)
 ]
 
