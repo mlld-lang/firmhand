@@ -11,20 +11,28 @@ quick checks ──┴─► minimum mlld ──► core + browser ──┐
 
 ## What runs
 
+Pull requests (including stacked PRs) run on **Linux only**. Code pushes to `main`, manual runs and release
+workflows run on **Linux and macOS**. To check a macOS-sensitive change before merge, run
+`gh workflow run ci.yml --ref <branch>` on a branch in this repository. It needs cached binaries for both platforms.
+
+Change scope selects the same platforms for minimum mlld, core and browser. Both test jobs wait for the complete
+mlld matrix, so excluding macOS at this step also keeps Linux PR tests from waiting for a macOS runner.
+
 | Check | Coverage |
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
-| Minimum mlld | Restore or build `mlld-cli` at the pinned revision on Linux and macOS for the core and browser jobs |
-| Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
-| Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
+| Minimum mlld | Restore or build `mlld-cli` at the pinned revision on each selected platform |
+| Core | Non-browser tests (backend + Node contracts): Python 3.10/3.14, 3 parallel shards per runner |
+| Browser | Chrome-required journeys and UI interactions: three shards per platform, on Python 3.10 |
 | Runtime / install | Python 3.9 imports, installer smoke test |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
 Core and browser are disjoint test sets. The default `pytest -q` still runs their union. CI does not retry failed
 tests automatically, turn errors into warnings, or accept a missing browser. JUnit results and the 20 slowest test
-phases are recorded; a test stalled for two minutes dumps thread stacks. Browser failures also retain screenshots
-and bounded diagnostic state. Artifact names include
-the platform and shard so that results cannot overwrite one another.
+phases are recorded; a test stalled for two minutes dumps thread stacks. Core jobs have a 60-minute budget and
+stream test progress and diagnostics with a shard prefix, even if a worker never produces its JUnit report.
+Browser failures also retain screenshots and bounded diagnostic state. Artifact names include the platform and shard
+so that results cannot overwrite one another.
 
 A small allowlist of root documentation and files under `docs/` takes the quick path. A source change mixed with
 docs, an unknown file type, a missing diff base, or any release caller takes the full path. Renaming a source file

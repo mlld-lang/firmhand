@@ -88,8 +88,11 @@ def run_parallel(shards, command):
             if arg.startswith('--junitxml='):
                 Path(arg.split('=', 1)[1]).parent.mkdir(parents=True, exist_ok=True)
         cmd.append(f'--shard={index}/{shards}')
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return proc.returncode, proc.stdout
+        # A stalled worker may never exit. Surface progress and faulthandler traces while it is alive.
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+            for line in proc.stdout:
+                print(f'[{index}/{shards}] {line.rstrip()}', flush=True)
+            return proc.wait()
 
     started = time.monotonic()
     print(f'Starting {shards} parallel shards', flush=True)
@@ -100,10 +103,8 @@ def run_parallel(shards, command):
             done, _ = wait(running, timeout=30, return_when=FIRST_COMPLETED)
             for future in done:
                 index = running.pop(future)
-                code, output = future.result()
+                code = future.result()
                 print(f'=== Shard {index}/{shards} (exit {code}) ===')
-                if output:
-                    print(output, end='' if output.endswith('\n') else '\n')
                 failed = failed or code != 0
             elapsed = int(time.monotonic() - started)
             remaining = ', '.join(map(str, running.values())) or 'none'
@@ -136,10 +137,15 @@ def main():
         return 0
     if sys.argv[1:] == ['scope']:
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-        full = full_checks(os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'], os.environ['GITHUB_WORKFLOW'],
-                           event, changed_files)
+        event_name, workflow = os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_WORKFLOW']
+        full = full_checks(event_name, os.environ['GITHUB_REF'], workflow, event, changed_files)
+        # Core and browser wait for the entire interpreter matrix, including any queued macOS runner.
+        platforms = ['ubuntu-latest']
+        if event_name != 'pull_request' or workflow != 'CI':
+            platforms.append('macos-latest')
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write(f'full={str(full).lower()}\n')
+            output.write(f'platforms={json.dumps(platforms)}\n')
         print('Full checks required' if full else 'Documentation-only: quick checks are sufficient')
         return 0
     if sys.argv[1:] == ['result']:

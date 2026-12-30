@@ -41,8 +41,10 @@ def same_but_for_the_reply(body):
 
 def test_a_long_command_keeps_the_cache_warm_with_the_last_request_and_no_reply(tmp_path, monkeypatch):
     source = shell_script("sleep 1.4; echo ready")
-    srv, h = run(tmp_path, monkeypatch, [[tool_use("mlld", 1, source=source)], [text("done")]])
-    assert len(srv.requests) == 2 and len(srv.keepalives) >= 2            # the script was not consumed by keep-alives
+    # A refresh still in flight at command exit is cancelled, not a billable receipt. Finish the budget first.
+    script = [[tool_use("mlld", 1, source=source)], [text("done")]]
+    srv, h = run(tmp_path, monkeypatch, script, cache_keepalive_max=2)
+    assert len(srv.requests) == 2 and len(srv.keepalives) == 2
     for ping in srv.keepalives:
         # tools, thinking, effort and messages exactly as cached: any difference would write the context again
         assert same_but_for_the_reply(ping) == same_but_for_the_reply(srv.requests[0])
@@ -79,12 +81,12 @@ def test_a_prompt_too_short_to_be_cached_is_not_refreshed_and_not_counted_as_a_m
         return [tool_use("mlld", 2, source="run cmd { sleep 0.8 }")]
     srv.script[1] = grown
     try:
-        h = claude(tmp_path, srv.url, monkeypatch)
+        h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_max=1)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     sent = journal(h, "cache_keepalive")
-    assert len(srv.keepalives) == len(sent) >= 1 and all(e["hit"] for e in sent)
+    assert len(srv.keepalives) == len(sent) == 1 and sent[0]["hit"]
     assert all(len(ping["messages"]) == len(srv.requests[1]["messages"]) for ping in srv.keepalives)   # none earlier
 
 

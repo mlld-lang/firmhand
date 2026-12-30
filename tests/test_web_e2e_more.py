@@ -512,8 +512,11 @@ def test_keys_toggle_the_sidebar_list_the_keys_rename_and_return_from_menus(tmp_
         page.wait_for("$('title').isContentEditable")
         _press(page, "Escape", 27)
         sid = page.eval("view.session")
-        page.eval(f"document.querySelector('[data-menu=\"session:{sid}\"]').focus()")
-        page.eval(f"document.querySelector('[data-menu=\"session:{sid}\"]').click()")
+        trigger = f"document.querySelector('[data-menu=\"session:{sid}\"]')"
+        # Reload can restore the active session before the sidebar overview arrives.
+        page.wait_for(f"Boolean({trigger})")
+        page.eval(f"{trigger}.focus()")
+        page.eval(f"{trigger}.click()")
         page.wait_for("Boolean(document.querySelector('.pop[role=menu]'))")
         _press(page, "Escape", 27)
         page.wait_for(f"!document.querySelector('.pop') && document.activeElement.dataset.menu === 'session:{sid}'")

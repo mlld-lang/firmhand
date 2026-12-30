@@ -89,6 +89,29 @@ def test_real_git_diff_includes_deleted_sources_when_renamed_into_docs(tmp_path,
     assert ci.full_checks('push', 'refs/heads/main', 'CI', {'before': base}, ci.changed_files)
 
 
+@pytest.mark.parametrize('event,workflow,platforms', [
+    ('pull_request', 'CI', ['ubuntu-latest']),
+    ('push', 'CI', ['ubuntu-latest', 'macos-latest']),
+    ('workflow_dispatch', 'CI', ['ubuntu-latest', 'macos-latest']),
+    ('push', 'Release', ['ubuntu-latest', 'macos-latest']),
+    ('pull_request', 'Another caller', ['ubuntu-latest', 'macos-latest']),
+])
+def test_scope_limits_only_ordinary_pr_matrices(tmp_path, monkeypatch, event, workflow, platforms):
+    payload = tmp_path / 'event.json'
+    payload.write_text('{}')
+    output = tmp_path / 'outputs'
+    monkeypatch.setattr(sys, 'argv', ['ci.py', 'scope'])
+    monkeypatch.setenv('GITHUB_EVENT_PATH', str(payload))
+    monkeypatch.setenv('GITHUB_EVENT_NAME', event)
+    monkeypatch.setenv('GITHUB_WORKFLOW', workflow)
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/main')
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    assert ci.main() == 0
+    values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+    assert values['full'] == 'true'
+    assert json.loads(values['platforms']) == platforms
+
+
 def results(full='true'):
     needs = {name: {'result': 'success'} for name in ci.CHECKS}
     needs['scope']['outputs'] = {'full': full}
@@ -279,9 +302,21 @@ def test_parallel_shards_report_progress_before_any_worker_finishes(monkeypatch,
     assert ci.run_parallel(2, [sys.executable, '-c', 'print("worker output")']) == 0
     output = capsys.readouterr().out
     assert output.startswith('Starting 2 parallel shards')
-    assert output.index('0/2 finished; running: 1, 2') < output.index('worker output')
+    assert output.index('0/2 finished; running: 1, 2') < output.index('=== Shard')
     assert output.count('worker output') == 2
     assert output.rstrip().endswith('2/2 finished; running: none')
+
+
+def test_worker_diagnostics_are_visible_before_exit(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    def lines():
+        yield 'stalled test\n'
+        assert '[1/1] stalled test' in capsys.readouterr().out
+
+    worker = SimpleNamespace(stdout=lines(), wait=lambda: 0)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: nullcontext(worker))
+    assert ci.run_parallel(1, ['pytest']) == 0
 
 
 def test_core_job_uses_in_runner_parallel_shards():
