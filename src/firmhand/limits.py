@@ -38,8 +38,7 @@ _lock = threading.Lock()
 
 
 def find_codex() -> str | None:
-    """The Codex CLI: on PATH, or where npm puts global programs, which a server started from the desktop (with the
-    short PATH of a graphical session) would not find by PATH alone."""
+    """The Codex CLI: on PATH, or where npm puts global programs, for hosts with a minimal PATH."""
     found = shutil.which("codex")
     if found:
         return found

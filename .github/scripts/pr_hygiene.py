@@ -9,7 +9,6 @@ from pathlib import PurePosixPath
 
 MARKER = "<!-- firmhand-pr-hygiene -->"
 VISUAL_FILES = {"src/firmhand/tui.py", "src/firmhand/ui.py", "src/firmhand/export.py"}
-VISUAL_PREFIXES = ("src/firmhand/web/", "desktop/")
 VISUAL_DOC_SUFFIXES = {".md", ".txt", ".json"}
 CORE_FILES = {"src/firmhand/prompt.md", "src/firmhand/integrations/harbor.py"}
 VISUAL_EVIDENCE_RE = re.compile(
@@ -21,7 +20,7 @@ VISUAL_EVIDENCE_RE = re.compile(
 def is_visual_file(path: str) -> bool:
     if path in VISUAL_FILES:
         return True
-    if any(path.startswith(prefix) for prefix in VISUAL_PREFIXES):
+    if path.startswith("src/firmhand/web/"):
         return PurePosixPath(path).suffix.lower() not in VISUAL_DOC_SUFFIXES
     return False
 
@@ -39,7 +38,7 @@ def evaluate_pr(changed_files: list[str], body: str, head_ref: str) -> list[str]
     visual = [path for path in changed_files if is_visual_file(path)]
     if visual and not has_visual_evidence(body):
         notes.append(
-            "**Visual proof:** This PR changes UI/TUI/Web/Desktop or export files "
+            "**Visual proof:** This PR changes UI/TUI/Web or export files "
             f"(`{', '.join(visual[:4])}`{' ...' if len(visual) > 4 else ''}). "
             "Please add a brief before/after screenshot, terminal snippet, or short recording in the PR description."
         )

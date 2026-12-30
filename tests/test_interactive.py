@@ -187,7 +187,7 @@ def test_interactive_session_layout_and_user_settings(tmp_path):
     cfg = json.loads((d / "config.json").read_text())
     assert cfg["workdir"] == str(tmp_path) and cfg["model"] == "gpt-6.1-sol" and cfg["reasoning_effort"] == "medium"
     assert cfg["max_turns"] is None and cfg["reasoning_summary"] == "auto"
-    # The terminal interface and headless runs get the paper's prompt; only web and desktop sessions, which render
+    # The terminal interface and headless runs get the paper's prompt; only web sessions, which render
     # Markdown images, are told how to show one.
     assert "## Displaying images" not in session.PROMPT.read_text()
     assert (d / "prompt.md").read_text() == session.PROMPT.read_text() + session.INTERACTIVE_NOTE

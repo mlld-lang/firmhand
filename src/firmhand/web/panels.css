@@ -107,7 +107,6 @@ dialog.stacked { z-index: 2; }
   #app.nav #scrim { display: block; }
   #menu { display: inline-flex; }
   .resize-side { display: none; }
-  .desktop.mac #head { padding-left: 84px; }
 }
 
 /* A document is the panel, not a card nested below a path and a second toolbar. */
@@ -118,7 +117,7 @@ dialog.stacked { z-index: 2; }
 #drawer.document-preview #drawer-close { flex: none; }
 #drawer.document-preview #drawer-body { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
 .document-preview .file-tabs { display: flex; overflow-x: auto; flex: 1; min-width: 0; margin: 0; padding: 6px 0;
-  gap: 4px; scrollbar-width: thin; -webkit-app-region: no-drag; }
+  gap: 4px; scrollbar-width: thin; }
 .document-preview .file-tab { display: flex; align-items: center; flex: none; color: var(--muted); border: 0;
   border-radius: 7px; max-width: min(280px, 70vw); height: 32px; }
 .document-preview .file-tab.current { background: var(--hover); color: var(--ink); }

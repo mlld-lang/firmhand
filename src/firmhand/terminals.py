@@ -7,7 +7,6 @@ import select
 import signal
 import struct
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -33,8 +32,7 @@ class Terminal:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
             shell = os.environ.get("SHELL") or "/bin/bash"
             env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
-            command = ([sys.executable, "__terminal__", shell] if getattr(sys, "frozen", False)
-                       else pylaunch.module_command("firmhand.terminal_child", shell))
+            command = pylaunch.module_command("firmhand.terminal_child", shell)
             self.process = subprocess.Popen(command, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
                                             start_new_session=True, env=env)
         except BaseException:

@@ -26,7 +26,6 @@ import queue
 import re
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -457,9 +456,7 @@ class PersistentClient:
                 return
             except (OSError, McpError, ValueError):
                 _unlink_socket(self.sock, sock_id)
-        # The desktop app's bundled CLI is a frozen binary that takes Firmhand's arguments, not Python's -m.
-        command = ([sys.executable, "mcp", "_daemon", self.name] if getattr(sys, "frozen", False)
-                   else pylaunch.module_command("firmhand", "mcp", "_daemon", self.name))
+        command = pylaunch.module_command("firmhand", "mcp", "_daemon", self.name)
         subprocess.Popen(command, env=pylaunch.child_env(),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)

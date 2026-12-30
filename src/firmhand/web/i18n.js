@@ -94,7 +94,7 @@
     "Comfortable": "舒适", "Compact": "紧凑", "Font size": "字号", "Default editor": "默认编辑器",
     "Sidebar": "侧栏", "Reset shortcuts": "重置快捷键", "Press keys…": "按下快捷键…",
     "Copy diagnostics": "复制诊断信息", "Flush drafts": "立即保存草稿", "Export current draft": "导出当前草稿",
-    "Restart service…": "重启服务…", "Check for updates": "检查更新", "Configuration: valid": "配置文件有效",
+    "Configuration: valid": "配置文件有效",
     "Draft storage is connected.": "草稿存储已连接。",
     "Back up and reset invalid configuration": "备份并重置无效配置", "Theme": "主题", "Light": "浅色", "Dark": "深色",
     "Notifications": "通知", "Off": "关闭", "Full": "完整", "Titles": "仅标题", "Model": "模型",
@@ -156,7 +156,7 @@
     "Copy the last reply": "复制最后一条回复",
     "Copy working directory": "复制工作目录",
     "Copied": "已复制",
-    "Copy image": "复制图片", "Download image": "下载图片", "Save image as…": "图片另存为…",
+    "Copy image": "复制图片", "Download image": "下载图片",
     "Image copied": "图片已复制", "Could not save this image.": "无法保存此图片。",
     "Copy reply": "复制回复",
     "Show it whole": "完整显示", "Image preview": "图片预览", "Preview image": "预览图片",
@@ -200,7 +200,6 @@
     "Attach images or files": "附加图片或文件",
     "Session menu": "会话菜单",
     "Rename (Enter or F2)": "重命名（Enter 或 F2）",
-    "Find in this conversation": "在此会话中查找",
     "Appearance & keys": "外观与快捷键",
     "Connections": "连接与参数",
     "Usage": "用量",
@@ -330,7 +329,7 @@
     "↑ ↓ to choose · Enter to open · Esc to close": "↑ ↓ 选择 · Enter 打开 · Esc 关闭",
     "Quick switcher results": "快速切换结果", "Clear": "清屏", "Send Ctrl-C": "发送 Ctrl-C",
     "Clear the screen": "清屏", "Hide the terminal": "隐藏终端", "Dismiss": "关闭提示",
-    "Previous match": "上一个匹配", "Next match": "下一个匹配", "Sessions": "会话", "Suggestions": "建议",
+    "Sessions": "会话", "Suggestions": "建议",
     "Details": "详情", "Conversation turns": "会话轮次", "Conversation preview": "会话预览", "Undo": "撤销",
     "Only archived sessions": "只有已归档的会话", "Unarchive": "取消归档",
     "Archived": "已归档", "Unarchived": "已取消归档", "Pinned to the top": "已置顶", "Unpinned": "已取消置顶",
@@ -375,13 +374,11 @@
     "Some attachments could not be added. Remove or reattach the failed files before sending.":
       "部分附件添加失败。请先移除或重新添加失败的文件，再发送消息。",
     "Requires a local file path": "需要本地文件路径",
-    "Paths inserted only — file contents are not attached": "仅插入了路径，文件内容没有作为附件",
     "This is the folder Firmhand was opened in: it stays": "这是 Firmhand 启动时所在的文件夹，会一直保留",
     "This session was deleted (moved to Firmhand's trash folder)": "该会话已删除（已移入 Firmhand 的废纸篓）",
     "The sign-in could not start": "无法开始登录",
     "Choose a unique modified shortcut. Editing and system shortcuts are reserved.":
       "请选择一个未被占用、带修饰键的快捷键。编辑类和系统快捷键已被保留。",
-    "Native shortcut settings could not be updated.": "无法更新系统菜单中的快捷键。",
     "Worktree created. New conversations here have an isolated working folder.":
       "工作树已创建，在这里新建的会话会使用独立的工作文件夹。",
   });
@@ -409,8 +406,6 @@
     "Shortcuts": "快捷键", "Advanced": "高级", "Tools": "工具", "Data": "数据",
     "Progress updates": "进度汇报",
     ["Restart the local service to use progress updates. Reloading the window only refreshes "
-      + "the interface."]: "重启本地服务后即可使用进度汇报，仅重新加载窗口不会更新后端服务。",
-    ["Restart the local service to use progress updates. Reloading the window only refreshes "
       + "the interface. Stop and restart firmhand web, then reopen its address."]:
       "重启本地服务后即可使用进度汇报。请停止并重新启动 firmhand web，然后打开新的地址；仅刷新页面不会更新后端。",
     "Restart required": "需要重启服务",
@@ -428,8 +423,6 @@
       + "billed. Suggestions never send themselves."]:
       "这可能会增加您的费用。每条建议会通过独立请求，将近期对话文字发给当前会话所用的模型，"
       + "不计入会话内的费用统计。取消无法撤销已计费的 tokens。建议绝不会自动发送。",
-    ["Restart the local service to use next-question suggestions. Reloading the window only refreshes "
-      + "the interface."]: "重启本地服务后即可使用下一问建议，仅重新加载窗口不会更新后端服务。",
     ["Restart the local service to use next-question suggestions. Reloading the window only refreshes "
       + "the interface. Stop and restart firmhand web, then reopen its address."]:
       "重启本地服务后即可使用下一问建议。请停止并重新启动 firmhand web，然后打开新的地址；仅刷新页面不会更新后端。",
@@ -524,7 +517,7 @@
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   function update() {

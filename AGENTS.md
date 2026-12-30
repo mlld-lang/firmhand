@@ -51,22 +51,19 @@ uv run --no-project --python 3.9 python -I -c \
   "import sys; sys.path.insert(0, 'src/firmhand/runtime'); import agent, providers, auth, shellenv, wsclient, calltrace"
 ```
 
-When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps`, and
-`npm run test:updates` inside `desktop/`.
-
 ## Layout
 
 - `agent/`: the canonical mlld agent, including the loop, providers, tool orchestration, transcript and tape logic.
   It ships in the Python wheel. See `agent/README.md` for the required interpreter and host protocol.
 - `src/firmhand/host/`: Python host for the terminal and headless CLI (`host.driver.console`), plus the
-  streaming adapter for web, desktop and ACP. All use the same mlld agent loop.
+  streaming adapter for web and ACP. All use the same mlld agent loop.
 - `src/firmhand/integrations/harbor.py`: stages the standalone mlld agent in benchmark containers.
 - `src/firmhand/runtime/`: shared helpers and legacy Python agent. Standard library only, with Python 3.9
   import compatibility. Do not add a dependency or 3.10+ syntax here
   (`from __future__ import annotations` is what makes the type hints work).
 - `src/firmhand/`: the command line and the interactive interface (prompt_toolkit, rich), Python 3.10+.
 - `src/firmhand/control.py`, `server.py`, `web/`: the browser interface (`firmhand web`). Standard library and plain
-  JavaScript, no build step and no dependency. `desktop/` is an Electron shell around it and holds no agent code.
+  JavaScript, no build step and no dependency.
 - `src/firmhand/mcp.py`: the MCP client behind `firmhand mcp`. The model uses the CLI from mlld scripts,
   not a separate model tool.
 - `src/firmhand/prompt.md` and `agent/prompt.md`: hosted and standalone system prompt sources.
@@ -83,8 +80,7 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 - Do not add a feature that decides something for the model: no plan mode, todo tool, sub-agent tool, automatic
   compaction or approval prompt.
 - A change in behaviour comes with a test. Never call a real model API from a test.
-- The version lives in four places that must match: `__version__` in `src/firmhand/__init__.py`, `VERSION` in
-  `src/firmhand/runtime/agent.py`, `version` in `desktop/package.json`, and `desktop/package-lock.json`.
+- Keep `__version__` in `src/firmhand/__init__.py` and `VERSION` in `src/firmhand/runtime/agent.py` in sync.
 - Do not edit `CHANGELOG.md` in ordinary pull requests; maintainers update it at release time to avoid merge conflicts.
 - Lines are at most 120 characters. Comments say why, not what.
 - Never write credentials, tokens or the contents of `~/.firmhand/auth.json` to a log, transcript or test fixture.

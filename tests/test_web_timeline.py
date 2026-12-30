@@ -192,16 +192,3 @@ def test_live_output_does_not_drag_reader_back_to_bottom(page):
               "show({type:'tool_output', delta:'tail\\n'})")
     assert page.eval("view.tool.output.scrollHeight - view.tool.output.clientHeight - view.tool.output.scrollTop") < 2
     assert page.eval("document.querySelector('.turn > .body').clientHeight") <= 320
-
-
-def test_find_reveals_matches_inside_both_scroll_areas(page):
-    draw(page, work_history())
-    page.eval("openFind(); $('findtext').value = 'output line 149'; findMatches()")
-    page.wait_for("finder.ranges.length === 24")
-    assert page.eval("""(() => {
-      const range = finder.ranges[finder.at], r = range.getBoundingClientRect();
-      const output = range.startContainer.parentElement.getBoundingClientRect();
-      const work = document.querySelector('.turn > .body').getBoundingClientRect();
-      const outer = log.getBoundingClientRect();
-      return [output, work, outer].every(b => r.top >= b.top && r.bottom <= b.bottom);
-    })()""")

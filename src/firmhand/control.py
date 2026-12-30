@@ -1,4 +1,4 @@
-"""A session driven by a program instead of the terminal interface: the web and desktop interface (server.py).
+"""A session driven by a program instead of the terminal interface: the web interface (server.py).
 
 A Controller owns one streaming client. It runs each turn in a thread (a snapshot of
 the files first, the environment and instructions in front of the first message, messages typed meanwhile delivered at

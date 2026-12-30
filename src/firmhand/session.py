@@ -31,7 +31,7 @@ DEFAULT_MODELS = CATALOG["models"]
 DEFAULT_MODEL = DEFAULT_MODELS[providers.RESPONSES]
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
-# Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
+# Appended to the system prompt in web sessions, which render Markdown images; the
 # terminal interface and headless runs keep prompt.md as the paper gives it.
 DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "In the web and desktop interfaces, show a local image in your reply with "
@@ -1129,14 +1129,11 @@ def mcp_facts(mcp_names: list[str] | None):
 
 def own_command() -> str:
     """How a command the model runs reaches this Firmhand: `firmhand` when that name on PATH is this installation,
-    else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
-    bundled CLI is the program itself, not a Python that takes `-m`."""
+    else this interpreter (a source checkout, or a PATH without the installation's directory)."""
     import shlex
     import shutil
     import sys
     found = shutil.which("firmhand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "firmhand"
-    if getattr(sys, "frozen", False):
-        return shlex.quote(sys.executable)
     return f"{shlex.quote(sys.executable)} -m firmhand"
