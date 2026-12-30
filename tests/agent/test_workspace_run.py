@@ -56,6 +56,8 @@ def child(request, launch, tmp_path, agent_mlld, monkeypatch):
     binding = options["workspaceRun"]
     assert options["commandCwd"] == "invocation" and binding["author"] == "model"
     assert binding["workspace"] == str(root) and binding["invocationDirectory"] == str(work)
+    # Use a fresh test-only tape to witness the runtime author, without a preflight or conversation.
+    binding["host_session"] = dict(name="firmhand", host="firmhand", session="witness")
     env = dict(HOME=str(tmp_path), PATH=os.environ["PATH"], TMPDIR=os.environ.get("TMPDIR", "/tmp"))
     # Only the fixed pwd/sleep controls need to run commands inside a nested test runner.
     if "fixed_commands" in request.fixturenames:
@@ -96,6 +98,8 @@ def test_nested_workspace(child, fixed_commands):
     assert run["ok"], run.get("error")
     assert [s for s in run["output"].splitlines() if s] == [str(root), "nested", str(work)]
     assert Path("started").read_text() == "once\n" and not (root / "started").exists()
+    tape, = (root / ".llm/tapes/firmhand").glob("*.tape.jsonl")
+    assert json.loads(tape.read_text().splitlines()[0])["payload"]["host"]["author"] == "model"
     denied = result(start('append "bad" to "blocked"'))
     assert denied["error"]["code"] == "POLICY_DENIED" and not Path("blocked").exists()
 
