@@ -254,8 +254,11 @@ def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_
     source = 'const @delay = for parallel(2, 1100ms) @i in [1,2] => @i\nshow "ready"'
     if mode == "hit":
         # Finishing the command cancels any in-flight read. Wait for both receipts, not just two requests.
-        source = '''loop(200, 50ms) [
+        # The minimum mlld honors parallel spacing, but not the interval argument of a bounded loop.
+        source = '''loop(200) [
   if @fileExists("refreshed") => done
+  let @delay = for parallel(2, 50ms) @i in [1,2] => @i
+  continue
 ]
 if !@fileExists("refreshed") [ bail "Missing cache receipts" ]
 show "ready"'''
@@ -321,6 +324,8 @@ show "ready"'''
         entries = journal(h, "cache_keepalive")
         if mode == "hit":
             assert (tmp_path / "work/refreshed").exists()
+            assert any(block.get("type") == "tool_result" and "ready" in block["content"]
+                       for item in client.items for block in item["content"])
             assert len(entries) == 2
             assert all(e["ok"] and e["hit"] and e["cached_tokens"] == 995 and not e["output_tokens"] for e in entries)
             assert client.meta["cache_keepalive_cost_usd"] == pytest.approx(0.00209)
