@@ -1,37 +1,85 @@
 # Firmhand plugin architecture
 
-**Design target, not installation instructions.** Build on the [native application](native-application.md) once
-both hosts can use the same governed workspace path. Opgate is the first integration, not a special dispatch path.
+**Design target, not installation instructions.** The [native application](native-application.md) manages plugins
+in mlld, not in each host. The model keeps one tool, `mlld`. Opgate is an acceptance case, not a special path.
 
-A plugin is an mlld module. A user can start with a callback in personal configuration, extract it into a local
-module, then publish it through mlld's registry. Use MCP for external services rather than inventing another
-plugin protocol. The model keeps one tool, `mlld`, and writes ordinary scripts whether or not Opgate is active.
+## Design principles
+
+A hook is the smallest useful customization: one function that responds to an event. A plugin packages related
+customizations for reuse. Write the function in personal configuration, move it to a local module or publish it
+through the mlld registry. None of those moves should change how Firmhand calls it.
+
+Firmhand defines extension points, not a second language or package manager. Use ordinary imports, functions and
+error handling. Use MCP for external services. Keep three responsibilities distinct: **observe** what happened,
+**govern** whether an operation may proceed and **prepare** anything it needs before it starts.
 
 ## Configuration and composition
 
-Proposed entry point: `$FIRMHAND_HOME/init.mld` (normally `~/.firmhand/init.mld`). Ship defaults as mlld and let
-users extend or override them. Move built-ins such as skill discovery onto the same interfaces incrementally.
-Keep machine-managed state, credentials and session history separate. Firmhand never rewrites the user's program.
+Proposed entry point: `$FIRMHAND_HOME/init.mld` (normally `~/.firmhand/init.mld`). Keep machine-managed state,
+credentials and history separate. Firmhand never rewrites the user's program. A repository can inform a choice in
+personal configuration but cannot activate executable code. Trust in project instructions or skills is not consent
+to run project configuration.
 
-Firmhand can ship a standard set of plugins enabled by default. They use the same interfaces as user-installed
-plugins. Shipping a plugin does not make it a core dependency or mark it required for a session.
+### Authoring a hook or plugin
 
-For example, this illustrates composition, **not a settled API or an available package**:
+The examples use working mlld syntax. The event names, fields and registration format are **proposals**. Each
+`init.mld` below replaces the previous one. Start with an inline hook:
 
 ```mlld
-import { @opgate } from @opgate/firmhand
 exe @finished(event) = [ log `Finished turn ${@event.turn}` ]
+const @plugins = [{ onTurnCompleted: @finished }]
+export { @plugins }
+```
+
+To reuse the hook, export a callback object from `notices.mld`. Give it a second callback and a default setting:
+
+```mlld
+exe @started(event) = [ log `${@event.settings.label}: starting ${@event.turn}` ]
+exe @finished(event) = [ log `${@event.settings.label}: finished ${@event.turn}` ]
+const @notices = {
+  defaults: { label: "local" },
+  onTurnStarted: @started,
+  onTurnCompleted: @finished
+}
+export { @notices }
+```
+
+Register that object in `init.mld`:
+
+```mlld
+import { @notices } from "./notices.mld"
+const @plugins = [{ id: "console", plugin: @notices }]
+export { @plugins }
+```
+
+A registry import works the same way. Here `@example/audit` is a **fictional** package tested with a pinned
+local fixture. The user wants two destinations with different settings and availability requirements:
+
+```mlld
+import { @notices } from "./notices.mld"
+import { @audit } from @example/audit
 const @plugins = [
-  { plugin: @opgate, required: true },
-  { onTurnCompleted: @finished }
+  { id: "console", plugin: @notices, settings: { label: "work" } },
+  { id: "dev", plugin: @audit, settings: { destination: "dev" } },
+  { id: "prod", plugin: @audit, settings: { destination: "prod" }, required: true }
 ]
 export { @plugins }
 ```
 
-The mlld audit verified local imports, lists of executable callbacks and a module-owned callback registry.
-The registration syntax, configuration migration from JSON and exact shape of the defaults remain open.
-A repository may inform a decision in personal configuration, but cannot install or activate executable code
-on its own. Trusting project instructions or skills is not consent to run project configuration.
+Prefer directly exported objects over factories. This keeps settings separate from user choices such as `required`
+and preserves access to module-private helpers on the tested builds
+(see [mlld #757](https://github.com/mlld-lang/mlld/issues/757)).
+
+### Resolving registrations
+
+- Start with shipped registrations in order. Use the same interfaces for built-ins such as skill discovery. Shipping
+  a default does not make it required. A user entry targeting a shipped ID changes its settings in place or disables
+  it with `enabled: false`. Append new registrations in declaration order.
+- Merge settings by key: module defaults, shipped settings, then user overrides. Keep `required`, identity and
+  delivery options outside plugin settings. Disabling dispatch cannot undo import-time effects.
+- Use distinct stable registration IDs for repeated instances, durable subscriptions and remembered requirements.
+  Reject ambiguous duplicates. An inline observer without durable state need not invent an ID. Two registrations of
+  one module get distinct settings, not private copies of module globals. Key shared state by registration.
 
 Treat installed plugins as trusted code in v1. Give each callback only the information it needs and keep it
 out of the credential-bearing execution context. Filtered event views are not a sandbox: even contained imports
@@ -66,79 +114,174 @@ main provider conversation, steer the running turn or add the question or answer
 Report usage separately and let the requester cancel just this call. With a fake provider, verify that an
 account change before dispatch prevents the request and that a late answer cannot reach another session.
 
+## Application lifecycle hooks
+
+Firmhand dispatches these callbacks explicitly in mlld. One interaction can include several provider turns, each
+with multiple tool calls. Use the application's [ordered events](native-application.md#commands-events-and-questions),
+not transcript edits or one host's display updates. These names describe proposed boundaries, not a frozen API.
+
+| Callback | When it fires and what it receives |
+| --- | --- |
+| `onSessionStarted` | A new session opens: verified session and instance identities. |
+| `onSessionResumed` | An existing session reopens: identity and recovered checkpoint. |
+| `onSessionForked` | A fork opens: new identity and permitted reference to its parent checkpoint. |
+| `onSessionEnded` | Normal close or switch: instance and close reason, not deletion of history. |
+| `onPromptSubmitted` | Input accepted: submission, interaction and kind, not proof of provider delivery. |
+| `onTurnStarted` | A provider turn begins: interaction and turn IDs. |
+| `onTurnCompleted` | The turn ends: turn ID, outcome and permitted usage, not necessarily the end of work. |
+| `onToolCall` | A script is proposed: turn, batch slot, call and recorded attempt, not proof of execution. |
+| `onToolResult` | An outcome is recorded: attempt, status and permitted result reference, even on refusal. |
+| `onInterrupted` | Interruption is recorded: affected work and known or uncertain outcomes. |
+| `onContextChanged` | A revision commits: previous and new revision, reason and authorized references. |
+
+Pass **one event object** containing the recipient's permitted view, session and applicable correlation IDs,
+registration identity where present and merged `settings`. Filter before dispatch, including metadata that might
+reveal protected content. Do not include raw prompts or results by default. Visit registrations in resolved order
+for each event and skip absent handlers. Keep the order of durable events independent of observer completion time.
+A passive callback's return value cannot change the outcome, authorize work or count as a policy verdict.
+
+## Runtime hooks and guards
+
+One `onToolCall` can cover a file read, an append and a command. To govern the append, the runtime must report
+the **resolved operation inside the isolated child** before it takes effect. A top-level mlld `hook` or guard in
+an imported module can affect the importer, but does not follow the model into `@mlld/run`. Native before/after
+hooks can miss a denial or failure and do not cover every direct command. Never infer success from a hook pair,
+parse the script to predict effects or inject wrappers into it.
+
+For each covered operation, the proposed contract is:
+
+1. **Check.** Respect runtime policy. Run applicable plugin guards in registration order; stop on refusal. No
+   plugin can relax a stricter decision. A missing required verdict is not permission.
+2. **Prepare.** After admission, wait for required preparation such as a checkpoint. An unavailable dependency
+   follows the availability rules below. A refused operation needs no checkpoint.
+3. **Execute once.** Only the runtime performs the admitted operation. Correlate it with its parent attempt and
+   run, including when operations run concurrently. Admitting a command does not prove its effects.
+4. **Observe.** Report the witnessed outcome, including refusal, failure or uncertainty, to authorized subscribers.
+   Distinguish preparation failure from an attempted write. A later observer failure cannot undo a completed write.
+
+Keep callback definitions, service handles and credentials in the trusted application. The child cannot choose,
+replace or invoke the reviewers. Use the same runtime integration on both hosts; see
+[dependencies](#dependencies-and-open-decisions).
+
 ## Session lifetime and availability
 
-Initialize each plugin once per application instance with the session identity and reason for opening it.
-Keep live resources scoped to that instance. The plugin can use mlld state, tapes or files for its own data;
-there is no separate Firmhand plugin database. Closing or switching sessions ends the instance.
+Use one long-lived mlld `execute` per [active instance](native-application.md#instance-and-session-lifetime).
+Do not start one per callback or share a stateful `call` module across sessions.
+The host authorizes the account, workspace and private storage. Firmhand checks ownership and lineage, loads
+current configuration and initializes each registration once with the session identity and opening reason.
+The plugin manages its own resources.
 
-The user, not the plugin author, chooses whether a plugin is **required**. On resume load current configuration
-but remember previously required plugins. A missing requirement must not silently disappear on another host.
-Use the same rule at startup and mid-session, including when a running plugin reports an unavailable service.
+For example, the [Opgate recorder](https://opgate.io/gh/mlld-lang/mlld/firmhand/plugin-recorder) should reuse a
+private MCP connection across turns. The host need not implement Opgate authentication or interpret receipts.
+Keep recorder authority out of model scripts, event payloads and saved state.
+
+On normal close or switch, notify plugins, run shutdown callbacks and dispose of resources before releasing
+ownership. Cancellation or a crash may prevent cleanup. On resume, restore only permitted durable data from
+plugin-owned tapes or files scoped to the session and registration. Reauthorize connections, even on the same
+host. Never migrate live handles, pending questions or credentials with the session.
+
+### Configuration errors and operational failures
+
+`init.mld` and its imports are one program. Fail startup for that instance on syntax errors, missing imports,
+invalid settings or malformed callbacks. Identify the import or registration and report the underlying error.
+An explicit `bail` ends the execution, even in a hook. Do not build a fallback loader or supervise each plugin
+separately. Keep module top levels declarative; perform fallible setup in initialization and handle recoverable
+errors with ordinary mlld `try`.
+
+The user, not the author, chooses whether a plugin is **required**. This governs operational availability, not
+whether invalid code loads. On resume reconcile remembered requirements with current registrations. Treat a
+missing required registration as unavailable. Apply the same rules at initialization and mid-session:
 
 - **Optional:** notify the user and continue without the unavailable plugin.
-- **Required:** pause affected work. Offer retry, continue without this plugin for this instance, or cancel.
-  Record the user's choice and any coverage gap without changing personal configuration. Headless continuation
-  without the plugin requires an explicit override from the authorized host. Otherwise leave the request unresolved
-  or stop. Never retry an operation whose outcome is unknown.
+- **Required:** pause affected work. Offer retry of readiness, continue without this plugin for this instance, or
+  cancel. Record the authorized choice and any gap without changing personal configuration. In headless use,
+  require an explicit host override to continue without coverage; otherwise stop or leave the request unresolved.
 
-This exception is for **unavailability**, not a policy denial. Only Firmhand can accept an authorized override;
-a plugin or model cannot ask itself for permission. Record when coverage resumes; do not backdate enforcement.
+Only Firmhand can accept that override. A plugin or model cannot authorize it. **A policy refusal is final**,
+not an outage. Record when coverage resumes; do not backdate enforcement.
 
 | State | Behavior |
 | --- | --- |
 | Active | Run configured callbacks and checks. |
 | Suspended | After a failed readiness check, retry readiness only. Offer to re-enable when healthy. |
-| Disabled | Load failure, crash or explicit disablement. No polling; reload explicitly or start a new instance. |
+| Disabled | Skip dispatch and polling. An explicit configuration disablement persists until changed. |
 
-A readiness probe must not replay the failed operation. An explicit configuration choice to disable a plugin
-persists until the user changes it; a temporary availability override does not carry over to the next instance.
+### Timeouts and cancellation
+
+Bound the service request itself. An enclosing callback timeout can arrive **after** an MCP write finishes.
+Even a service deadline bounds the wait, not the remote effect. On cancellation, stop new work and discard late
+responses for another instance. Preserve known outcomes and mark uncertain effects unknown. Never retry the
+operation to find out what happened. Require the [mlld #745 fix](https://github.com/mlld-lang/mlld/issues/745)
+for non-idempotent stdio MCP calls; older clients could retry after losing a reply.
 
 ## Event delivery
 
-[mlld #747](https://github.com/mlld-lang/mlld/pull/747) added ordered effects and redacted output to the
-[runtime baseline](native-application.md#runtime-baseline). The mlld stdio MCP client no longer retries a tool
-call after losing its reply. The outcome is unknown. Redelivering a notification is a separate plugin decision.
+Use the application's ordered events and recipient-specific views. Live progress can be missed. For durable
+notifications, use a stable session and tape event identity. Correlate tool events with the owner-recorded
+attempt and distinguish multiple operations and outcomes within it. Neither a provider call ID, an attempt alone
+nor matching text identifies a unique event.
 
-Use the application's ordered events and recipient-specific views. All three subscription options default to off:
+All three subscription options default to off:
 
-- **Acknowledgment:** wait for confirmation before advancing past the agreed boundary.
-- **Redelivery:** permit another delivery of the same unacknowledged durable event, never another execution.
+- **Acknowledgment:** wait at an agreed boundary for confirmation and persist progress per registration and
+  subscription. This is distinct from storage acknowledgment, a guard verdict or an answer to a question.
+- **Redelivery:** permit another delivery of the same unacknowledged durable event. Recheck recipient access.
+  The subscriber must deduplicate by stable identity, including after restart.
 - **Catch-up (deferred):** deliver missed history after inactivity, subject to the recipient's permissions.
 
-Use stable tape identities for durable events. Track acknowledged progress for subscriptions that need it.
-Subscribers that opt into repeat delivery must deduplicate by identity. If a required recorder loses its reply
-and redelivery is off, handle the unavailable recorder, not the already executed write. A recovered notification
-cannot establish that an offline guard ran. No automatic historical replay in v1.
+If a required recorder loses its reply and redelivery is off, apply availability rules to the recorder. With
+redelivery enabled, resend only the notification, never the write, guard, preparation or provider request.
+A recovered notification cannot establish that an offline guard ran. Reading history alone triggers no callbacks.
+
+## Source evidence and provenance
+
+A read, permission to return text and delivery to a provider are three different facts. A plugin should not have
+to reconstruct them from a stream of notifications. The initial [source evidence contract][evidence] is:
+
+1. **mlld establishes provenance.** Link an observed read and revision to its authorized output representation
+   with a scoped reference outside child-supplied text. Possession does not grant access. Resolve it locally,
+   offline, with a fresh check for the reader. An expired or unavailable reference is not positive evidence.
+2. **Firmhand establishes delivery.** Trace the representation through redaction, clipping and context edits to the
+   final logical provider input. Link the request attempt, account, branch and response to the operation the model
+   requested. Preserve historical delivery separately from current availability. Unknown transport, continuation
+   state or attribution cannot certify delivery. Delivery does not establish understanding.
+3. **The plugin decides applicability.** For the first required-guide rule, count only the complete, directly
+   rendered, permitted text of the required revision in the request that produced the decision. A digest, summary,
+   clipped result or identical text from another source does not qualify. Prior delivery alone is insufficient.
+
+A later rule could target a complete named section or definition, combine mapped fragments or accept a verified
+prior briefing. Keep those policy choices distinct from the facts. Removing a guide from context changes the next
+request, not the evidence for a previous one.
+
+[evidence]: https://opgate.io/gh/mlld-lang/mlld/firmhand/source-evidence
 
 ## Opgate acceptance case
 
-Use a disposable repository with a rule requiring the model to read a pinned skill before editing a file.
+Use a disposable repository, a fake provider and a rule requiring a pinned skill before editing a file. Test a
+local recorder first, then verify the adapter against Opgate. Opgate owns policy, receipts and Git integration.
 
-1. Bind a recorder to this session and worktree. Open another session concurrently and verify that their events,
-   decisions and service connections do not cross. Confirm the model cannot invoke the private recording interface.
-2. Run `const @guide = <SKILL.md>` followed by `show @guide.length`. The runtime accessed the file, but the model
-   did not receive its contents. Deny the protected edit before the file changes.
-3. Run `show <SKILL.md>`. Only count full delivery if the permitted text reaches the model in a subsequent request.
-   Check clipped, withheld and edited-out results. An edit authored in the same script cannot rely on that read.
-4. After full delivery, allow the next authorized edit. Correlate the concrete operation and outcome with the
-   session, model turn, tool call, run and attempt. Distinguish two identical writes. Record a failed command
-   inside a successful script separately from the script outcome. Command admission does not prove every side
-   effect of a subprocess.
-5. Lose the recorder reply after a witnessed append. Verify one append, an explicit gap if coverage is waived,
-   and no duplicate record on opted-in redelivery. Exercise a readiness failure, recovery and session switch.
-
-Firmhand supplies the facts. Opgate owns policy interpretation, evidence extraction, receipts and Git integration.
-Test against a local fake first, then verify the adapter against Opgate itself. No real model calls are needed.
+1. Bind a private recorder to the authorized session and worktree. Open another session concurrently. Verify that
+   events, decisions and connections do not cross and the model cannot invoke the recorder.
+2. Run `const @guide = <SKILL.md>` and `show @guide.length`. Deny the edit before any mutation. Repeat with a
+   different file containing identical bytes, a clipped result and withheld text. None proves delivery.
+3. Run `show <SKILL.md>` and request an edit in the same script. Deny it: that read came after the model decision.
+   Verify complete delivery in the next provider input, then allow the authorized edit requested by its response.
+   Remove the guide before a later request or change its required revision. Deny the next edit but retain the earlier
+   delivery record.
+4. Distinguish two identical writes, even with a repeated provider call ID. Record a failed command inside a
+   successful script separately from the script outcome.
+5. Lose a recorder acknowledgment after a witnessed append. With redelivery enabled expect one physical append
+   and one deduplicated record. Exercise outage, authorized waiver, explicit gap and recovery. Switch hosts and
+   verify fresh authorization and a new connection before recording resumes.
 
 ## Workspace history acceptance case
 
 Use a disposable worktree to test a plugin that provides snapshots, diffs and undo. The trusted host supplies
 scoped file operations. A passive notification after a write is too late to guarantee a checkpoint.
 
-1. Run one interaction with several tool batches. Delay checkpoint acknowledgment and verify that no operation
-   covered by the checkpoint can change files before it is ready. If preparation fails, apply the availability
-   rules above. Never claim undo coverage for work that proceeded without a checkpoint.
+1. Refuse an edit and verify no preparation runs. For allowed work spanning several batches, delay required
+   checkpoint acknowledgment. No covered write may start before the checkpoint is ready. Fail preparation and
+   verify affected work pauses. If the user explicitly waives coverage, do not claim undo for that gap.
 2. Compare the files with the checkpoint. Viewing the diff, reopening the session or
    [revising working context](native-application.md#context-revisions-and-rewind) must not restore files.
 3. Edit a changed file by hand. Request undo and verify the client shows the conflict. Cancellation leaves files
@@ -170,17 +313,32 @@ These opt-in examples come after Opgate and workspace history. Test both offline
 
 ## Dependencies and open decisions
 
-- [mlld #746](https://github.com/mlld-lang/mlld/issues/746) remains open. Opgate needs launch-scoped guards and
-  observers for individual child operations. A parent-only guard cannot prevent a child write. Session and turn
-  callbacks do not depend on this feature. Do not parse script text or inject wrappers.
-- The [#730](https://github.com/mlld-lang/mlld/issues/730) redacted view shows what Firmhand may pass on, not
-  what a provider received. Decide how to link permitted text to the actual request after clipping and context
-  edits without exposing protected contents.
-- Agree with Opgate on a Firmhand adapter and trusted session binding. The audited mlld MCP client identifies
-  itself as `mlld` and discovers listed tools. `opgate_log_event` is intentionally unlisted. How should a plugin
-  bind the recorder across requests and reconnects without publishing that capability to model scripts?
-- Specify ordering, timeout and cancellation for multiple guards and acknowledged subscribers, and how a host
-  handles outstanding questions on interruption. Keep transport retries distinct from event redelivery.
+[Research notes and test limits](https://github.com/mlld-lang/firmhand/issues/77) cover mlld `a7713618cf` and
+`66d63d5043`. A working language primitive is not a shipped Firmhand plugin API.
+
+| Capability | Evidence or remaining owner |
+| --- | --- |
+| Imports and dispatch | Verified inline, local and pinned offline registry callbacks, settings and overrides. |
+| Resource lifetime | Verified independent live executions with a local fake MCP service, without nested boxing. |
+| Recovery | Verified distinct tape attempts and deduplication with a synthetic observer, not production delivery. |
+| Output and MCP | [mlld #747][baseline] adds ordered or redacted output and avoids lost-reply MCP replay. |
+| Application hooks | Firmhand owns registration, event views, lifecycle, availability and acknowledgment progress. |
+| Child operations | [mlld #746][ops]: parent review, reads and commands. [#754][writes]: native writes. |
+| Source evidence | Need mlld's read-to-output link and Firmhand's provider-input correlation. |
+| Deferred | Historical catch-up, fragment mapping, prior-briefing rules and per-plugin isolation. |
+
+[baseline]: native-application.md#runtime-baseline
+[ops]: https://github.com/mlld-lang/mlld/issues/746
+[writes]: https://github.com/mlld-lang/mlld/pull/754
+
+Open questions:
+
+- Finalize registration IDs, shipped defaults and migration from JSON. Confirm native hook `bail` semantics
+  ([mlld #756](https://github.com/mlld-lang/mlld/issues/756)); do not assume observer errors are always contained.
+- Verify boxed MCP lifetime and private binding to Opgate's unlisted `opgate_log_event`. The audited client
+  identifies as `mlld` and discovers listed tools. Test real authorization and reconnection without exposing it.
+- Verify how trusted mlld callbacks consume child operation reviews without host-specific dispatch. Set deadline
+  budgets, concurrency limits and cancellation behavior for outstanding acknowledgments and questions.
 
 ## Stretch goals
 
