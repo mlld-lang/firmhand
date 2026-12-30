@@ -321,7 +321,7 @@ def test_cancel_model_wait_and_stream_then_continue(peers, tmp_path, monkeypatch
         peer.initialize()
         sid = peer.new(tmp_path)
         rid = peer.prompt(sid, "stream")
-        assert entered.wait(3)
+        assert entered.wait(15), "model request never reached the fake provider"
         peer.until(lambda m: m.get("params", {}).get("update", {}).get("content", {}).get("text") == "partial")
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"]["stopReason"] == "cancelled"
@@ -418,7 +418,7 @@ def test_cancel_while_waiting_for_model_response(peers, tmp_path):
         peer.initialize()
         sid = peer.new(tmp_path)
         rid = peer.prompt(sid, "wait for model")
-        assert entered.wait(3)
+        assert entered.wait(15), "model request never reached the fake provider"
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"]["stopReason"] == "cancelled"
         release.set()

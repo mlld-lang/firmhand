@@ -17,6 +17,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 from prompt_toolkit.selection import SelectionState
 from rich.console import Console
+from rich.style import Style
 from rich.text import Text
 
 from fakes import FakeResponses, say
@@ -149,7 +150,7 @@ def test_notifications_preserve_a_draft_and_work_while_a_picker_is_open(tmp_path
         wait_until(lambda: drv.app.renderer.theme == "light")
         assert drv.app.prompt.buffer.document == before
         drv.send("\x15\x05\x15/theme\r")
-        wait_until(lambda: drv.app.asking == "Theme")
+        wait_until(lambda: drv.app.asking == "Theme" and tui._questions and tui._questions[-1].is_running)
         question = tui._questions[-1]
         drv.send("\x1b[?997;1n")
         wait_until(lambda: drv.app.renderer.theme == "dark")
@@ -199,6 +200,8 @@ def test_auto_requests_fresh_background_without_blocking_or_eating_typeahead(tmp
 
 
 def test_repainting_history_preserves_scroll_selection_search_and_partial_stream(tmp_path, monkeypatch):
+    # Rich caches combined styles with the ANSI codes of the first console that rendered them.
+    Style._add.cache_clear()
     monkeypatch.setattr(style, "_asked", ["dark"])
     with create_pipe_input() as inp:
         log = tui.ScreenLog()
