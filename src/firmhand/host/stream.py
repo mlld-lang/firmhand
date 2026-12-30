@@ -736,7 +736,14 @@ class StreamTurn(WorkspaceTools):
                 if cache:
                     entry = root / "hosted-refresh.mld"
                     req = live.request("execute", filepath=str(entry), payload=payload, tape=False)
-                    frame = req.wait(float("inf"), on_wait=check)
+
+                    def stop_refresh(*_):
+                        # This process owns just the refresh. A cooperative cancel may leave the HTTP read
+                        # blocked until its own timeout, after the command or even the turn has ended.
+                        if host._cancel.is_set() or done.is_set() or time.monotonic() >= deadline:
+                            req.proc.kill()
+
+                    frame = req.wait(float("inf"), on_wait=stop_refresh)
                 else:
                     exchange = Exchange(live, DISPLAY, sending, check, HistoryError)
                     frame = exchange.execute(payload, state={}, write=receive)
