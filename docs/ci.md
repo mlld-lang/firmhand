@@ -97,7 +97,12 @@ token cannot read a different private repository. The release workflow forwards 
 PRs (including Dependabot) require an exact cache hit. If GitHub evicts a binary, run
 `gh workflow run ci.yml --ref main`, wait for both **Minimum mlld** jobs to succeed, then rerun the failed
 PR jobs. A new pin needs a trusted build of that revision; running an older pin cannot warm its cache.
-Bump the cache key's `v1` prefix if the build recipe changes without a revision change.
+To change the pin, first review and land the candidate's full commit ID in **Stage the reviewed mlld candidate**.
+Run `gh workflow run ci.yml --ref main -f candidate_mlld=true` to build and test it on both platforms. Only that
+manual run on `main` can select the candidate. The input is a switch, never a caller-supplied revision. Verify both
+cache entries and the test results before promoting the SHA to `MLLD_REV` and updating the minimum in both READMEs.
+Normal PRs, pushes, manual runs and releases continue to use the existing minimum until promotion. Bump the cache
+key's `v1` prefix if the build recipe changes without a revision change.
 
 ## Reading a red check
 

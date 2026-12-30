@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      candidate_mlld:
+        description: Test the reviewed candidate interpreter on main before promoting it
+        type: boolean
+        default: false
   workflow_call:
     secrets:
       MLLD_DEPLOY_KEY:
@@ -96,6 +101,11 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.scope.outputs.platforms) }}
     steps:
+      - name: Stage the reviewed mlld candidate
+        if: >-
+          github.event_name == 'workflow_dispatch' && github.workflow == 'CI' &&
+          github.ref == 'refs/heads/main' && inputs.candidate_mlld && env.CAN_BUILD == 'true'
+        run: echo 'MLLD_REV=66d63d504396d707decca1b6e5be073197107d61' >> "$GITHUB_ENV"
       # Forks can read main's cache. Share only the executable, never the checkout or Cargo build tree.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: binary
