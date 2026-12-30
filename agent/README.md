@@ -649,6 +649,13 @@ working directory and model authorship. No Python host is involved. The mlld loo
 dispatches validated calls in order through the harness and runs each script in a fresh `@mlld/run` child.
 `direct.mld` withholds protected output, clips long results and returns ordered results to the provider.
 
+The private `workspace-run.mld` binding takes physical directories from the owner. In a project the authorized
+workspace is the policy root; `workspaceRun.invocationDirectory` selects where child files and commands start.
+`commandCwd: "invocation"` controls the outer request only. The optional private directory is an explicit
+native file grant, not a replacement for the command sandbox. Never reconstruct grants from saved context or
+model arguments. The project route is for isolated integration tests until shared policy checks land; `direct.sh`
+still refuses any project, including one found in an ancestor.
+
 Both launchers use `discovery.mld` to select sources, build the environment, parse skill metadata and limit
 excerpts. The host supplies OS facts and bounded file reads. Standalone reads trust from
 `$FIRMHAND_HOME/config.json` (default `~/.firmhand/config.json`),

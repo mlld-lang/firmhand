@@ -11,6 +11,19 @@ from firmhand.runtime import mlldlive
 from .connection import Stop
 
 
+def child_options(planner, cwd, *, storage=None):
+    """Bind a private child request from owner paths, never tool arguments or a restored session."""
+    invocation = Path(cwd).resolve(strict=True)
+    root = next((p for p in (invocation, *invocation.parents) if (p / "mlld-config.json").is_file()), invocation)
+    paths = dict(workspace=str(root), invocation=str(invocation))
+    if storage is not None:
+        private = Path(storage).resolve(strict=True)
+        if not private.is_dir() or private.is_relative_to(root) or root.is_relative_to(private):
+            raise ValueError("Private storage must be separate from the workspace")
+        paths["storage"] = str(private)
+    return planner.pure("workspace-run.mld", "workspaceOptions", **paths)
+
+
 class Project(mlldlive.HostSession):
     # Reuse the runtime's conservative write check and classification-only result records.
     # A script needs exclusive ownership of the file-backed session between these two operations.

@@ -4,9 +4,8 @@ import { @process } from @mlld/run
 import { @direct, @keyName } from "./bootstrap.mld"
 import { @gatewayKey } from "./gateway.mld"
 import { @drive } from "./loop.mld"
+import { @script } from "./workspace-run.mld"
 
->> The launcher pins the workspace. Model arguments can only narrow the execution timeout.
-exe .op:tool:w @script(source, timeout_s, description) = @process(@source, { timeoutMs: @timeout_s * 1000 })
 tools @scripts = { mlld: { call: @script, description: "Run an mlld script" } }
 
 const @data = @input.sdk
