@@ -560,7 +560,7 @@ class Driver(WorkspaceTools):
         def check_timeout(done, _):
             if self.cancelled and self.cancelled.is_set():
                 raise Stop("Request cancelled")
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise Stop("Timed out waiting for the model.")
 
         pending = None
@@ -574,14 +574,14 @@ class Driver(WorkspaceTools):
             if transition is not None:
                 route, ack = transition
                 if route == "continue":
-                    if ack.get("steer"):
-                        deadline = time.monotonic() + 3600
+                    deadline = time.monotonic() + 3600
                     return ack
                 # A user can still edit the transcript while the prompt is open.
                 pending = batch["entry"]["text"], ack
             return {"turn": batch["turn"]}
 
         def service(name, argument):
+            nonlocal deadline
             if pending is not None:
                 raise Stop("Unexpected host callback while waiting for input")
             if name == "commit":
@@ -589,6 +589,9 @@ class Driver(WorkspaceTools):
             if name == "open_batch":
                 if self.auxiliary is not None or argument["turn"] != self.host.meta["turn"] + 1:
                     raise Stop("Unexpected batch opening from agent.mld")
+                # The response is in. Tool execution and durable receipts are not model waits.
+                check_timeout(None, None)
+                deadline = None
                 stack.enter_context(self.batch_signals())
                 self.begin(argument)
                 return {"opened": argument["turn"]}
