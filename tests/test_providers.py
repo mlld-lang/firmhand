@@ -872,16 +872,21 @@ def test_cancel_cuts_websocket_during_handshake(tmp_path, monkeypatch):
         ag.steerable = True
         ag.start()
 
+        # First submit starts the mlld worker. Only the stalled upgrade measures cancellation latency.
+        cancelled_at = None
+
         def cancel_soon():
-            assert arrived.wait(5), "ws handshake never reached server"
+            nonlocal cancelled_at
+            if arrived.wait(15):
+                cancelled_at = time.monotonic()
             ag.cancel()
 
         t = threading.Thread(target=cancel_soon, daemon=True)
         t.start()
-        t0 = time.monotonic()
         with pytest.raises(mod.Cancelled):
             ag.submit("hello ws")
-        assert time.monotonic() - t0 < 2.0
+        assert cancelled_at is not None, "ws handshake never reached server"
+        assert time.monotonic() - cancelled_at < 2.0
         assert ag._ws_off is False
         t.join(2)
     finally:
