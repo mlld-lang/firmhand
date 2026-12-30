@@ -3,80 +3,21 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 import pytest
 
 import fakes
-from firmhand.host import driver, workspace
-from firmhand.runtime import agent
+from firmhand.host import driver
 
 from . import test_handoff as controls
+from .handoff_project import checkpoint, policy_files, snapshot, writer_command
 
+project = controls.project
 handoff = controls.handoff
 host_env = controls.host_env
 fray = controls.fray
-
-
-@pytest.fixture
-def project(handoff, fray, host_env, monkeypatch):
-    root = Path.cwd()
-    (root / "mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
-    (root / "rules.mld").write_text('''policy @rules = {
-  * { llm: { influence_from: [.untrusted] } }
-  .influenced { deny: [.op:tool:w] }
-}
-export { @rules }
-''')
-    controls.bind_fray_project(root)
-    host_env["MLLD_BOX"] = "off"
-    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
-    (root / "nested").mkdir()
-    monkeypatch.chdir(root / "nested")
-    server, sessions = handoff
-    server.script = []
-
-    def submit(owner, task, session=None, *, reject=None):
-        sid = session.name if session else None
-        if owner == "fray":
-            result = fray(task, resume=sid, reject=reject)
-            if not reject:
-                return sessions / result
-            return
-        args = ["-p", task] + (["--resume", sid] if sid else [])
-        if reject:
-            with pytest.raises((driver.Stop, driver.HistoryError, agent.SessionBusy), match=reject):
-                driver.main(args)
-            return
-        prior = set(sessions.glob("*"))
-        assert driver.main(args) == 0
-        if session:
-            return session
-        created, = set(sessions.iterdir()) - prior
-        return created
-
-    return submit
-
-
-def policy_files(root, key):
-    files = {}
-    for file in (root / ".llm/tapes/firmhand").glob("*.tape.jsonl"):
-        raw = file.read_bytes()
-        if json.loads(raw.splitlines()[0])["payload"]["host"]["session"] == key:
-            files[file] = raw
-    assert files
-    return files
-
-
-def snapshot(directory):
-    return {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
-
-
-def checkpoint(binary, directory):
-    with driver.conversation(binary, directory) as history:
-        return history.replay(recover=True)
 
 
 def influenced(server):
@@ -209,20 +150,7 @@ append "end" to "effect"'''
 
     server.script = [[fakes.call("mlld", 1, source=source, timeout_s=60)], [fakes.say("Independent.")],
                      [fakes.say("Finished.")], [fakes.say("Taken over.")]]
-    if writer == "fray":
-        command = ["/bin/sh", driver.AGENT_DIR / "direct.sh", "--config", sessions.parent / "config.json",
-                   "--task", "Begin."]
-    else:
-        start = """
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from firmhand.host import driver, workspace
-driver.AGENT_DIR = Path(sys.argv[2])
-workspace.Project = workspace.GovernedProject
-sys.exit(driver.main(["-p", "Begin."]))
-"""
-        command = [sys.executable, "-I", "-c", start, Path(driver.__file__).parents[2], driver.AGENT_DIR]
+    command = writer_command(writer, sessions, "Begin.")
     effect = Path("effect")
     with subprocess.Popen(command, env=host_env, start_new_session=True) as proc:
         try:

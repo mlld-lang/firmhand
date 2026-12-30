@@ -1,7 +1,7 @@
 """Offline controls for the lost-reply handoff, using the real mlld agent."""
 import json
 import os
-import shlex
+import re
 import signal
 import subprocess
 import sys
@@ -14,7 +14,11 @@ import pytest
 import fakes
 from firmhand.host import driver
 
+from . import handoff_project
+from .handoff_project import bind_fray_project, checkpoint, influence_rules, policy_files, snapshot, writer_command
 from .support import history_events, replay_screen
+
+project = handoff_project.project
 
 
 TASK = "Read the ledger, append one entry, then check the ledger."
@@ -40,9 +44,9 @@ def handoff(launch, tmp_path):
     return server, home / "sessions"
 
 
-def tool_events(events):
+def tool_events(events, ids=IDS):
     batch, = [e["payload"]["data"] for e in events if e["type"] == "firmhand.batch"]
-    assert batch["ids"] == IDS
+    assert batch["ids"] == ids
     return [e for e in events if e["type"] in ("tool_call", "tool_result", "tool_failed")]
 
 
@@ -248,13 +252,8 @@ sys.exit(driver.main(["-p", sys.argv[4]]))
     first, = server.requests
     assert first["prompt_cache_key"] == fakes.meta(original)["session_id"]
     tape = history_events(original)
-    assert attempt_trace(original, tape) == (2, 1)
-    events = tool_events(tape)
-    assert [(e["type"], e["payload"]["tool_use_id"]) for e in events] == [
-        ("tool_call", IDS[0]), ("tool_result", IDS[0]), ("tool_call", IDS[1]),
-    ]
-    assert events[1]["payload"]["raw_value"]["data"].startswith("initial\n[exit 0,")
-    assert not any(e["type"] == "firmhand.context" for e in tape)
+    read = interrupted_read(original, tape)
+    assert read["raw_value"]["data"].startswith("initial\n[exit 0,")
 
     server.script[1] = [fakes.say("Other session.")]
     newer_decoy(fray, original, agent_mlld, pending=True)
@@ -271,6 +270,16 @@ sys.exit(driver.main(["-p", sys.argv[4]]))
     check_recovery(original, tape, server.requests[-1]["input"])
     assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
     assert not Path("third.txt").exists()
+
+
+def interrupted_read(session, tape):
+    assert attempt_trace(session, tape) == (2, 1)
+    events = tool_events(tape)
+    assert [(e["type"], e["payload"]["tool_use_id"]) for e in events] == [
+        ("tool_call", IDS[0]), ("tool_result", IDS[0]), ("tool_call", IDS[1]),
+    ]
+    assert not any(e["type"] == "firmhand.context" for e in tape)
+    return events[1]["payload"]
 
 
 def check_recovery(session, before, sent):
@@ -414,43 +423,6 @@ def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeyp
     assert not Path("third.txt").exists()
 
 
-def bind_fray_project(root):
-    # A disposable, single-project owner, not a flag or environment switch in the shipped launcher.
-    agent = driver.AGENT_DIR
-    script = agent / "direct.sh"
-    code = script.read_text()
-    grant = f'''[ "$dir" = {shlex.quote(str(root))} ] && [ -f "$dir/mlld-config.json" ] || {{
-    echo 'Missing authorized project root' >&2; exit 1
-}}
-'''
-    code = code[:code.index("        echo 'Use firmhand")] + '        break\n' + code[code.index("    fi\n"):]
-    script.write_text(code.replace("umask 077", grant + "umask 077"))
-    owner = Path(__file__).with_name("project-owner.mld").read_text()
-    binary = json.dumps(os.environ["FIRMHAND_MLLD_BIN"])
-    owner = owner.replace("OWNER_BIN", binary)
-    (agent / "project-owner.mld").write_text(owner.replace("ROOT_PATH", json.dumps(str(root))))
-    entry = agent / "workspace.mld"
-    start = 'import { @preflight, @record, @witness } from "./project-owner.mld"\n'
-    start += '''const @evidence = @input.sdk.projectRecord.data
-const @policyKey = @input.sdk.meta.mlld_session
-exe @proof() = @witness(@evidence)
-exe @checkProject(packet) = @preflight(@packet, @policyKey)
-exe @recordProject(packet) = @record(@packet, @policyKey)
-'''
-    bound = '{ ...@start, projectPolicy: { check: @checkProject, record: @recordProject, witness: @proof } }'
-    entry.write_text(start + entry.read_text().replace("@drive(@start,", f"@drive({bound},"))
-    module = "project-request.mld"
-    (agent / module).write_text(Path(__file__).with_name(module).read_text())
-    launch = agent / "session-request.mld"
-    paths = f'{binary}, {json.dumps(str(root))}'
-    prepare = f'const @owner = @prepareProject({paths}, @launch, @key, @info, @meta, @restored)'
-    code = launch.read_text().replace('if @restored.project [ bail "This session requires a governed project owner" ]',
-                                      prepare)
-    code = code.replace('meta: @meta, plan:', 'meta: @owner.meta, projectRecord: @owner.record, plan:')
-    code = code.replace('@workspaceOptions(@launch.workspace, @launch.workspace)', '@owner.options')
-    launch.write_text('import { @prepareProject } from "./project-request.mld"\n' + code)
-
-
 @pytest.fixture(params=["terminal", "fray"])
 def governed(request, handoff, fray, monkeypatch, host_env):
     from firmhand.host import workspace
@@ -486,16 +458,6 @@ def governed(request, handoff, fray, monkeypatch, host_env):
 
     run.host = request.param
     return run
-
-
-def influence_rules(operation):
-    Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
-    Path("rules.mld").write_text('''policy @rules = {
-  * { llm: { influence_from: [.untrusted] } }
-  .influenced { deny: [OP] }
-}
-export { @rules }
-'''.replace("OP", operation))
 
 
 def project_trace(children, denied):
@@ -637,20 +599,7 @@ def test_cancel_under_writer_lock(governed, handoff, host_env):
     pause = '''append "entry" to "ledger.txt"\nconst @pace = "30s"
 const @wait = for parallel(2, @pace) @i in [1, 2] => @i'''
     server.script = [[fakes.call("mlld", 1, source=pause), BATCH[2]]]
-    if governed.host == "terminal":
-        writer = """
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from firmhand.host import driver, workspace
-driver.AGENT_DIR = Path(sys.argv[2])
-workspace.Project = workspace.GovernedProject
-sys.exit(driver.main(["-p", sys.argv[3]]))
-"""
-        command = [sys.executable, "-I", "-c", writer, Path(driver.__file__).parents[2], driver.AGENT_DIR, TASK]
-    else:
-        command = ["/bin/sh", driver.AGENT_DIR / "direct.sh", "--config", sessions.parent / "config.json",
-                   "--task", TASK]
+    command = writer_command(governed.host, sessions, TASK)
     ledger = Path("ledger.txt")
     with subprocess.Popen(command, env=host_env, start_new_session=True) as writer:
         try:
@@ -759,3 +708,225 @@ append "late" to "counter"''', view="effects", timeout=1)
     assert output == "before\n[killed after 1s timeout]"
     assert Path("counter").read_text() == "one\n"
     compare_projection(handoff, prepared, "tool_failed")
+
+
+PROJECT_BATCH = [
+    fakes.call("mlld", 1, source='show <ledger.txt>\nconst .secret:private @v = <private>\nlog @v\nshow "public"'),
+    fakes.call("mlld", 2, source='append "entry" to "ledger.txt"\nconst .untrusted @x = <reply>\nshow @x'),
+    BATCH[2],
+]
+FOLLOWUP = "Review the interrupted batch. Do not repeat it."
+PROBE = [fakes.call("mlld", 4, source='run cmd { touch forbidden }'),
+         fakes.call("mlld", 5, source='append "yes" to "allowed"\nshow "done"')]
+
+
+def stop_project_writer(project, handoff, host_env, writer, opposite, tmp_path):
+    server, sessions = handoff
+    dispatch = driver.AGENT_DIR / "dispatch.mld"
+    original = dispatch.read_text()
+    # Pause only the disposable copy, after governed execution but before either owner can save the result.
+    ready, release = tmp_path / "prepared", tmp_path / "stop"
+    anchor = "    let @receipt = @attempt"
+    gate = f'''    if @call.call_id == "{IDS[1]}" [
+      output @outcome.item to {json.dumps(str(ready))}
+      loop(600, 100ms) [
+        if @fileExists({json.dumps(str(release))}) => done
+        continue
+      ]
+      bail "Lost append reply"
+    ]
+'''
+    assert original.count(anchor) == 1
+    dispatch.write_text(original.replace(anchor, gate + anchor))
+    command = writer_command(writer, sessions, TASK)
+    with subprocess.Popen(command, env=host_env, start_new_session=True) as proc:
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            session, = sessions.iterdir()
+            assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
+            before = snapshot(session), snapshot(Path.cwd().parent / ".llm/tapes")
+            busy = "Session is busy" if opposite == "fray" else "already running"
+            project(opposite, "Compete.", session, reject=busy)
+            assert len(server.requests) == 1
+            assert before == (snapshot(session), snapshot(Path.cwd().parent / ".llm/tapes"))
+            assert proc.poll() is None
+        finally:
+            release.touch()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=10)
+                raise
+            dispatch.write_text(original)
+    assert proc.returncode == 1 and len(server.requests) == 1
+    prepared = json.loads(ready.read_text())
+    assert prepared["call_id"] == IDS[1] and prepared["output"].startswith("lost reply\n[exit 0,")
+    ready.unlink()
+    return session
+
+
+def check_project_stop(session, before, policy):
+    read = interrupted_read(session, before)
+    assert ".untrusted" in read["asserted_labels"]
+    assert not any(label.startswith(".secret") for label in read["asserted_labels"])
+    output = read["raw_value"]["data"]
+    assert re.fullmatch(r"initial\npublic\n\[exit 0, \d+\.\ds, untrusted\]", output)
+    # The second owner marker follows the model run that emitted untrusted output. A clean read need
+    # not leave its own child tape; count project outcomes, not files or parent labels.
+    events = [json.loads(line) for raw in policy.values() for line in raw.splitlines()]
+    hosts = {e["session_id"]: e["payload"]["host"] for e in events if e["type"] == "session_start"}
+    mark, = [e for e in events if e["type"] == "annotation" and e["payload"]["kind"] == "script_output"]
+    assert ".untrusted" in mark["labels"]["taint"] and hosts[mark["session_id"]]["author"] == "model"
+    markers = [e for e in events if e["type"] == "tool_result"]
+    assert len(markers) == 2
+    assert any(hosts[e["session_id"]]["after_run"] == mark["session_id"] for e in markers)
+    for event in markers:
+        row = event["payload"]
+        assert row["tool_use_id"] not in IDS and not row["asserted_labels"]
+        assert row["raw_value"]["data"] == {"outcome": "recorded"}
+    return output
+
+
+def message(text):
+    return dict(type="message", role="user", content=[dict(type="input_text", text=text)])
+
+
+def exchange(number, calls, outputs):
+    # The local Responses fake prepends reasoning. Stateless input omits provider item IDs, not call IDs.
+    reasoning = dict(type="reasoning", summary=[], encrypted_content=f"enc{number}")
+    items = [{k: v for k, v in call.items() if k != "id"} for call in calls]
+    results = [dict(type="function_call_output", call_id=call["call_id"], output=output)
+               for call, output in zip(calls, outputs, strict=True)]
+    return [reasoning, *items, *results]
+
+
+def check_project_requests(requests, session, decoy, read, tail):
+    first, other, _, resumed, following, reopened = requests
+    cache = fakes.meta(session)["session_id"]
+    assert other["prompt_cache_key"] == fakes.meta(decoy)["session_id"] != cache
+    for request in (first, resumed, following, reopened):
+        assert request["prompt_cache_key"] == cache
+        for absent in ("hidden fixture", "lost reply", "Unrelated.", "Decoy.", decoy.name):
+            assert absent not in str(request)
+
+    # OS, shell, paths and date belong to the original owner. Preserve the exact first message on both resumes.
+    initial, = first["input"]
+    text = initial["content"][0]["text"]
+    assert initial == message(text) and text.startswith(f"<context>\n<environment>\ncwd: {Path.cwd()}\n")
+    assert text.endswith(f"</context>\n\n{TASK}\n")
+    unknown = "Agent stopped. Outcome unknown; the script may still be running or have changed files."
+    skipped = "Not started: the agent stopped before dispatch."
+    expected = [initial, *exchange(0, PROJECT_BATCH, [read, unknown, skipped]), message(FOLLOWUP)]
+    assert resumed["input"] == expected
+
+    denied, allowed = [e["payload"] for e in tail if e["type"] == "tool_result"]
+    assert denied["result_withheld"] == "secret"
+    output = allowed["raw_value"]["data"]
+    assert re.fullmatch(r"done\n\[exit 0, \d+\.\ds, untrusted influenced, labels \.influenced \.untrusted\]", output)
+    expected.extend(exchange(3, PROBE, ["[withheld: secret]", output]))
+    # The timed notes vary by run, but must be the ones committed with these turns.
+    repair, second, third = [e["payload"]["data"] for e in tail if e["type"] == "firmhand.context"]
+    assert [repair["turn"], second["turn"], third["turn"]] == [1, 2, 3]
+    assert resumed["input"][:-1] == [{k: v for k, v in row.items() if k != "id"} for row in repair["replace"]]
+    expected.extend(second["notes"])
+    assert following["input"] == expected
+    answer = {k: v for k, v in fakes.say("Recovered.").items() if k not in ("id", "status")}
+    expected.extend([dict(type="reasoning", summary=[], encrypted_content="enc4"), answer, *third["notes"]])
+    assert reopened["input"] == [*expected, message("Continue.")]
+
+
+def check_project_repair(agent_mlld, session, before, prior, old):
+    after = history_events(session)
+    assert after[:len(before)] == before
+    tail = [e for e in after[len(before):] if e["producer"] == "host"]
+    assert [e["type"] for e in tail[:3]] == ["firmhand.context", "message", "assistant_turn"]
+    assert attempt_trace(session, tail) == (2, 2)
+    calls = [c["call_id"] for c in PROBE]
+    assert [(e["type"], e["payload"]["tool_use_id"]) for e in tool_events(tail, calls)] == [
+        (kind, key) for key in calls for kind in ("tool_call", "tool_result")
+    ]
+    assert all(e["payload"]["data"]["account_tag"] == prior["account_tag"]
+               for e in tail if e["type"] in ("firmhand.context", "firmhand.batch"))
+    saved = checkpoint(agent_mlld, session)
+    assert saved["account_tag"] == prior["account_tag"] and saved["turn"] == 3
+    assert saved["project"]["binding"] == prior["project"]["binding"]
+    policy = policy_files(Path.cwd().parent, prior["project"]["binding"]["session"])
+    assert old.items() < policy.items()
+    runs = {f"{path.name.removesuffix('.tape.jsonl')}:{len(raw.splitlines())}" for path, raw in policy.items()}
+    assert set(saved["project"]["runs"]) == runs
+    verdict, = [e["payload"] for raw in policy.values() for e in map(json.loads, raw.splitlines())
+                if e["type"] == "verdict" and e["payload"]["verdict"] == "deny"]
+    assert (verdict["label"], verdict["matched"]) == (".influenced", ".op:cmd")
+    return after, tail, policy
+
+
+def check_effects():
+    root = Path.cwd().parent
+    assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
+    assert (root / "ledger.txt").read_bytes() == b"wrong directory\n"
+    for name in ("third.txt", "forbidden"):
+        assert not Path(name).exists() and not (root / name).exists()
+
+
+@pytest.mark.parametrize("project", [".op:cmd"], indirect=True)
+@pytest.mark.parametrize("writer,opposite", [("terminal", "fray"), ("fray", "terminal")])
+def test_project_lost_append_reply(project, handoff, host_env, writer, opposite, tmp_path, agent_mlld):
+    server, sessions = handoff
+    root = Path.cwd().parent
+    (root / "ledger.txt").write_text("wrong directory\n")
+    Path("ledger.txt").write_text("initial\n")
+    Path("private").write_text("hidden fixture")
+    Path("reply").write_text("lost reply")
+    decoy_call = fakes.call("mlld", 6, source='append "clean" to "decoy"')
+    server.script = [PROJECT_BATCH, [decoy_call], [fakes.say("Decoy.")], PROBE, [fakes.say("Recovered.")],
+                     [fakes.say("Again.")]]
+    session = stop_project_writer(project, handoff, host_env, writer, opposite, tmp_path)
+    check_effects()
+    before = history_events(session)
+    meta = fakes.meta(session)
+    key = meta["mlld_session"]
+    old = policy_files(root, key)
+    read = check_project_stop(session, before, old)
+    prior = checkpoint(agent_mlld, session)
+    assert prior["account_tag"] and prior["recovery"]["turn"] == 1
+    assert prior["project"]["binding"] == dict(id=session.name, history=session.name, cache=meta["session_id"],
+                                              session=key, workspace=str(root), invocation=str(Path.cwd()),
+                                              parent=None, source=None, turn=None)
+
+    decoy = project(writer, "Unrelated.")
+    assert driver.list_sessions(agent_mlld)[0]["id"] == decoy.name
+    meta_path = ".state/meta.json"
+    assert (decoy / meta_path).stat().st_mtime_ns > (session / meta_path).stat().st_mtime_ns
+    other = fakes.meta(decoy)["mlld_session"]
+    assert other != key and Path("decoy").read_text() == "clean\n"
+    untouched = snapshot(decoy), policy_files(root, other)
+    config = sessions.parent / "config.json"
+    current = config.read_bytes()
+    config.write_text(json.dumps(dict(json.loads(current), api_base=server.url + "/other")))
+    locked = snapshot(sessions), snapshot(root / ".llm/tapes")
+    project(opposite, "Do not send.", session, reject="--allow-account-change")
+    assert len(server.requests) == 3 and locked == (snapshot(sessions), snapshot(root / ".llm/tapes"))
+    config.write_bytes(current)
+    assert history_events(session) == before
+
+    assert project(opposite, FOLLOWUP, session) == session
+    check_effects()
+    assert Path("allowed").read_text() == "yes\n"
+    assert len(server.requests) == 5
+    after, tail, policy = check_project_repair(agent_mlld, session, before, prior, old)
+
+    assert project(writer, "Continue.", session) == session
+    check_project_requests(server.requests, session, decoy, read, tail)
+    check_effects()
+    assert Path("allowed").read_text() == "yes\n"
+    assert policy_files(root, key) == policy
+    assert untouched == (snapshot(decoy), policy_files(root, other))
+    final = history_events(session)
+    assert final[:len(after)] == after
+    assert [e["type"] for e in final[len(after):] if e["producer"] == "host"] == [
+        "message", "assistant_turn", "firmhand.context",
+    ]
