@@ -6,7 +6,7 @@
 
 ## Terminal
 
-Use Python 3.10+ and [mlld #719](https://github.com/mlld-lang/mlld/pull/719) as merged (`a7713618cf`)
+Use Python 3.10+ and [mlld #747](https://github.com/mlld-lang/mlld/pull/747) as merged (`66d63d5043`)
 or later. The 2.2.0 version string alone is insufficient: Firmhand requires live stdio, `howto`,
 `host_session.author`, `hostModules` and `@http.stream`. Put mlld on PATH or set `FIRMHAND_MLLD_BIN`.
 From the repository root:
@@ -631,7 +631,7 @@ The same loop returns JSON with `status`, `answer`, `usage` and `balance` for a 
 
 ### Standalone workspace execution
 
-With a build including [mlld #719](https://github.com/mlld-lang/mlld/pull/719) (tested at `a7713618cf`),
+With a build including [mlld #747](https://github.com/mlld-lang/mlld/pull/747) (tested at `66d63d5043`),
 use the POSIX launcher from the directory where you want scripts to run:
 
 ```sh

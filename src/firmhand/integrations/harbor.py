@@ -126,7 +126,7 @@ class FirmhandAgent(BaseAgent):
             self._bin = "mlld"
         check = await environment.exec(f"{shlex.quote(self._bin)} --version && (command -v flock || command -v perl)")
         if check.return_code:
-            raise RuntimeError("Install mlld (merged #719) and flock in the image or supply --ak mlld_binary=PATH")
+            raise RuntimeError("Install mlld (merged #747) and flock in the image or supply --ak mlld_binary=PATH")
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         self._context = context
