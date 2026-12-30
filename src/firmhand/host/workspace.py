@@ -19,10 +19,14 @@ from .history import History
 WORKSPACE = Interface("hosted-workspace.mld", "@firmhand/project", {"check": ["packet"], "record": ["packet"]})
 
 
+def policy_root(invocation):
+    return next((p for p in (invocation, *invocation.parents) if (p / "mlld-config.json").is_file()), None)
+
+
 def child_options(planner, cwd, *, storage=None):
     """Bind a private child request from owner paths, never tool arguments or a restored session."""
     invocation = Path(cwd).resolve(strict=True)
-    root = next((p for p in (invocation, *invocation.parents) if (p / "mlld-config.json").is_file()), invocation)
+    root = policy_root(invocation) or invocation
     paths = dict(workspace=str(root), invocation=str(invocation))
     if storage is not None:
         private = Path(storage).resolve(strict=True)
@@ -155,9 +159,9 @@ class GovernedProject(Project):
 
     @classmethod
     def execute(cls, host, live, args, cmd, timeout, write):
-        project = cls.for_tool(host, live)
-        if not project:
-            return host.process_script(live, cmd, timeout, write)
+        # The owner already verified this key. A saved config cannot opt a bound session out of policy.
+        project = cls(live, host.meta["mlld_session"])
+        project.verify(project.key["session"])
         with contextlib.closing(History(live.argv[0], host.h)) as planner:
             options = child_options(planner, live.cwd)
         options["workspaceRun"]["host_session"] = project.key
@@ -199,6 +203,40 @@ class GovernedProject(Project):
             raise ValueError("Missing verified project outcome")
         write(result.get("text", ""))
         return dict(status=status, security=result.get("security", {}), denials=[])
+
+
+def bind_project(history, cwd, info, meta, *, restored=None):
+    """Only the private governed runner can open this kind of conversation. Called under the writer lock."""
+    if Project is not GovernedProject:
+        if restored and restored.get("project"):
+            raise Stop("This session requires a governed project owner.")
+        return
+    invocation = Path(cwd).resolve(strict=True)
+    root = policy_root(invocation)
+    if not root:
+        raise Stop("Missing authorized project root.")
+    if restored is None:
+        meta.update(mlld_session=uuid.uuid4().hex, mlld_store=False)
+    binding = history.pure("project-session.mld", "projectBinding", id=history.directory.name, history=history.session,
+                           workspace=str(root), invocation=str(invocation), info=info, meta=meta,
+                           resume=restored.get("project", {"missing": True}) if restored is not None else None)
+
+    if restored is not None:
+        return project_checkpoint(history, restored["project"])["data"]
+
+    key = dict(name="firmhand", host="firmhand", session=binding["session"], basePath=str(root))
+    opened = history.request("tape:open", **key, forkedFrom=binding["parent"], lockWaitMs=0)
+    history.request("tape:close", tape=opened["tape"])
+    record = history.pure("project-session.mld", "projectRecord", binding=binding, opened=opened)
+    history.record([record])
+    return record["data"]
+
+
+def project_checkpoint(history, recorded):
+    binding = recorded["binding"]
+    checked = history.request("tape:verify", name="firmhand", host="firmhand", session=binding["session"],
+                              basePath=binding["workspace"])
+    return history.pure("project-session.mld", "verifyProject", recorded=recorded, checked=checked)
 
 
 class WorkspaceTools:

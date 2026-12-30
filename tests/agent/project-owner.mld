@@ -1,5 +1,6 @@
 >> Private, credential-free Fray fixture. The owner binds these same paths and key in session-request.
-const @key = { name: "firmhand", host: "firmhand", session: "fixture", basePath: ROOT_PATH }
+import { @verifyProject } from "./project-session.mld"
+exe @projectKey(session) = { name: "firmhand", host: "firmhand", session: @session, basePath: ROOT_PATH }
 const @tool = "harness:firmhand/mlld"
 exe @openTape(bin, body) = cmd { "$bin" tape open --stdin --json } with { stdin: @body }
 exe @closeTape(bin, body) = cmd { "$bin" tape close --stdin --json } with { stdin: @body }
@@ -7,21 +8,23 @@ exe @judge(bin, body) = cmd { "$bin" check --stdin --json } with { stdin: @body 
 exe @saveResult(bin, body) = cmd { "$bin" tape record --stdin --json } with { stdin: @body }
 exe @verify(bin, body) = cmd { "$bin" tape verify --stdin --json } with { stdin: @body }
 const @bin = OWNER_BIN
-exe @runs() = [
+exe @runs(key) = [
   let @tape = @verify(@bin, @key) | @parse.strict
   if !@tape.verified || !@tape.files.length [ bail "Missing project history" ]
   => @tape.files.map(`${@item.runId}:${@item.events}`)
 ]
-exe @preflight(packet) = [
+exe @preflight(packet, session) = [
+  let @key = @projectKey(@session)
   let @request = { ...@key, tool: @tool, toolUseId: @packet.id, args: @packet.args, labels: [".op:tool:w"] }
   let @opened = @openTape(@bin, @key)
   let @result = @judge(@bin, @request) | @parse.strict
   let @closed = @closeTape(@bin, @key)
   if @result.toolUseId != @packet.id [ bail "Project check failed" ]
-  => { id: @result.toolUseId, verdict: @result.verdict, checked: @runs() }
+  => { id: @result.toolUseId, verdict: @result.verdict, checked: @runs(@key) }
 ]
-exe @record(packet) = [
-  let @history = @runs()
+exe @record(packet, session) = [
+  let @key = @projectKey(@session)
+  let @history = @runs(@key)
   if !@packet.checked.every(@history.includes(@item)) [ bail "Project record failed: history changed" ]
   let @failed = { outcome: "failed", error: @packet.status }
   let @fields = match [
@@ -36,4 +39,9 @@ exe @record(packet) = [
   if !@saved.event [ bail "Project record failed" ]
   => { id: @packet.id, saved: true }
 ]
-export { @preflight, @record }
+exe @witness(data) = [
+  let @key = @projectKey(@data.binding.session)
+  let @checked = @verify(@bin, @key) | @parse.strict
+  => @verifyProject(@data, @checked)
+]
+export { @preflight, @record, @witness }

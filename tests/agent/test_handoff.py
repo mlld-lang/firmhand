@@ -1,6 +1,7 @@
 """Offline controls for the lost-reply handoff, using the real mlld agent."""
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -418,20 +419,36 @@ def bind_fray_project(root):
     agent = driver.AGENT_DIR
     script = agent / "direct.sh"
     code = script.read_text()
-    script.write_text(code[:code.index("dir=$workspace")] + code[code.index("umask 077"):])
+    grant = f'''[ "$dir" = {shlex.quote(str(root))} ] && [ -f "$dir/mlld-config.json" ] || {{
+    echo 'Missing authorized project root' >&2; exit 1
+}}
+'''
+    code = code[:code.index("        echo 'Use firmhand")] + '        break\n' + code[code.index("    fi\n"):]
+    script.write_text(code.replace("umask 077", grant + "umask 077"))
     owner = Path(__file__).with_name("project-owner.mld").read_text()
-    owner = owner.replace("OWNER_BIN", json.dumps(os.environ["FIRMHAND_MLLD_BIN"]))
+    binary = json.dumps(os.environ["FIRMHAND_MLLD_BIN"])
+    owner = owner.replace("OWNER_BIN", binary)
     (agent / "project-owner.mld").write_text(owner.replace("ROOT_PATH", json.dumps(str(root))))
     entry = agent / "workspace.mld"
-    start = 'import { @preflight, @record } from "./project-owner.mld"\n'
-    bound = '{ ...@start, projectPolicy: { check: @preflight, record: @record } }'
+    start = 'import { @preflight, @record, @witness } from "./project-owner.mld"\n'
+    start += '''const @evidence = @input.sdk.projectRecord.data
+const @policyKey = @input.sdk.meta.mlld_session
+exe @proof() = @witness(@evidence)
+exe @checkProject(packet) = @preflight(@packet, @policyKey)
+exe @recordProject(packet) = @record(@packet, @policyKey)
+'''
+    bound = '{ ...@start, projectPolicy: { check: @checkProject, record: @recordProject, witness: @proof } }'
     entry.write_text(start + entry.read_text().replace("@drive(@start,", f"@drive({bound},"))
+    module = "project-request.mld"
+    (agent / module).write_text(Path(__file__).with_name(module).read_text())
     launch = agent / "session-request.mld"
-    binding = f'''const @paths = @workspaceOptions({json.dumps(str(root))}, @launch.workspace)
-const @keyForProject = {{ name: "firmhand", host: "firmhand", session: "fixture" }}
-const @binding = {{ ...@paths, workspaceRun: {{ ...@paths.workspaceRun, host_session: @keyForProject }} }}'''
-    launch.write_text(launch.read_text().replace(
-        "const @binding = @workspaceOptions(@launch.workspace, @launch.workspace)", binding))
+    paths = f'{binary}, {json.dumps(str(root))}'
+    prepare = f'const @owner = @prepareProject({paths}, @launch, @key, @info, @meta, @restored)'
+    code = launch.read_text().replace('if @restored.project [ bail "This session requires a governed project owner" ]',
+                                      prepare)
+    code = code.replace('meta: @meta, plan:', 'meta: @owner.meta, projectRecord: @owner.record, plan:')
+    code = code.replace('@workspaceOptions(@launch.workspace, @launch.workspace)', '@owner.options')
+    launch.write_text('import { @prepareProject } from "./project-request.mld"\n' + code)
 
 
 @pytest.fixture(params=["terminal", "fray"])
@@ -605,7 +622,7 @@ def test_missing_project_record(governed, monkeypatch, fault):
             monkeypatch.setattr(GovernedProject, "record", stale)
     else:
         owner = driver.AGENT_DIR / "project-owner.mld"
-        target = "!@saved.event" if fault == "record" else "checked: @runs()"
+        target = "!@saved.event" if fault == "record" else "checked: @runs(@key)"
         change = "true" if fault == "record" else 'checked: ["missing:1"]'
         owner.write_text(owner.read_text().replace(target, change))
     governed('append "one" to "start"', 'append "two" to "next"', fail=True)

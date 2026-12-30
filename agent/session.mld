@@ -57,7 +57,8 @@ exe @openSession(start, input, save, read, image) = [
     ...@meta, transcript_edits: (@meta.transcript_edits ?? 0) + (@edit.changed ? 1 : 0),
     draft_prefix: @edited ? @old.length : null, draft_turn: @prior.turn
   }
-  @persist(@save, { ...@files, items: @items, records: @first.records, meta: @opened })
+  let @records = !@saved && @input.projectRecord ? [@input.projectRecord, ...@first.records] : @first.records
+  @persist(@save, { ...@files, items: @items, records: @records, meta: @opened })
   let @balance = { cost_usd: @meta.cost_usd, cost_known: @meta.cost_known, model_latency_s: @meta.model_latency_s }
   let @prompt = { ...@start.host.prompt, path: `${@input.directory}/transcript.json` }
   let @previous = {
@@ -110,7 +111,9 @@ exe @endBatch(start, batch, items, results, meta, prior, hidden, next) = [
   let @status = @done ? "done" : "running"
   let @end = { ...@meta, status: @status, finish_summary: @done ? @batch.entry.text : null,
                transcript_edits: @meta.transcript_edits + (@edit.changed ? 1 : 0) }
-  @persist(@start.save, { records: @records, items: @context, meta: @end })
+  let @evidence = @start.projectPolicy && @batch.calls.length ? @start.projectPolicy.witness() : null
+  let @written = @evidence ? [...@records.slice(0, -1), @evidence, @records.at(-1)] : @records
+  @persist(@start.save, { records: @written, items: @context, meta: @end })
   let @saved = { items: @context, meta: @end, rollback: @rollback }
   if @next == null [ => @saved ]
   let @user = @message(@next)
