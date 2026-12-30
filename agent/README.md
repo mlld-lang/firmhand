@@ -393,7 +393,11 @@ records the session under `.llm/tapes/history/` in the session directory, never 
 user message, accepted assistant items, calls and results, and a `firmhand.context` checkpoint with usage and notes
 for each completed turn. The assistant and its first checkpoint are written atomically.
 Before tool execution, `firmhand.batch` saves the turn, ordered call IDs, account
-fingerprint and usage. An edit adds a replacement checkpoint instead of rewriting prior events. For an image attachment,
+fingerprint and usage. Each non-skipped slot saves a private `firmhand.attempt` event alongside its `tool_call`
+with a fresh ID, session, turn, slot number and provider call ID. This is intent, not evidence of a start or effect.
+The result and its matching `firmhand.receipt` are written together. Both hosts require the matching acknowledgement
+before advancing. A lost reply stops the batch without retry, even if the write succeeded. Neither event is a
+provider message. An edit adds a replacement checkpoint instead of rewriting prior events. For an image attachment,
 `firmhand.images` records the snapshot references atomically with the user message. The bytes stay in the session
 image directory, not in the tape or journal. Refused output is not recorded. Tool results marked secret are withheld
 from the tape, transcript, terminal and subsequent requests.
@@ -552,7 +556,7 @@ Switching models on the same account or refreshing a subscription token needs no
 `hosted-agent.mld` runs the same request, open, dispatch and commit sequence for every hosted client.
 `HostedBatch` checks that the opening contains unique ordered call IDs. Slot zero checks steering; each
 one-based `workspace` call requires a matching `save_result` before the next script. Both acknowledgements
-identify the turn, slot and call. An accepted reply (including an empty one) ends with `turn_facts` and
+identify the turn, slot, call and any attempt. An accepted reply (including an empty one) ends with `turn_facts` and
 `commit`. Refusals save usage only at opening. A retry carries the current request budget, never the
 previous turn’s action. Only the console can ask for a real follow-up.
 

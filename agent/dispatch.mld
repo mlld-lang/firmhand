@@ -34,7 +34,7 @@ exe @runTool(direct, request, hidden, services, cache) = [
   => { facts: @jobs[2].value, cache: @result.cache ?? @disabled, charge: @result.charge }
 ]
 
-exe @dispatch(turn, calls, timeout, services, direct, warming = null) = [
+exe @dispatch(turn, calls, cfg, services, direct, warming = null) = [
   let @initial = { items: [], cache: @warming, withheld: @direct.withheld ?? [] }
   >> Plain file invocation validates scripts but has neither a workspace harness nor a host runner.
   if !@calls.length || (@direct == null && @services == null) [ => @initial ]
@@ -52,11 +52,16 @@ exe @dispatch(turn, calls, timeout, services, direct, warming = null) = [
       @gate.redirected => "redirected"
       * => null
     ]
-    let @action = @skip != null ? { skip: @skip } : @prepareTool(@call, @timeout)
+    let @action = @skip != null ? { skip: @skip } : @prepareTool(@call, @cfg.timeout)
     let @intent = { turn: @turn, number: @index + 1, call_id: @call.call_id, ...@action }
     let @records = @skip == null ? @callRecord(@intent) : []
     let @display = @direct ? null : @scriptEvent(@call.call_id, @action.args, false, true)
-    let @request = { ...@intent, records: @records, "display"?: @display }
+    >> An attempt is private to this dispatch, even when a provider reuses an ID on a later turn.
+    let @attempt = @skip != null ? null : {
+      id: @uuid(), session: @cfg.session, turn: @turn, number: @index + 1, call_id: @call.call_id
+    }
+    let @binding = @attempt ? { kind: "event", type: "firmhand.attempt", data: @attempt } : null
+    let @request = { ...@intent, records: @records, "binding"?: @binding, "display"?: @display }
     let @hidden = @previous.withheld.includes(@call.call_id)
     let @observed = @runTool(@direct, @request, @hidden, @services, @previous.cache)
     let @facts = @observed.facts
@@ -64,15 +69,21 @@ exe @dispatch(turn, calls, timeout, services, direct, warming = null) = [
     if !@direct && (!@sameSlot || @facts.call_id != @call.call_id || !@facts.withheld.isBoolean()) [
       bail "Unexpected workspace result"
     ]
-    let @plan = @toolOutcome(@call.call_id, @skip, @action, @facts)
+    if !@direct && @facts.attempt != @attempt [ bail "Unexpected workspace attempt" ]
+    let @outcome = @toolOutcome(@call.call_id, @skip, @action, @facts)
+    let @receipt = @attempt ? { kind: "event", type: "firmhand.receipt", data: @attempt } : null
+    let @plan = { ...@outcome, "binding"?: @receipt }
     >> Persist before checking steering or dispatching another script. A lost acknowledgement is never retried.
     let @slot = { turn: @turn, number: @index + 1, "refresh"?: @observed.charge }
     if @direct [
       let @entries = @observed.charge.entries ?? []
-      @persist(@direct.save, { records: @plan.records, journal: @entries.map({ ...@item, turn: @turn }) })
+      let @journal = @entries.map({ ...@item, turn: @turn })
+      @persist(@direct.save, { records: @plan.records, journal: @journal }, @receipt)
     ]
     let @next = @direct ? @slot : @services.save_result({ ...@slot, plan: @plan })
-    if !@direct && @next.saved != @call.call_id => bail "Unexpected workspace save"
+    if !@direct && (@next.saved != @call.call_id || @next.attempt != @attempt) [
+      bail "Unexpected workspace save"
+    ]
     let @protect = @direct && @facts.withheld && !@hidden
     let @ids = @protect ? [...@previous.withheld, @call.call_id] : @previous.withheld
     continue { receipt: @next, cache: @observed.cache,

@@ -1,7 +1,7 @@
 import { @persist } from "./session.mld"
 
 exe @executeCall(direct, action, hidden) = [
-  @persist(@direct.save, { records: @action.records })
+  @persist(@direct.save, { records: @action.records }, @action.binding)
   if @action.error [ => { status: "error", withheld: @hidden } ]
   let @harness = @direct.harness
   let @args = { source: @action.args.source, timeout_s: @action.timeout, description: @action.args.description ?? "" }

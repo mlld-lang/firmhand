@@ -70,6 +70,7 @@ class History:
         self.live = mlldlive.LiveMlld([binary, "serve", "live", "--stdio"], str(directory),
                                       {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"]}, os.devnull)
         self.tape = None
+        self.last_seq = 0
         self.withheld = set()
         self.on_wait = None
 
@@ -120,7 +121,15 @@ class History:
         self.record(records)
 
     def record(self, records):
-        self.request("tape:record", tape=self.tape, records=records)
+        reply = self.request("tape:record", tape=self.tape, records=records)
+        events = reply.get("events") if isinstance(reply, dict) else None
+        if not isinstance(events, list) or len(events) != len(records):
+            raise HistoryError("Incomplete tape:record acknowledgement")
+        for event in events:
+            if (not isinstance(event, dict) or type(event.get("seq")) is not int or event["seq"] <= self.last_seq
+                    or not isinstance(event.get("event"), str) or not event["event"]):
+                raise HistoryError("Invalid tape:record acknowledgement")
+            self.last_seq = event["seq"]
 
     def call(self, call):
         records = call["records"]
@@ -128,6 +137,13 @@ class History:
                 or records[0].get("kind") != "tool_call" or records[0].get("toolUseId") != call["call_id"]
                 or records[0].get("tool") != "harness:firmhand/mlld" or records[0].get("args") != call.get("args", {})):
             raise HistoryError("Invalid tool intent")
+        self.record_tool(call)
+
+    def record_tool(self, packet):
+        records = packet["records"]
+        if binding := packet.get("binding"):
+            # A single tape batch commits the private correlation event with the conversation record.
+            records = [*records, binding]
         self.record(records)
 
     def tool_output(self, key, text, limit, path, rc, duration, timeout, security):
@@ -173,7 +189,7 @@ class History:
                 raise HistoryError("Invalid protected tool outcome")
         elif mlldlive._secret(record) or record.get("error" if plan["failed"] else "value") != item["output"]:
             raise HistoryError("Inconsistent tool outcome")
-        self.record(plan["records"])
+        self.record_tool(plan)
         return item, event
 
     def redact(self, items):

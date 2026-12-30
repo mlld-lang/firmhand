@@ -42,10 +42,39 @@ def tool_events(events):
     return [e for e in events if e["type"] in ("tool_call", "tool_result", "tool_failed")]
 
 
+def attempt_trace(session, tape):
+    kinds = {"firmhand.batch", "tool_call", "firmhand.attempt", "tool_result", "tool_failed", "firmhand.receipt"}
+    trace = [e for e in tape if e["type"] in kinds]
+    attempts, receipts = [], []
+    session_id = fakes.meta(session)["session_id"]
+    for index, event in enumerate(trace):
+        if event["type"] == "firmhand.batch":
+            batch = event["payload"]["data"]
+            slot = 0
+        elif event["type"] == "firmhand.attempt":
+            slot += 1
+            data = event["payload"]["data"]
+            key = batch["ids"][slot - 1]
+            assert data["id"] and data["id"] not in [a["id"] for a in attempts]
+            assert data == dict(id=data["id"], session=session_id, turn=batch["turn"], number=slot, call_id=key)
+            assert trace[index - 1]["type"] == "tool_call"
+            assert trace[index - 1]["payload"]["tool_use_id"] == key
+            assert attempts == receipts
+            attempts.append(data)
+        elif event["type"] == "firmhand.receipt":
+            assert trace[index - 1]["type"] in ("tool_result", "tool_failed")
+            assert trace[index - 1]["payload"]["tool_use_id"] == attempts[-1]["call_id"]
+            receipts.append(event["payload"]["data"])
+            assert attempts == receipts
+    return len(attempts), len(receipts)
+
+
 def check_control(session, provider_input):
     assert Path("ledger.txt").read_text() == "initial\nentry\n"
     assert Path("third.txt").read_text() == "started\n"
-    events = tool_events(history_events(session))
+    tape = history_events(session)
+    assert attempt_trace(session, tape) == (3, 3)
+    events = tool_events(tape)
     assert [(e["type"], e["payload"]["tool_use_id"]) for e in events] == [
         (kind, key) for key in IDS for kind in ("tool_call", "tool_result")
     ]
@@ -93,11 +122,14 @@ def fray(host_env, handoff, tmp_path):
     launcher = driver.AGENT_DIR / "direct.sh"
     config = tmp_path / ".firmhand/config.json"
 
-    def submit(task, resume=None):
+    def submit(task, resume=None, *, reject=None):
         command = ["/bin/sh", launcher, "--config", config, "--task", task]
         if resume:
             command.extend(["--resume", resume])
         result = subprocess.run(command, env=host_env, capture_output=True, text=True, timeout=45)
+        if reject:
+            assert result.returncode != 0 and reject in result.stderr, result.stderr
+            return
         assert result.returncode == 0, result.stderr
         reply = json.loads(result.stdout)
         assert reply["status"] == "done"
@@ -179,6 +211,7 @@ sys.exit(driver.main(["-p", sys.argv[4]]))
     first, = server.requests
     assert first["prompt_cache_key"] == fakes.meta(original)["session_id"]
     tape = history_events(original)
+    assert attempt_trace(original, tape) == (2, 1)
     events = tool_events(tape)
     assert [(e["type"], e["payload"]["tool_use_id"]) for e in events] == [
         ("tool_call", IDS[0]), ("tool_result", IDS[0]), ("tool_call", IDS[1]),
@@ -192,4 +225,66 @@ sys.exit(driver.main(["-p", sys.argv[4]]))
     assert server.requests[1]["prompt_cache_key"] != first["prompt_cache_key"]
     assert history_events(original) == tape
     assert Path("ledger.txt").read_bytes() == b"initial\nentry\n"
+    assert not Path("third.txt").exists()
+
+
+@pytest.mark.parametrize("host", ["terminal", "standalone"])
+def test_reused_call_and_source_get_new_attempts(handoff, fray, host):
+    server, sessions = handoff
+    server.script = [[BATCH[1]], [BATCH[1]], [fakes.say("Checked.")]]
+    if host == "terminal":
+        assert driver.main(["-p", TASK]) == 0
+    else:
+        fray(TASK)
+    session, = sessions.iterdir()
+    assert attempt_trace(session, history_events(session)) == (2, 2)
+    assert len(server.requests) == 3
+    assert Path("ledger.txt").read_bytes() == b"initial\nentry\nentry\n"
+
+
+@pytest.mark.parametrize("host", ["terminal", "standalone"])
+@pytest.mark.parametrize("boundary", ["intent", "receipt"])
+def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeypatch):
+    server, sessions = handoff
+    intent = boundary == "intent"
+    if host == "terminal" and intent:
+        # The workspace callback returns after execution. Lose the owner's write reply before it can start.
+        request = driver.History.request
+
+        def missing(self, method, **params):
+            reply = request(self, method, **params)
+            if method == "tape:record":
+                last = params["records"][-1]
+                if last.get("type") == "firmhand.attempt" and last["data"]["number"] == 2:
+                    return None
+            return reply
+
+        monkeypatch.setattr(driver.History, "request", missing)
+        assert driver.main(["-p", TASK]) == 1
+    elif host == "terminal":
+        request = driver.mlldlive.LiveMlld.request
+
+        def corrupt(self, method, **params):
+            value = params.get("value")
+            if method == "host:result" and isinstance(value, dict) and value.get("saved") == IDS[1]:
+                params["value"] = dict(value, attempt=dict(value["attempt"], id="stale"))
+            return request(self, method, **params)
+
+        monkeypatch.setattr(driver.mlldlive.LiveMlld, "request", corrupt)
+        assert driver.main(["-p", TASK]) == 1
+    else:
+        store = driver.AGENT_DIR / "session-store.mld"
+        kind = "firmhand.attempt" if intent else "firmhand.receipt"
+        fault = f'@last.type == "{kind}" && @last.data.number == 2'
+        original = store.read_text()
+        changed = original.replace("@bound ? @last : true", f'{fault} ? true : (@bound ? @last : true)')
+        assert changed != original
+        store.write_text(changed)
+        fray(TASK, reject="Could not save standalone session")
+    session, = sessions.iterdir()
+    assert len(server.requests) == 1
+    tape = history_events(session)
+    assert attempt_trace(session, tape) == (2, 1 if intent else 2)
+    assert not any(event["type"] == "firmhand.context" for event in tape)
+    assert Path("ledger.txt").read_bytes() == (b"initial\n" if intent else b"initial\nentry\n")
     assert not Path("third.txt").exists()

@@ -639,7 +639,7 @@ class Driver(WorkspaceTools):
         if self.auxiliary is not None:
             payload["text"] = self.auxiliary
         check_timeout(None, None)
-        callbacks = HostedBatch(service, Stop)
+        callbacks = HostedBatch(service, Stop, self.host.meta["session_id"])
         exchange = Exchange(live, HOSTED, callbacks, check_timeout, Stop)
         try:
             with stack:

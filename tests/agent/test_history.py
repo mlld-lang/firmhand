@@ -454,7 +454,7 @@ def test_reused_protected_id_never_sends_text_to_outcome_planner(launch, tmp_pat
             if method == "tape:record":
                 record, = params["records"]
                 assert ".secret" in record["labels"] and "value" not in record and "error" not in record
-                return
+                return {"events": [{"event": "saved", "seq": history.last_seq + 1}]}
             return request(method, **params)
 
         monkeypatch.setattr(history, "request", check)
