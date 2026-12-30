@@ -2,7 +2,8 @@
 
 **Design target, not the current API.** See the [agent guide](../agent/README.md) for what runs today and
 [plugin architecture](plugins.md) for how extensions participate. The [roadmap](native-application-roadmap.md)
-links the six phases to their milestones and acceptance criteria.
+covers both designs. Prove handoff without plugins, then test the event interface with a synthetic callback
+before implementing personal configuration or runtime guards.
 
 A second host should be able to run and resume a project-aware session without importing the Firmhand Python
 application or reimplementing the agent. The first test pairs the terminal host with a minimal Fray host.
@@ -184,6 +185,6 @@ account refused before any request, and a conflicting writer. Repeat in both dir
 - Decide where to wrap [workspace.mld](../agent/workspace.mld), how a host binds continuations and how it records
   attempts across crashes. Compare traces before publishing the interface or retiring either working path.
 
-Callable composition, folding and nested activity follow the first handoff test. A full UI API, a TUI rewrite
-and removing all Python code are not prerequisites. See the
+Use the same [lifecycle hooks](plugins.md#application-lifecycle-hooks) in interactive and callable instances.
+A full UI API, a TUI rewrite and removing all Python code are not prerequisites for handoff. See the
 [two-host proposal](https://opgate.io/gh/mlld-lang/mlld/firmhand/native-firmhand) for the original experiment.
