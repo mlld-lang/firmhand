@@ -31,6 +31,11 @@ Core and browser are disjoint test sets. The default `pytest -q` still runs thei
 tests automatically, turn errors into warnings, or accept a missing browser. JUnit results and the 20 slowest test
 phases are recorded; a test stalled for two minutes dumps thread stacks. Core jobs have a 60-minute budget and
 stream test progress and diagnostics with a shard prefix, even if a worker never produces its JUnit report.
+
+Each Linux Python version runs on three standard runners. Each runner executes three of nine shards, not a copy
+of the whole suite. macOS keeps one runner per version with three shards to limit queue pressure. Every runner
+must pass. A job's group number distinguishes its artifacts; the logs and JUnit filenames use global shard numbers.
+
 Browser failures also retain screenshots and bounded diagnostic state. Artifact names include the platform and shard
 so that results cannot overwrite one another.
 
@@ -74,7 +79,9 @@ test enforces this dependency so reusing a fixture cannot silently send browser 
 An explicit `browser` marker is also supported. Sharding hashes the full pytest node ID with SHA-256, not Python's
 randomized `hash()`. Collection tests verify that the two suites cover every test exactly once, imported browser
 fixtures stay in the browser suite, and shards cover that suite without overlap. Run the same shard number/count to
-reproduce a CI failure; no parallel-test plugin is needed.
+reproduce a CI failure; no parallel-test plugin is needed. For example, `--suite=core --shard=5/9` runs one
+Linux shard. Add `--group 2 3` before the `--` in the parallel command to reproduce the second runner (shards
+4–6 of 9). Without `--group` the local command runs the entire core suite.
 
 ## Minimum mlld cache
 

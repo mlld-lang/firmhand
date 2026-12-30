@@ -32,12 +32,15 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_and_install():
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     assert "platforms: ${{ steps.scope.outputs.platforms }}" in job(source, "scope")
-    for name in ("mlld", "core", "browser"):
+    for name in ("mlld", "browser"):
         section = job(source, name)
         assert "os: ${{ fromJSON(needs.scope.outputs.platforms) }}" in section
         assert "runs-on: ${{ matrix.os }}" in section
 
     tests = job(source, "core")
+    assert "core: ${{ steps.scope.outputs.core }}" in job(source, "scope")
+    assert "target: ${{ fromJSON(needs.scope.outputs.core) }}" in tests
+    assert "runs-on: ${{ matrix.target.os }}" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -v --suite=core" in tests
     quality = job(source, "quality")
@@ -88,12 +91,13 @@ def test_core_and_browser_use_the_same_pinned_minimum_mlld():
         assert revision[:10] in (ROOT / doc).read_text()
     assert "cargo build --locked --release -p mlld-cli" in build
     assert "actions/upload-artifact@" in build
+    assert "name: mlld-${{ matrix.os }}" in build
     for name in ("core", "browser"):
         section = job(source, name)
         assert "actions/download-artifact@" in section
         assert section.index("$GITHUB_PATH") < section.index(f"--suite={name}")
-        for part in (build, section):
-            assert "name: mlld-${{ matrix.os }}" in part
+        target = 'matrix.target.os' if name == 'core' else 'matrix.os'
+        assert 'name: mlld-${{ ' + target + ' }}' in section
 
 
 def test_mlld_cache_only_shares_the_pinned_executable_and_never_checks_out_on_a_pr():
