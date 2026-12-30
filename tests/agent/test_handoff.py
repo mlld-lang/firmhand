@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -108,6 +109,41 @@ def terminal_control(handoff):
 
 def test_terminal_control(handoff):
     terminal_control(handoff)
+
+
+@pytest.fixture
+def host_clock(monkeypatch):
+    # Advance just the host clock. Real scripts, transport and storage keep their own deadlines.
+    clock = Mock(wraps=driver.time)
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(driver, "time", clock)
+    return clock.monotonic
+
+
+def test_long_batch_keeps_receipts(handoff, host_clock, monkeypatch):
+    tool = driver.Driver.tool_mlld
+
+    def timed_tool(self, args, number):
+        result = tool(self, args, number)
+        host_clock.return_value += 1900
+        return result
+
+    monkeypatch.setattr(driver.Driver, "tool_mlld", timed_tool)
+    terminal_control(handoff)
+    assert host_clock.return_value == 5700
+
+
+def test_model_deadline_restarts_after_tools(handoff, host_clock, capsys):
+    server, _ = handoff
+
+    def stalled(_):
+        host_clock.return_value += 3601
+        return [fakes.say("Too late.")]
+
+    server.script = [[BATCH[0]], stalled]
+    assert driver.main(["-p", TASK]) != 0
+    assert "Timed out waiting for the model." in capsys.readouterr().err
+    assert len(server.requests) == 2
 
 
 @pytest.fixture
