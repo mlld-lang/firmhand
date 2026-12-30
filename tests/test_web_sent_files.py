@@ -15,7 +15,7 @@ PREFIX, NAME = attach.PREFIX, attach.NAME
 
 def sent(page, text="我测试一下", name=NAME):
     page.eval(f"setInput({json.dumps(text)}); grow()")
-    attach.drop(page, name)
+    attach.restore_reference(page, name)
     page.eval("send()")
     page.wait_for("document.body.textContent.includes('Read the file reference.') && !view.state.busy")
 
