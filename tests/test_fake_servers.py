@@ -1,4 +1,4 @@
-"""Fake model services should clean up promptly without weakening their HTTP or shutdown contracts."""
+"""Test servers should clean up promptly without weakening their HTTP or shutdown contracts."""
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
@@ -8,15 +8,17 @@ import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text
 from fakes import FakeAuth, FakeResponses, SERVER_POLL_INTERVAL, say
+from test_server import Client
 
 
 @pytest.mark.parametrize('factory', [
     pytest.param(lambda: FakeResponses([[say('fixture reply')]]), id='responses'),
+    pytest.param(Client, id='web'),
     pytest.param(FakeAuth, id='auth'),
     pytest.param(lambda: FakeAnthropic([[text('fixture reply')]]), id='anthropic'),
     pytest.param(lambda: FakeChat([{'content': 'fixture reply'}]), id='chat'),
 ])
-def test_fake_server_responds_then_releases_its_socket_and_thread(monkeypatch, factory):
+def test_fake_server_responds_then_releases_its_socket_and_thread(monkeypatch, factory, tmp_path):
     polls, threads = [], []
     original = ThreadingHTTPServer.serve_forever
 
@@ -26,10 +28,12 @@ def test_fake_server_responds_then_releases_its_socket_and_thread(monkeypatch, f
         original(httpd, poll_interval=poll_interval)
 
     monkeypatch.setattr(ThreadingHTTPServer, 'serve_forever', serve)
-    server = factory()
+    server = factory(tmp_path) if factory is Client else factory()
     connection = HTTPConnection(*server.httpd.server_address, timeout=5)
     try:
-        if isinstance(server, FakeAuth):
+        if isinstance(server, Client):
+            connection.request('GET', '/')
+        elif isinstance(server, FakeAuth):
             connection.request('GET', '/.well-known/openid-configuration')
         else:
             connection.request('POST', '/', json.dumps({'model': 'fake', 'input': [], 'messages': []}),

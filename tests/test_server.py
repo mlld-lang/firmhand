@@ -14,7 +14,7 @@ import urllib.request
 import pytest
 
 from fake_providers import FakeChat
-from fakes import FakeResponses, call, say, shell_script
+from fakes import FakeResponses, SERVER_POLL_INTERVAL, call, say, shell_script
 from repl_driver import wait_until
 from firmhand import server, session
 
@@ -24,7 +24,8 @@ class Client:
         tmp_path.mkdir(exist_ok=True)
         self.httpd, self.hub = server.make_server(tmp_path)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                         daemon=True).start()
 
     def request(self, path, body=None, headers=None, token=True):
         send = {"Authorization": f"Bearer {self.hub.token}"} if token else {}
