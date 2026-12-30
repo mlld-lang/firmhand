@@ -1,5 +1,5 @@
 import { @check, @record } from @firmhand/project
 import { @govern } from "./governed.mld"
 
-const @owner = { check: @check, record: @record }
+const @owner = { check: @check, record: @record, view: @input.sdk.view }
 => @govern(@input.sdk.args, @input.sdk.timeout, @owner)

@@ -199,9 +199,7 @@ def test_fray_control_and_exact_resume(handoff, fray, agent_mlld):
     first, following = server.requests[2:]
     calls, payloads = check_control(sessions / original, following["input"])
     assert calls == reference_calls
-    assert payloads[:2] == reference_outputs[:2]
-    # Standalone can emit a blank separator when displaying a multi-line file.
-    assert payloads[2] in (reference_outputs[2], "initial\n\nentry")
+    assert payloads == reference_outputs
 
     newer_decoy(fray, sessions / original, agent_mlld)
     assert fray("Continue.", resume=original) == original
@@ -282,7 +280,8 @@ def test_reused_call_and_source_get_new_attempts(handoff, fray, host):
 
 @pytest.mark.parametrize("host", ["terminal", "standalone"])
 @pytest.mark.parametrize("boundary", ["intent", "receipt"])
-def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeypatch):
+def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeypatch, tmp_path):
+    prepared = observe_prepared(tmp_path)
     server, sessions = handoff
     intent = boundary == "intent"
     if host == "terminal" and intent:
@@ -323,6 +322,10 @@ def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeyp
     assert len(server.requests) == 1
     tape = history_events(session)
     assert attempt_trace(session, tape) == (2, 1 if intent else 2)
+    last = [e["payload"] for e in tape if e["type"] == "tool_result"][-1]
+    item = json.loads(prepared.read_text())
+    assert item["call_id"] == last["tool_use_id"] and item["output"] == last["raw_value"]["data"]
+    assert not any(row.get("type") == "function_call_output" for row in server.requests[0]["input"])
     assert not any(event["type"] == "firmhand.context" for event in tape)
     assert Path("ledger.txt").read_bytes() == (b"initial\n" if intent else b"initial\nentry\n")
     assert not Path("third.txt").exists()
@@ -359,9 +362,14 @@ def governed(request, handoff, fray, monkeypatch, host_env):
         bind_fray_project(Path.cwd())
         host_env["MLLD_BOX"] = "off"
 
-    def run(*scripts, fail=False):
+    def run(*scripts, fail=False, view="redacted", timeout=20):
+        if request.param == "terminal":
+            monkeypatch.setattr(workspace.GovernedProject, "view", view)
+        else:
+            entry = driver.AGENT_DIR / "workspace.mld"
+            entry.write_text(entry.read_text().replace("projectPolicy: {", f'projectPolicy: {{ view: "{view}",'))
         server, sessions = handoff
-        calls = [fakes.call("mlld", i, source=source) for i, source in enumerate(scripts, 1)]
+        calls = [fakes.call("mlld", i, source=source, timeout_s=timeout) for i, source in enumerate(scripts, 1)]
         server.script = [calls, [fakes.say("Checked.")]]
         if request.param == "terminal":
             assert driver.main(["-p", TASK]) == int(fail)
@@ -496,3 +504,90 @@ sys.exit(driver.main(["-p", sys.argv[3]]))
         assert 'Interrupted by the user' in str(tape)
     assert len(server.requests) == 1 and ledger.read_bytes() == b"initial\nentry\n"
     assert not Path("third.txt").exists()
+
+
+def observe_prepared(tmp_path):
+    # Observe the projection before either owner's persistence code, not a reconstruction from the request.
+    prepared = tmp_path / "prepared.json"
+    dispatch = driver.AGENT_DIR / "dispatch.mld"
+    anchor = "    let @receipt = @attempt"
+    observe = f'    output @outcome.item to {json.dumps(str(prepared))}\n'
+    dispatch.write_text(dispatch.read_text().replace(anchor, observe + anchor))
+    return prepared
+
+
+@pytest.mark.parametrize("view", ["effects", "redacted"])
+def test_ordered_result(governed, handoff, tmp_path, view):
+    Path("mlld-config.json").write_text("{}")
+    prepared = observe_prepared(tmp_path)
+    Path("report").write_text("line 1\nline 2\n")
+    script = '''append "one" to "counter"
+show <report>
+const .untrusted @note = "notice"
+log @note
+show "middle"
+output @note to stderr
+show "last"
+bail @note'''
+    output, = governed(script, view=view)
+    end = "notice" if view == "redacted" else "mlld: RUNTIME_ERROR"
+    assert output.startswith(f"line 1\nline 2\nnotice\nmiddle\nnotice\nlast\n{end}\n[exit 1,")
+    assert ".src:file" in output and ".untrusted" in output
+    assert Path("counter").read_text() == "one\n"
+    compare_projection(handoff, prepared, "tool_failed")
+
+
+def compare_projection(handoff, prepared, kind):
+    server, sessions = handoff
+    item = json.loads(prepared.read_text())
+    session, = sessions.iterdir()
+    saved, = [e["payload"] for e in history_events(session) if e["type"] == kind]
+    assert saved["tool_use_id"] == item["call_id"]
+    stored = saved["error"] if kind == "tool_failed" else saved["raw_value"]["data"]
+    assert stored == item["output"]
+    sent, = [row for row in server.requests[1]["input"] if row.get("type") == "function_call_output"]
+    assert sent == item
+
+
+def test_mixed_result(governed, handoff, tmp_path):
+    Path("mlld-config.json").write_text("{}")
+    prepared = observe_prepared(tmp_path)
+    Path("private").write_text("hidden fixture")
+    output, = governed('''append "one" to "counter"
+show "before"
+const .secret:private @v = <private>
+show @v
+log @v
+show "after"''')
+    assert output.startswith("before\nafter\n[exit 0,") and ", untrusted]" in output
+    assert not any(word in output for word in ("hidden", "private", ".secret", "REDACTED", ".src:file"))
+    assert Path("counter").read_text() == "one\n"
+    compare_projection(handoff, prepared, "tool_result")
+
+
+def test_withheld_result(governed, handoff):
+    Path("mlld-config.json").write_text("{}")
+    output, = governed('''append "one" to "counter"
+show "before"
+const .secret @decision = true
+if @decision [ show "hidden branch" ]''')
+    assert output == "[withheld: secret]"
+    assert Path("counter").read_text() == "one\n"
+    session, = handoff[1].iterdir()
+    tape = history_events(session)
+    assert not any(e["type"] == "tool_failed" for e in tape)
+    saved, = [e["payload"] for e in tape if e["type"] == "tool_result"]
+    assert saved["result_withheld"] == "secret" and saved["raw_value"]["data"] == output
+
+
+def test_timeout_result(governed, handoff, tmp_path):
+    Path("mlld-config.json").write_text("{}")
+    prepared = observe_prepared(tmp_path)
+    output, = governed('''append "one" to "counter"
+show "before"
+const @pace = "4s"
+const @wait = for parallel(2, @pace) @i in [1, 2] => @i
+append "late" to "counter"''', view="effects", timeout=1)
+    assert output == "before\n[killed after 1s timeout]"
+    assert Path("counter").read_text() == "one\n"
+    compare_projection(handoff, prepared, "tool_failed")

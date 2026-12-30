@@ -127,6 +127,8 @@ class Project(mlldlive.HostSession):
 class GovernedProject(Project):
     """Private binding for the two-host gate. Do not replace the production runner before parity."""
 
+    view = "redacted"
+
     def check(self, host, key, args):
         with self.opened(host.meta.get("mlld_parent_session")):
             host.meta.update(mlld_session=self.key["session"], mlld_store=False)
@@ -143,7 +145,9 @@ class GovernedProject(Project):
         if not self.checked.items() <= {row["runId"]: row["events"] for row in files}.items():
             raise ValueError("Project history changed during execution")
         with self.opened():
-            fields = {"value": {"outcome": "recorded"}} if status == "ok" else {"outcome": "failed", "error": status}
+            fields = {"outcome": "failed", "error": status}
+            if status in ("ok", "withheld"):
+                fields = {"value": {"outcome": "recorded" if status == "ok" else "withheld"}}
             saved = self._result(self.live.request("tape:record", tape=self.tape, kind="tool_result", tool=self.TOOL,
                                                    toolUseId=key, labels=[], **fields))
             if not saved.get("event"):
@@ -172,7 +176,7 @@ class GovernedProject(Project):
                 return dict(id=key, verdict=verdict)
             if name == "record" and current and key == current and status is None:
                 status = packet["status"]
-                if status not in ("ok", "timeout", "error"):
+                if status not in ("ok", "timeout", "error", "withheld"):
                     raise ValueError("Invalid workspace status")
                 project.record(key, status)
                 return dict(id=key, saved=True)
@@ -188,7 +192,8 @@ class GovernedProject(Project):
         # Never load the governor or its imports from the workspace or the credentialed provider interpreter.
         with contextlib.closing(mlldlive.LiveMlld(live.argv, str(agent_project()), live.env, os.devnull)) as owner:
             rpc = Exchange(owner, WORKSPACE, service, poll, RuntimeError)
-            frame = rpc.execute(dict(args=args, timeout=timeout), workspace=options, timeout=timeout + 60)
+            payload = dict(args=args, timeout=timeout, view=cls.view)
+            frame = rpc.execute(payload, workspace=options, timeout=timeout + 60)
         result = json.loads(frame["result"]["output"])
         if not status or result["status"] != status:
             raise ValueError("Missing verified project outcome")

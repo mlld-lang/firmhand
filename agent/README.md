@@ -663,6 +663,16 @@ output or the parent’s restrictions. Missing history or a missing receipt stop
 ([mlld#749](https://github.com/mlld-lang/mlld/issues/749)). Production retains its existing hosted checks;
 `direct.sh` still refuses any project, including one found in an ancestor.
 
+The owner selects one view before launch. Standalone uses ordered effects, including output committed before
+failure or timeout. Concatenate the entries once, not the success document, which may add blank lines. Effects
+have aggregate restrictions. A failure can add a code, never an unclassified error message. The private project
+route defaults to the runtime’s redacted view, which can also return a permitted `bail` diagnostic. Only released
+entries contribute to a partial result. Their restrictions stay on the conversation record without printing
+internal labels or a marker per protected entry. A withheld view hides even success or failure; non-bail errors
+and timeouts may look identical in this mode. Use effects when the owner needs explicit timeout reporting,
+never a second launch. The parent’s `.untrusted` restriction is independent of the project’s next verdict.
+A prepared result or tape receipt alone is not evidence that a provider received those bytes.
+
 Both launchers use `discovery.mld` to select sources, build the environment, parse skill metadata and limit
 excerpts. The host supplies OS facts and bounded file reads. Standalone reads trust from
 `$FIRMHAND_HOME/config.json` (default `~/.firmhand/config.json`),

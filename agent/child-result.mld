@@ -1,0 +1,44 @@
+>> Never combine the success document with effects. Each committed entry already owns its line endings.
+exe @protected(security) = [
+  => @security.secret || @security.labels.some(@item == ".secret" || @item.startsWith(".secret:"))
+]
+
+exe @projectChild(run, view) = [
+  let @security = @run.outputSecurity
+  if !@run.ok.isBoolean() || !@security.labels.isArray() [ bail "Missing workspace outcome" ]
+  if @view == "effects" [
+    if !@run.effects.isArray() [ bail "Missing workspace effects" ]
+    let @status = match [
+      @run.ok => "ok"
+      @run.error.code == "TIMEOUT" => "timeout"
+      * => "error"
+    ]
+    >> Effects are one protection unit. Raw error messages need not have the same restrictions.
+    if @protected(@security) [ => { status: @status, security: @security, withheld: true } ]
+    let @body = @run.effects.map(@item.content).join("")
+    let @suffix = @status == "error" ? `mlld: ${@run.error.code}` : ""
+    => { status: @status, security: @security, text: `${@body}${@suffix}` }
+  ]
+  let @entries = @run.redacted
+  if !@entries.isArray() || !@entries.every(@item.redacted.isBoolean()) [ bail "Missing workspace projection" ]
+  >> A whole-view refusal deliberately hides even the outcome. Never infer failure from its fixed ok:false.
+  if @entries.some(@item.type == "withheld") [ => { status: "withheld", security: @security, withheld: true } ]
+  let @status = @run.ok ? "ok" : "error"
+  let @public = @entries.filter(!@item.redacted)
+  if @public.length == @entries.length && !@protected(@security) [
+    => { status: @status, security: @security, text: @public.map(@item.content).join("") }
+  ]
+  if !@public.length [
+    let @closed = { ...@security, secret: true }
+    => { status: "withheld", security: @closed, withheld: true }
+  ]
+  >> Use the runtime's released values, never a modified copy of the aggregate labels or a placeholder per secret.
+  let @marks = for @entry in @public => [...@entry.content.mx.labels, ...@entry.content.mx.taint]
+  let @all = [...@marks.flat(), ".untrusted"]
+  let @labels = @all.unique()
+  let @safe = { released: true, labels: @labels, untrusted: true, influenced: @labels.includes(".influenced") }
+  if @protected(@safe) [ => { status: "withheld", security: @security, withheld: true } ]
+  => { status: @status, security: @safe, text: @public.map(@item.content).join("") }
+]
+
+export { @projectChild }

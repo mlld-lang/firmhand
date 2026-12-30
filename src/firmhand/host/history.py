@@ -162,7 +162,7 @@ class History:
         if mlldlive._secret(security):
             self.withheld.add(key)
         hidden = key in self.withheld
-        marks = {k: security[k] for k in ("labels", "influenced", "untrusted") if k in security}
+        marks = {k: security[k] for k in ("labels", "influenced", "untrusted", "released") if k in security}
         return dict(call_id=key, status=status, output=None if hidden else output, security=marks, withheld=hidden)
 
     def result(self, key, plan):

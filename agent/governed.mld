@@ -1,3 +1,4 @@
+import { @projectChild } from "./child-result.mld"
 import { @script } from "./workspace-run.mld"
 
 >> Only the owner can bind a project capability. A provider ID is never a project tool-use ID.
@@ -11,36 +12,24 @@ exe @govern(args, timeout, project, harness = null) = [
       => { status: "denied", text: `mlld: project policy ${@reason}; the script was not run\n` }
     ]
   ]
-  let @call = { source: @args.source, timeout_s: @timeout, description: @args.description ?? "" }
+  let @view = @project == null ? "effects" : (@project.view ?? "redacted")
+  let @call = { source: @args.source, timeout_s: @timeout, description: @args.description ?? "", view: @view }
   let @reply = match [
     @harness != null => @harness.dispatch("mlld", @call, { toolUseId: @id })
-    * => { ok: true, value: @script(@call.source, @timeout, @call.description) }
+    * => { ok: true, value: @script(@call.source, @timeout, @call.description, @view) }
   ]
   if !@reply.ok [
     if @project != null [ bail "Project dispatch failed" ]
     let @error = @reply.denied ? "mlld: policy denied; the script was not run" : "mlld: tool dispatch failed"
     => { status: "error", error: @error }
   ]
-  let @run = @reply.value
-  if !@run.ok.isBoolean() || !@run.outputSecurity.labels.isArray() [ bail "Missing workspace outcome" ]
-  let @status = match [
-    @run.ok => "ok"
-    @run.error.code == "TIMEOUT" => "timeout"
-    * => "error"
-  ]
+  let @result = @projectChild(@reply.value, @view)
   if @project != null [
     >> The bound child records its classifications. Neither its parent restrictions nor its bytes are a project result.
-    let @saved = @project.record({ id: @id, status: @status, checked: @check.checked })
+    let @saved = @project.record({ id: @id, status: @result.status, checked: @check.checked })
     if @saved.id != @id || @saved.saved != true [ bail "Missing project receipt" ]
   ]
-  let @security = @run.outputSecurity
-  let @hidden = @security.secret || @security.labels.some(@item == ".secret" || @item.startsWith(".secret:"))
-  if @hidden [ => { status: @status, security: @security, withheld: true } ]
-  let @text = match [
-    @run.ok || @status == "timeout" => @run.output
-    * => `mlld: ${@run.error.code}`
-  ]
-  => { status: @status, security: @security, text: @text }
+  => @result
 ]
 
 export { @govern }
