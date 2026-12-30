@@ -137,10 +137,15 @@ def main():
         return 0
     if sys.argv[1:] == ['scope']:
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-        full = full_checks(os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'], os.environ['GITHUB_WORKFLOW'],
-                           event, changed_files)
+        event_name, workflow = os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_WORKFLOW']
+        full = full_checks(event_name, os.environ['GITHUB_REF'], workflow, event, changed_files)
+        # Core and browser wait for the entire interpreter matrix, including any queued macOS runner.
+        platforms = ['ubuntu-latest']
+        if event_name != 'pull_request' or workflow != 'CI':
+            platforms.append('macos-latest')
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write(f'full={str(full).lower()}\n')
+            output.write(f'platforms={json.dumps(platforms)}\n')
         print('Full checks required' if full else 'Documentation-only: quick checks are sufficient')
         return 0
     if sys.argv[1:] == ['result']:

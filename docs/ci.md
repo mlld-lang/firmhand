@@ -11,12 +11,19 @@ quick checks ──┴─► minimum mlld ──► core + browser ──┐
 
 ## What runs
 
+Pull requests (including stacked PRs) run on **Linux only**. Code pushes to `main`, manual runs and release
+workflows run on **Linux and macOS**. To check a macOS-sensitive change before merge, run
+`gh workflow run ci.yml --ref <branch>` on a branch in this repository. It needs cached binaries for both platforms.
+
+Change scope selects the same platforms for minimum mlld, core and browser. Both test jobs wait for the complete
+mlld matrix, so excluding macOS at this step also keeps Linux PR tests from waiting for a macOS runner.
+
 | Check | Coverage |
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
-| Minimum mlld | Restore or build `mlld-cli` at the pinned revision on Linux and macOS for the core and browser jobs |
-| Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
-| Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
+| Minimum mlld | Restore or build `mlld-cli` at the pinned revision on each selected platform |
+| Core | Non-browser tests (backend + Node contracts): Python 3.10/3.14, 3 parallel shards per runner |
+| Browser | Chrome-required journeys and UI interactions: three shards per platform, on Python 3.10 |
 | Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
