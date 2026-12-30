@@ -3,6 +3,8 @@
 **Design target, not installation instructions.** The [native application](native-application.md) manages plugins
 in mlld, not in each host. The model keeps one tool, `mlld`. Opgate is an acceptance case, not a special path.
 
+See the [shared roadmap](native-application-roadmap.md) for implementation order and acceptance criteria.
+
 ## Design principles
 
 A hook is the smallest useful customization: one function that responds to an event. A plugin packages related
