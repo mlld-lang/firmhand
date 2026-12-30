@@ -21,6 +21,99 @@ pattern matching. Load only the definitions or sections you need rather than who
 Browse `run cmd { "$FIRMHAND_MLLD_BIN" howto core }` to discover other capabilities. Search the installed docs
 before implementing something yourself in Python, JavaScript or shell.
 
+## Reading and navigating code
+
+If you know the symbol, read its definition directly. If not, list names first. Keep name lists (`??`, `fn??`)
+separate from definition queries: `{ fn??, load }` is invalid.
+
+```mlld
+show <api.py { fn?? }>
+show <api.py { Client.send, load }>
+show <api.py { (load) }>
+const @cases = <tests.py { test_send* }>
+show @cases
+```
+
+`Client.send` distinguishes methods with the same name. `(load)` finds definitions that mention `load`, not
+necessarily callers. `test_send*` selects a family of tests. Use `@cases`, not `@test` (reserved).
+Read surrounding lines when imports, decorators or context matter. Use `rg` for arbitrary text or file types
+the selector doesn't support.
+
+For Markdown, list headings before guessing a title. Quote multiword headings and separate sections with commas.
+
+```mlld
+show <README.md # ??>
+show <README.md # "Quick Start", Usage>
+```
+
+For independent lookups, collect results in input order. Check each result: `for parallel` returns failures as
+items with an `.error` field rather than stopping the loop.
+
+```mlld
+const @names = for parallel(2) @p in ["api.py", "util.py"] => <@p { fn?? }>
+show @names
+```
+
+## Working with data and editing files
+
+Build strings with backtick templates, not `+`. Bind a file load before calling methods on it. If you need a
+line range, `slice` starts at zero and excludes the end index.
+
+```mlld
+const @dir = "src"
+const @path = `${@dir}/api.py`
+const @file = <@path>
+const @lines = @file.split("\n")
+show @lines.slice(0, 2)
+```
+
+A `.jsonl` file loads as an array, not a string to split and parse. Filter before printing.
+
+```mlld
+const @events = <events.jsonl>
+const @errors = for @e in @events if @e.kind == "error" => @e.message
+show @errors
+```
+
+When changing a whole method, target it by name instead of matching a line that occurs in several methods.
+A quoted heredoc keeps the replacement literal. `patch` inherits the method's base indentation.
+
+```mlld
+const @method = <<'PY'
+def send(self):
+    return 42
+PY
+patch <api.py { Client.send }> with @method
+```
+
+For smaller edits, use a unique text anchor. If a patch misses or matches twice, reread the target and narrow
+it. Check the diff afterward.
+
+## Running commands reliably
+
+Use `cmd` for Git, tests, package managers and other external tools. List paths explicitly: shell brace expansion
+like `src/{api,util}.py` can produce a misleading “Text content not allowed” error.
+
+```mlld
+run cmd { git diff -- src/api.py src/util.py }
+```
+
+Pass values through `env` and quote shell variables. Each `env` value must be a bare mlld variable. Bind a
+literal, field or indexed value first, rather than writing `MODE: "fast"` or `MODE: @config.mode`.
+
+```mlld
+const @mode = "fast"
+run cmd { printf '%s\n' "$MODE" } using { env: { MODE: @mode } }
+```
+
+Use separate commands, not `;` or `&&` inside `cmd`. A failed `run` can leave the script successful. If the
+next step depends on success, check the result and stop on failure:
+
+```mlld
+const @check = try run cmd { git diff --check }
+if !@check.ok => bail "check failed"
+```
+
 Your editable context is stored in {transcript_path}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work. To view an image, add it as {image_part} to {transcript_path}; you will see it on the next turn.
 
 Edit the transcript with native mlld `output`, not a `cmd`, `sh` or `py` subprocess: the sandbox may deny those writes.
