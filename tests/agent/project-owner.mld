@@ -24,7 +24,11 @@ exe @record(packet) = [
   let @history = @runs()
   if !@packet.checked.every(@history.includes(@item)) [ bail "Project record failed: history changed" ]
   let @failed = { outcome: "failed", error: @packet.status }
-  let @fields = @packet.status == "ok" ? { value: { outcome: "recorded" } } : @failed
+  let @fields = match [
+    @packet.status == "ok" => { value: { outcome: "recorded" } }
+    @packet.status == "withheld" => { value: { outcome: "withheld" } }
+    * => @failed
+  ]
   let @request = { ...@key, tool: @tool, toolUseId: @packet.id, kind: "tool_result", labels: [], ...@fields }
   let @opened = @openTape(@bin, @key)
   let @saved = @saveResult(@bin, @request) | @parse.strict

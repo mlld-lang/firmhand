@@ -25,7 +25,9 @@ exe @result(text, last, chars, limit, path, exit, duration, timeout, security) =
   let @shown = @clip(@text, @last, @chars, @limit, @path)
   let @flags = for @flag in ["untrusted", "influenced", "secret"] if @security[@flag] => @flag
   let @marks = @flags.length ? `, ${@flags.join(" ")}` : ""
-  let @labels = @security.labels.length ? `, labels ${@security.labels.join(" ")}` : ""
+  >> Public portions keep their native labels on the tape. Do not print internal provenance on a partial view.
+  let @describe = @security.labels.length && !@security.released
+  let @labels = @describe ? `, labels ${@security.labels.join(" ")}` : ""
   let @tail = @timeout ? `[killed after ${@timeout}s timeout]` : `[exit ${@exit}, ${@duration}s${@marks}${@labels}]`
   >> Match Python str.strip(), including record separators but not the byte order mark.
   if !@shown.match(/[^\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/u) [ => @tail ]
@@ -35,7 +37,7 @@ exe @result(text, last, chars, limit, path, exit, duration, timeout, security) =
 >> The renderer, live loop and tape must agree even when the script never ran. A protected result arrives
 >> without its text; keep the marker in the conversation only, not as a value on the tape.
 exe @outcome(id, skip, error, status, output, security, withheld) = [
-  let @failed = @skip != null || @error != null || @status != "ok"
+  let @failed = @skip != null || @error != null || !["ok", "withheld"].includes(@status)
   let @text = match [
     @withheld => "[withheld: secret]"
     @skip != null => `Not started: the user ${@skip} this batch.`
