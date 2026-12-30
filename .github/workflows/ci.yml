@@ -105,8 +105,8 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' && github.workflow == 'CI' &&
           github.ref == 'refs/heads/main' && inputs.candidate_mlld && env.CAN_BUILD == 'true'
-        # Reviewed mlld #752 head for diagnostic influence; no floating PR ref.
-        run: echo 'MLLD_REV=18657be69b8ca285f751c7bea82a45edf685bd7b' >> "$GITHUB_ENV"
+        # Reviewed mlld main through #758, including #752 diagnostic influence.
+        run: echo 'MLLD_REV=9a16f295b00e27ce3c2526f00e800a3d666a02be' >> "$GITHUB_ENV"
       # Forks can read main's cache. Share only the executable, never the checkout or Cargo build tree.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: binary
