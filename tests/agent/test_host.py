@@ -140,7 +140,7 @@ def test_unknown_host_modules_requires_upgrade_without_replaying(api):
     error = {"code": "INVALID_REQUEST", "message": "unknown process/execute param 'hostModules'"}
     live.request.return_value.wait.return_value = {"error": error}
     service = Mock()
-    with pytest.raises(run.Stop, match="hostModules.*#719"):
+    with pytest.raises(run.Stop, match="hostModules.*#747"):
         Exchange(live, api, service, Mock(), run.Stop).execute({})
     live.request.assert_called_once()
     assert live.request.call_args.args == ("execute",)

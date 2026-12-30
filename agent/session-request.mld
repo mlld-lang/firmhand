@@ -1,3 +1,4 @@
+import { @workspaceOptions } from "./workspace-run.mld"
 import { @discovery, @contextFacts } from "./discovery.mld"
 import { @resumeRoute } from "./resume.mld"
 
@@ -60,8 +61,9 @@ if @transfer && @launch.args.allowAccountChange != true [
 const @facts = @isResume ? null : @contextFacts(@stage)
 const @data = { ...@launch, accounts: null, facts: @facts, account: @plan.account, restored: @restored,
                 meta: @meta, plan: @plan, directory: @directory, transfer: @transfer }
-const @binding = { workspace: @launch.workspace, author: "model", maxTimeoutMs: 86400000 }
+>> direct.sh refuses projects, so here the authorized root is the invocation directory itself.
+const @binding = @workspaceOptions(@launch.workspace, @launch.workspace)
 const @modules = { "@firmhand/session": { save: ["packet"], read: ["draft"], image: ["mode", "source", "limit"] } }
-const @params = { filepath: `${@root}/workspace.mld`, payload: @data, workspaceRun: @binding,
+const @params = { filepath: `${@root}/workspace.mld`, payload: @data, ...@binding,
                   hostModules: @modules, tape: false }
 => { method: "execute", id: 1, params: @params }

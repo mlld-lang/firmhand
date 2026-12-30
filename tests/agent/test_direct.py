@@ -430,6 +430,23 @@ if [ "$1" = tape ] && [ "$2" = record ]; then
     return {"FIRMHAND_MLLD_BIN": str(wrapper)}
 
 
+def test_standalone_resume_does_not_restore_workspace_grants(standalone, tmp_path):
+    server, invoke = standalone
+    sid = invoke([fakes.say("First")])["session"]
+    folder = tmp_path / ".firmhand/sessions" / sid
+    other = tmp_path / "other"
+    other.mkdir()
+    binding = dict(workspace=str(other), invocationDirectory=str(other), author="user")
+    for path in (folder / "session.json", folder / ".state/meta.json"):
+        data = json.loads(path.read_text())
+        data.update(workspaceRun=binding, storage=str(other), **binding)
+        path.write_text(json.dumps(data))
+    result = invoke([fakes.call("mlld", 1, source='append "once" to "started"\nshow @root')],
+                    [fakes.say("Resumed")], resume=sid)
+    assert result["session"] == sid and str(Path.cwd()) in outputs(server)[0]
+    assert Path("started").read_text() == "once\n" and not (other / "started").exists()
+
+
 def test_standalone_resume_guards(standalone, tmp_path):
     server, invoke = standalone
     sid = invoke([fakes.say("First")])["session"]

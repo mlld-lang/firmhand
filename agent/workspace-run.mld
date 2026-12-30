@@ -1,0 +1,16 @@
+import { @process } from @mlld/run
+
+>> The owner supplies canonical directories out of band. Neither the provider request nor session data is a grant.
+exe @workspaceOptions(workspace, invocation, storage = null) = [
+  let @bound = {
+    workspace: @workspace, invocationDirectory: @invocation, author: "model", maxTimeoutMs: 86400000
+  }
+  >> An optional private directory narrows native file operations. Project restrictions still apply.
+  let @policy = @storage == null ? null : { fs: { write: ["@root", @storage] } }
+  => { commandCwd: "invocation", workspaceRun: { ...@bound, "policy"?: @policy } }
+]
+
+>> Never spread model arguments into @process options or forward the parent's payload.
+exe .op:tool:w @script(source, timeout_s, description) = @process(@source, { timeoutMs: @timeout_s * 1000 })
+
+export { @workspaceOptions, @script }

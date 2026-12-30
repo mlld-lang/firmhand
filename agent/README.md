@@ -6,7 +6,7 @@
 
 ## Terminal
 
-Use Python 3.10+ and [mlld #719](https://github.com/mlld-lang/mlld/pull/719) as merged (`a7713618cf`)
+Use Python 3.10+ and [mlld #747](https://github.com/mlld-lang/mlld/pull/747) as merged (`66d63d5043`)
 or later. The 2.2.0 version string alone is insufficient: Firmhand requires live stdio, `howto`,
 `host_session.author`, `hostModules` and `@http.stream`. Put mlld on PATH or set `FIRMHAND_MLLD_BIN`.
 From the repository root:
@@ -631,7 +631,7 @@ The same loop returns JSON with `status`, `answer`, `usage` and `balance` for a 
 
 ### Standalone workspace execution
 
-With a build including [mlld #719](https://github.com/mlld-lang/mlld/pull/719) (tested at `a7713618cf`),
+With a build including [mlld #747](https://github.com/mlld-lang/mlld/pull/747) (tested at `66d63d5043`),
 use the POSIX launcher from the directory where you want scripts to run:
 
 ```sh
@@ -648,6 +648,13 @@ Plain `mlld agent/agent.mld` resolves `@root` to the installed agent, not the ca
 working directory and model authorship. No Python host is involved. The mlld loop runs inside one `llm` call,
 dispatches validated calls in order through the harness and runs each script in a fresh `@mlld/run` child.
 `direct.mld` withholds protected output, clips long results and returns ordered results to the provider.
+
+The private `workspace-run.mld` binding takes physical directories from the owner. In a project the authorized
+workspace is the policy root; `workspaceRun.invocationDirectory` selects where child files and commands start.
+`commandCwd: "invocation"` controls the outer request only. The optional private directory is an explicit
+native file grant, not a replacement for the command sandbox. Never reconstruct grants from saved context or
+model arguments. The project route is for isolated integration tests until shared policy checks land; `direct.sh`
+still refuses any project, including one found in an ancestor.
 
 Both launchers use `discovery.mld` to select sources, build the environment, parse skill metadata and limit
 excerpts. The host supplies OS facts and bounded file reads. Standalone reads trust from
