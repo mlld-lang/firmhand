@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -11,8 +12,24 @@ import pytest
 
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 from firmhand import session
+from firmhand.host import AGENT_DIR
 
 INTRO = 'run cmd { "$FIRMHAND_MLLD_BIN" howto intro }'
+
+
+def test_hosted_and_standalone_prompts_match():
+    assert session.PROMPT.read_bytes() == (AGENT_DIR / "prompt.md").read_bytes()
+
+
+def test_prompt_examples_validate(tmp_path, installed_mlld):
+    if not installed_mlld:
+        pytest.skip("mlld not installed")
+    examples = re.findall(r"^```mlld\n(.*?)^```$", session.PROMPT.read_text(), re.MULTILINE | re.DOTALL)
+    assert examples
+    for index, source in enumerate(examples, 1):
+        script = tmp_path / f"example-{index}.mld"
+        script.write_text(source)
+        subprocess.run([installed_mlld, "validate", script], cwd=tmp_path, check=True, timeout=20)
 
 
 def test_new_sessions_use_the_selected_installation(tmp_path):
