@@ -1033,10 +1033,17 @@ def test_stream_dispatch_preserves_rejected_slot_between_valid_scripts(client):
     assert ran == [(1, 1), (3, 3)]
     tools = [a for a, _ in client.actions if a["op"] == "workspace" and a["number"]]
     assert [a["number"] for a in tools] == [1, 2, 3]
-    assert set(tools[1]) == {"op", "turn", "number", "call_id", "error", "records"}
+    assert set(tools[1]) == {"op", "turn", "number", "call_id", "error", "records", "binding"}
     assert "cut off before this call was complete" in tools[1]["error"]
     results = [a for a, _ in client.actions if a["op"] == "save_result"]
     assert all(set(a) == {"op", "turn", "number", "item", "plan"} for a in results)
+    ids = [a["binding"]["data"]["id"] for a in tools]
+    assert all(ids) and len(set(ids)) == 3
+    for slot, (tool, result) in enumerate(zip(tools, results), 1):
+        attempt = dict(id=ids[slot - 1], session=client.meta["session_id"], turn=1,
+                       number=slot, call_id=tool["call_id"])
+        assert tool["binding"] == dict(kind="event", type="firmhand.attempt", data=attempt)
+        assert result["plan"]["binding"] == dict(kind="event", type="firmhand.receipt", data=attempt)
     assert [a["item"]["call_id"] for a in results] == [call["call_id"] for call in calls]
     assert [a["item"]["output"] for a in results] == ["result 1", tools[1]["error"], "result 3"]
     assert [i for i in client.sends[1] if i.get("type") == "function_call_output"] == [a["item"] for a in results]
