@@ -100,11 +100,26 @@ def test_nested_workspace(child, fixed_commands):
     assert denied["error"]["code"] == "POLICY_DENIED" and not Path("blocked").exists()
 
 
+def test_owner_rejects_overlapping_storage(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "mlld-config.json").write_text("{}")
+    nested = project / "nested"
+    nested.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(nested, target_is_directory=True)
+    for invalid in (project, tmp_path, nested, alias, project / "mlld-config.json"):
+        with pytest.raises(ValueError, match="separate"):
+            workspace.child_options(None, nested, storage=invalid)
+
+
 def test_private_storage(child):
     start, storage, _ = child
     sibling = storage.with_name("two")
     assert result(start(f'append "mine" to "{storage}/data"'))["ok"]
     assert (storage / "data").read_text() == "mine\n"
+    read = result(start(f'show <{storage}/data>'))
+    assert read["ok"] and read["output"].strip() == "mine"
     (storage / "link").symlink_to(sibling, target_is_directory=True)
     for path in (sibling, storage / "link"):
         for source in (f'show <{path}/data>', f'append "other" to "{path}/data"'):
