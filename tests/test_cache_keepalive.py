@@ -193,8 +193,23 @@ def test_stop_refreshing_as_soon_as_cost_limit_reached(tmp_path, monkeypatch):
     assert meta(h)["status"] == "stopped_max_cost"
 
 
-@pytest.mark.parametrize("end", ["timeout", "cancel", "exit"])
+@pytest.mark.parametrize("end", ["timeout", "cancel", "cancel-unresponsive", "exit"])
 def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
+    cancel = end.startswith("cancel")
+    if end == "cancel-unresponsive":
+        import shutil
+
+        from firmhand.host import stream
+
+        # The normal one-second HTTP deadline can disguise a missing cancellation.
+        root = tmp_path / "agent-copy"
+        shutil.copytree(stream.AGENT_DIR, root)
+        module = root / "providers/transport.mld"
+        script = module.read_text()
+        assert "timeout: 1000 " in script
+        module.write_text(script.replace("timeout: 1000 ", "timeout: 4000 "))
+        monkeypatch.setattr(stream, "AGENT_DIR", root)
+
     cmd = "sleep 0.7" if end == "exit" else "sleep 1.5; echo late"
     srv = FakeAnthropic([[tool_use("mlld", 1, source=shell_script(cmd), timeout_s=1)], [text("done")]])
     h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0.15)
@@ -210,7 +225,7 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
     agent.observer = observe
 
     def stall(handler, body):
-        if end == "cancel":
+        if cancel:
             agent.cancel()
         handler.connection.settimeout(5)
         try:
@@ -223,7 +238,7 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
 
     srv.answer_keepalive = stall
     try:
-        if end == "cancel":
+        if cancel:
             with pytest.raises(mod.Cancelled):
                 agent.run()
         else:
