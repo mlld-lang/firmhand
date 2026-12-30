@@ -1,5 +1,7 @@
 """Offline controls for the lost-reply handoff, using the real mlld agent."""
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -51,14 +53,80 @@ def check_control(session, provider_input):
     assert [item["call_id"] for item in results] == IDS
     outputs = [item["output"] for item in results]
     assert outputs == [e["payload"]["raw_value"]["data"] for e in events[1::2]]
-    for output, expected in zip(outputs, ["initial", "appended", "initial\nentry"]):
-        assert output.startswith(expected + "\n[exit 0")
+    # The two paths still report different parent labels. Compare public results, not status text or timings.
+    payloads = []
+    for key, output in zip(IDS, outputs):
+        text, _, status = output.rpartition("\n[exit ")
+        assert status.startswith("0, ")
+        if key != IDS[1]:
+            assert ".src:file" in status
+        payloads.append(text)
+    calls = [item for item in provider_input if item.get("type") == "function_call"]
+    assert [item["call_id"] for item in calls] == IDS
+    return calls, payloads
 
 
-def test_terminal_control(handoff):
+def terminal_control(handoff):
     server, sessions = handoff
     assert driver.main(["-p", TASK]) == 0
     session, = sessions.iterdir()
     first, following = server.requests
     assert first["prompt_cache_key"] == following["prompt_cache_key"]
-    check_control(session, following["input"])
+    calls, payloads = check_control(session, following["input"])
+    assert payloads == ["initial", "appended", "initial\nentry"]
+    return calls, payloads
+
+
+def test_terminal_control(handoff):
+    terminal_control(handoff)
+
+
+@pytest.fixture
+def fray(agent_mlld, handoff, tmp_path):
+    """Minimal Fray-side consumer: only the standalone launcher runs the agent."""
+    launcher = driver.AGENT_DIR / "direct.sh"
+    config = tmp_path / ".firmhand/config.json"
+    env = dict(HOME=str(tmp_path), FIRMHAND_MLLD_BIN=agent_mlld, TMPDIR=os.environ.get("TMPDIR", "/tmp"))
+
+    def submit(task, resume=None):
+        command = ["/bin/sh", launcher, "--config", config, "--task", task]
+        if resume:
+            command.extend(["--resume", resume])
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=45)
+        assert result.returncode == 0, result.stderr
+        reply = json.loads(result.stdout)
+        assert reply["status"] == "done"
+        return reply["session"]
+
+    return submit
+
+
+def newer_decoy(fray, original, agent_mlld):
+    decoy = fray("Unrelated task.")
+    assert decoy != original
+    ids = [row["id"] for row in driver.list_sessions(agent_mlld)]
+    assert ids[:2] == [decoy, original]
+
+
+def test_fray_control_and_exact_resume(handoff, fray, agent_mlld):
+    server, sessions = handoff
+    reference_calls, reference_outputs = terminal_control(handoff)
+    Path("ledger.txt").write_text("initial\n")
+    Path("third.txt").unlink()
+    server.script.extend([BATCH, [fakes.say("Checked.")], [fakes.say("Other session.")], [fakes.say("Continued.")]])
+    original = fray(TASK)
+    first, following = server.requests[2:]
+    calls, payloads = check_control(sessions / original, following["input"])
+    assert calls == reference_calls
+    assert payloads[:2] == reference_outputs[:2]
+    # Standalone can emit a blank separator when displaying a multi-line file.
+    assert payloads[2] in (reference_outputs[2], "initial\n\nentry")
+
+    newer_decoy(fray, original, agent_mlld)
+    assert fray("Continue.", resume=original) == original
+    other, resumed = server.requests[4:]
+    assert other["prompt_cache_key"] != first["prompt_cache_key"]
+    assert resumed["prompt_cache_key"] == first["prompt_cache_key"] == following["prompt_cache_key"]
+    assert resumed["input"][:len(following["input"])] == following["input"]
+    assert "Checked." in str(resumed["input"]) and "Other session." not in str(resumed["input"])
+    assert check_control(sessions / original, resumed["input"]) == (calls, payloads)
