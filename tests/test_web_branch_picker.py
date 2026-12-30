@@ -24,6 +24,8 @@ def search(page, text):
 
 
 def open_picker(page):
+    # A newer summary request can supersede refresh() before it renders the chip.
+    page.wait_for(f"document.querySelector('{CHIP}:enabled')?.checkVisibility()")
     click(page, CHIP)
     page.wait_for("Boolean(document.querySelector('.pop'))")
 
@@ -143,7 +145,9 @@ def test_only_current_branch_still_offers_actions_and_localized_search(client, c
     page = chrome_page
     repo(client.hub.cwd)
     start(page, client, wb.create(client))
-    page.eval("firmhandPanels.refresh({pr:false})")
+    # Await only the superseded request, as can happen during initial session load.
+    page.eval("(() => { const first = firmhandPanels.refresh({pr:false}); "
+              "firmhandPanels.refresh({pr:false}); return first; })()")
     page.eval("document.documentElement.lang = 'zh-CN'")
     open_picker(page)
     assert page.eval("document.querySelector('.branches-menu input').placeholder") == "搜索分支"
