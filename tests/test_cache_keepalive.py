@@ -252,6 +252,13 @@ def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_
     from firmhand.host import stream
 
     source = 'const @delay = for parallel(2, 1100ms) @i in [1,2] => @i\nshow "ready"'
+    if mode == "hit":
+        # Finishing the command cancels any in-flight read. Wait for both receipts, not just two requests.
+        source = '''loop(200, 50ms) [
+  if @fileExists("refreshed") => done
+]
+if !@fileExists("refreshed") [ bail "Missing cache receipts" ]
+show "ready"'''
     # A provider rejecting zero-output requests should not be asked again in the next batch.
     batches = 2 if mode == "unsupported" else 1
     script = [[tool_use("mlld", n + 1, source=source)] for n in range(batches)]
@@ -277,6 +284,15 @@ def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_
         (tmp_path / "work/mlld-config.json").write_text("{}")
     client = stream.StreamingClient(h)
     client.log_to_stderr = False
+    if mode == "hit":
+        record = client.journal
+
+        def signal(kind, **fields):
+            record(kind, **fields)
+            if kind == "cache_keepalive" and len(journal(h, kind)) == 2:
+                (tmp_path / "work/refreshed").touch()
+
+        monkeypatch.setattr(client, "journal", signal)
     if mode == "changed":
         original = client.process_script
 
@@ -303,6 +319,11 @@ def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_
         assert client.meta["cost_usd"] == pytest.approx(0.004475 * turns + cost, abs=0.000001)
         assert client.meta.get("cache_keepalives", 0) == {"limit": 1, "hit": 2, "miss": 1}.get(mode, 0)
         entries = journal(h, "cache_keepalive")
+        if mode == "hit":
+            assert (tmp_path / "work/refreshed").exists()
+            assert len(entries) == 2
+            assert all(e["ok"] and e["hit"] and e["cached_tokens"] == 995 and not e["output_tokens"] for e in entries)
+            assert client.meta["cache_keepalive_cost_usd"] == pytest.approx(0.00209)
         if mode == "unsupported":
             assert len(entries) == 1 and entries[0]["status"] == 400
         if mode == "changed":
