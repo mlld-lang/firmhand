@@ -81,12 +81,12 @@ def test_a_prompt_too_short_to_be_cached_is_not_refreshed_and_not_counted_as_a_m
         return [tool_use("mlld", 2, source="run cmd { sleep 0.8 }")]
     srv.script[1] = grown
     try:
-        h = claude(tmp_path, srv.url, monkeypatch)
+        h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_max=1)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     sent = journal(h, "cache_keepalive")
-    assert len(srv.keepalives) == len(sent) >= 1 and all(e["hit"] for e in sent)
+    assert len(srv.keepalives) == len(sent) == 1 and sent[0]["hit"]
     assert all(len(ping["messages"]) == len(srv.requests[1]["messages"]) for ping in srv.keepalives)   # none earlier
 
 
