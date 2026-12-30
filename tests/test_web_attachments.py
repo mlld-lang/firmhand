@@ -17,7 +17,10 @@ NAME = "考勤统计-1.xls"
 @pytest.fixture()
 def attachments(tmp_path, isolated_home, page):
     model = FakeResponses([[say("Read the file reference.")]])
-    httpd, _ = e2e.serve(tmp_path, model.url, page)
+    # Keep the session and snapshot store outside the project being rewound.
+    project = tmp_path / "project"
+    project.mkdir()
+    httpd, _ = e2e.serve(project, model.url, page)
     try:
         yield page, model
         assert not page.exceptions

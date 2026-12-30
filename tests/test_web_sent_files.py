@@ -65,7 +65,8 @@ def test_sent_file_and_text_are_separate_live_after_reload_and_reopening(attachm
     page.eval(f"tryAgain(0, {json.dumps(original)})")
     page.wait_for("document.body.textContent.includes('Retried with file') && !view.state.busy")
     assert_message(page)
-    assert model.requests[-1]['input'][0]['content'][0]['text'].endswith(original)
+    retried, = [item for item in model.requests[-1]['input'] if item.get('role') == 'user']
+    assert retried['content'][0]['text'].endswith(original)
     click(page, '.you .back')
     page.wait_for("Boolean(document.querySelector('.rewind-confirm:not(:disabled)'))")
     click(page, '.rewind-confirm')
