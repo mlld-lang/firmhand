@@ -41,8 +41,10 @@ def same_but_for_the_reply(body):
 
 def test_a_long_command_keeps_the_cache_warm_with_the_last_request_and_no_reply(tmp_path, monkeypatch):
     source = shell_script("sleep 1.4; echo ready")
-    srv, h = run(tmp_path, monkeypatch, [[tool_use("mlld", 1, source=source)], [text("done")]])
-    assert len(srv.requests) == 2 and len(srv.keepalives) >= 2            # the script was not consumed by keep-alives
+    # A refresh still in flight at command exit is cancelled, not a billable receipt. Finish the budget first.
+    script = [[tool_use("mlld", 1, source=source)], [text("done")]]
+    srv, h = run(tmp_path, monkeypatch, script, cache_keepalive_max=2)
+    assert len(srv.requests) == 2 and len(srv.keepalives) == 2
     for ping in srv.keepalives:
         # tools, thinking, effort and messages exactly as cached: any difference would write the context again
         assert same_but_for_the_reply(ping) == same_but_for_the_reply(srv.requests[0])
