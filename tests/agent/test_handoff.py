@@ -389,30 +389,99 @@ def governed(request, handoff, fray, monkeypatch, host_env):
     return run
 
 
-@pytest.mark.parametrize("label", ["", ".untrusted "])
-def test_project_check_and_outcome(governed, label):
+def influence_rules(operation):
     Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
     Path("rules.mld").write_text('''policy @rules = {
   * { llm: { influence_from: [.untrusted] } }
-  .influenced { deny: [.op:tool:w] }
+  .influenced { deny: [OP] }
 }
 export { @rules }
-''')
-    first, second = governed(f'append "one" to "start"\nconst {label}@x = "orchid"\nshow @x',
-                             'append "two" to "next"\nshow "ok"')
-    assert first.startswith("orchid\n[exit 0") and ".untrusted" in first
-    assert Path("start").read_text() == "one\n"
-    assert ("project policy denied" in second) == bool(label)
-    assert Path("next").exists() != bool(label)
+'''.replace("OP", operation))
+
+
+def project_trace(children, denied):
     files = [p.read_text().splitlines() for p in Path(".llm/tapes/firmhand").glob("*.tape.jsonl")]
+    assert all(TASK not in line for lines in files for line in lines)
     owners = [json.loads(lines[0])["payload"]["host"] for lines in files]
     assert len({row["session"] for row in owners}) == 1
-    assert sum(row.get("author") == "model" for row in owners) == (1 if label else 2)
+    assert sum(row.get("author") == "model" for row in owners) == children
     events = [json.loads(line) for lines in files for line in lines]
-    marks = [e["payload"] for e in events if e["type"] == "tool_result"]
-    pairs = [row for row in marks if row.get("tool") == "harness:firmhand/mlld"]
-    assert len(pairs) == (1 if label else 2)
-    assert all(row["tool_use_id"] not in IDS and row["raw_value"]["data"] == {"outcome": "recorded"} for row in pairs)
+    checks = [e["payload"] for e in events if e["type"] == "verdict"]
+    assert any(c.get("label") == ".influenced" and c["verdict"] == "deny" for c in checks) == denied
+    return events
+
+
+@pytest.mark.parametrize("view", ["effects", "redacted"])
+@pytest.mark.parametrize("statement,body,denied", [
+    pytest.param('show "orchid"', "orchid", False, id="clean"),
+    pytest.param('output @x to "private"\nshow "willow"', "willow", False, id="internal"),
+    pytest.param("show @x", "orchid", True, id="stdout"),
+    pytest.param("log @x", "orchid", True, id="log"),
+    pytest.param("output @x to stderr", "orchid", True, id="stderr"),
+    pytest.param('log @x\nshow "willow"', "orchid\nwillow", True, id="mixed"),
+    pytest.param("bail @x", "orchid", True, id="bail"),
+])
+def test_project_check_and_outcome(governed, handoff, view, statement, body, denied):
+    influence_rules(".op:tool:w")
+    source = 'append "one" to "start"\nconst .untrusted @x = "orchid"\n' + statement
+    first, second = governed(source, 'append "two" to "next"\nshow "ok"', view=view)
+    assert Path("start").read_text() == "one\n"
+    failed = statement == "bail @x"
+    # The effects view delivers a safe code, not the bail text that influenced the project.
+    expected = "mlld: RUNTIME_ERROR" if failed and view == "effects" else body
+    text, sep, status = first.rpartition("\n[exit ")
+    assert text == expected and sep and status.startswith(f"{int(failed)},") and ".untrusted" in status
+    session, = handoff[1].iterdir()
+    event = next(e for e in history_events(session) if e["type"] in ("tool_result", "tool_failed"))
+    assert event["type"] == ("tool_failed" if failed else "tool_result")
+    saved = event["payload"]
+    assert saved["tool_use_id"] == IDS[0] and ".untrusted" in saved["asserted_labels"]
+    assert (saved["error"] if failed else saved["raw_value"]["data"]) == first
+
+    assert ("project policy denied" in second) == denied
+    assert Path("next").exists() != denied
+    if not denied:
+        assert second.startswith("ok\n[exit 0,") and Path("next").read_text() == "two\n"
+    children = 1 if denied else 2
+    events = project_trace(children, denied)
+    marks = [e["payload"] for e in events if e["type"] in ("tool_result", "tool_failed")]
+    pairs = [row for row in marks if row.get("tool", row.get("tool_name")) == "harness:firmhand/mlld"]
+    assert len(pairs) == children
+    for row in pairs:
+        assert row["tool_use_id"] not in IDS and not row["asserted_labels"]
+        if failed:
+            assert row["error"] == "error"
+        else:
+            assert row["raw_value"]["data"] == {"outcome": "recorded"}
+
+
+@pytest.mark.parametrize("view", ["effects", "redacted"])
+def test_influence_reaches_child_command(governed, view):
+    influence_rules(".op:cmd")
+    first, second = governed('const .untrusted @x = "orchid"\nshow @x', 'run cmd { touch unexpected }', view=view)
+    assert first.startswith("orchid\n[exit 0,")
+    assert not Path("unexpected").exists()
+    if view == "effects":
+        assert second.startswith("mlld: POLICY_LABEL_FLOW_DENIED\n[exit 1,")
+    else:
+        assert second == "[withheld: secret]"
+    project_trace(children=2, denied=True)
+
+
+def test_project_from_nested_directory(governed, monkeypatch):
+    influence_rules(".op:tool:w")
+    root = Path.cwd()
+    work = root / "nested"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    Path("input").write_text("nested")
+    first, second = governed('append "once" to "mark"\nshow @root\nconst .untrusted @x = <input>\nlog @x',
+                             'append "two" to "next"')
+    assert first.startswith(f"{root}\nnested\n[exit 0,")
+    assert Path("mark").read_text() == "once\n" and not (root / "mark").exists()
+    assert "project policy denied" in second and not Path("next").exists() and not (root / "next").exists()
+    monkeypatch.chdir(root)
+    project_trace(children=1, denied=True)
 
 
 def test_denial_then_allow(governed):

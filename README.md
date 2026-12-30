@@ -13,7 +13,7 @@ development. Freehand's published benchmark results are its own. Firmhand has no
 Use macOS or Linux (including WSL2), Python 3.10+ and [uv](https://docs.astral.sh/uv/).
 
 **Install [mlld](https://github.com/mlld-lang/mlld) separately.** All clients require the build that merged
-[mlld #747](https://github.com/mlld-lang/mlld/pull/747) (`66d63d5043`) or later. Some earlier builds also report
+[mlld #758](https://github.com/mlld-lang/mlld/pull/758) (`9a16f295b0`) or later. Some earlier builds also report
 2.2.0 but lack required features. Put `mlld` on `PATH` or set `FIRMHAND_MLLD_BIN` to its absolute path.
 
 From a trusted checkout of this branch, run `sh install.sh` to install `firmhand` with `uv tool`.

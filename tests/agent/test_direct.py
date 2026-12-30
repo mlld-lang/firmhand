@@ -182,7 +182,9 @@ def test_direct_workspace_guards(standalone, tmp_path):
     _, invoke = standalone
     invoke(auth="api_key", reject="official endpoint")
     invoke(auth="api_key", keys={}, api_base="https://api.openai.com/v1", reject="Set OPENAI_API_KEY")
-    (tmp_path / "mlld-config.json").write_text("{}")
+    Path("mlld-config.json").write_text("{}")
+    invoke(reject="policy session")
+    Path("mlld-config.json").rename(tmp_path / "mlld-config.json")
     invoke(reject="policy session")
 
 

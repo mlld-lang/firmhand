@@ -6,7 +6,7 @@
 
 ## Terminal
 
-Use Python 3.10+ and [mlld #747](https://github.com/mlld-lang/mlld/pull/747) as merged (`66d63d5043`)
+Use Python 3.10+ and [mlld #758](https://github.com/mlld-lang/mlld/pull/758) as merged (`9a16f295b0`)
 or later. The 2.2.0 version string alone is insufficient: Firmhand requires live stdio, `howto`,
 `host_session.author`, `hostModules` and `@http.stream`. Put mlld on PATH or set `FIRMHAND_MLLD_BIN`.
 From the repository root:
@@ -631,7 +631,7 @@ The same loop returns JSON with `status`, `answer`, `usage` and `balance` for a 
 
 ### Standalone workspace execution
 
-With a build including [mlld #747](https://github.com/mlld-lang/mlld/pull/747) (tested at `66d63d5043`),
+With the [required mlld build](#terminal),
 use the POSIX launcher from the directory where you want scripts to run:
 
 ```sh
@@ -659,8 +659,8 @@ model arguments.
 allow starts the child. The owner closes the project tape during execution but retains the conversation writer
 lock. A successful project marker pairs the check with the already classified run; it does not copy the child’s
 output or the parent’s restrictions. Missing history or a missing receipt stops the batch. The hosted adapter
-(`GovernedProject`) and disposable Fray binding are private integration paths pending diagnostic parity
-([mlld#749](https://github.com/mlld-lang/mlld/issues/749)). Production retains its existing hosted checks;
+(`GovernedProject`) and disposable Fray binding exercise the same private path. Both require the fix for
+[diagnostic influence](https://github.com/mlld-lang/mlld/issues/749). Production retains its hosted checks;
 `direct.sh` still refuses any project, including one found in an ancestor.
 
 The owner selects one view before launch. Standalone uses ordered effects, including output committed before
