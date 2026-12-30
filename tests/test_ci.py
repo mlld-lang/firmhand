@@ -110,6 +110,10 @@ def test_scope_limits_only_ordinary_pr_matrices(tmp_path, monkeypatch, event, wo
     values = dict(line.split('=', 1) for line in output.read_text().splitlines())
     assert values['full'] == 'true'
     assert json.loads(values['platforms']) == platforms
+    expected = [dict(os='ubuntu-latest', group=i, groups=3) for i in (1, 2, 3)]
+    if 'macos-latest' in platforms:
+        expected.append(dict(os='macos-latest', group=1, groups=1))
+    assert json.loads(values['core']) == expected
 
 
 def results(full='true'):
@@ -255,7 +259,7 @@ def test_real_collection_partitions_every_test_once_including_custom_browser_fix
     assert all(shards) and set.union(*shards) == browser
     assert sum(map(len, shards)) == len(browser)
     assert shards[0] == collect('--suite=browser', '--shard=1/3')
-    core_shards = [collect('--suite=core', f'--shard={index}/3') for index in range(1, 4)]
+    core_shards = [collect('--suite=core', f'--shard={index}/9') for index in range(1, 10)]
     assert all(core_shards) and set.union(*core_shards) == core
     assert sum(map(len, core_shards)) == len(core)
 
@@ -322,7 +326,29 @@ def test_worker_diagnostics_are_visible_before_exit(monkeypatch, capsys):
 def test_core_job_uses_in_runner_parallel_shards():
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
     section = workflow.split('\n  core:', 1)[1].split('\n  browser:', 1)[0]
-    assert 'ci.py parallel --shards 3 --' in section
+    assert 'ci.py parallel --shards 3' in section
+    assert '--group ${{ matrix.target.group }} ${{ matrix.target.groups }} --' in section
+    assert 'name: core-${{ matrix.target.os }}-${{ matrix.python }}-${{ matrix.target.group }}' in section
+
+
+def test_runner_groups_cover_all_global_shards_and_propagate_failure(tmp_path):
+    script = tmp_path / 'worker.py'
+    script.write_text('import sys, pathlib\n'
+                      'pathlib.Path(sys.argv[1]).write_text(sys.argv[2])\n'
+                      'sys.exit(int(sys.argv[2] == "--shard=5/9"))\n')
+    for group in range(1, 4):
+        command = ['--shards', '3', '--group', str(group), '3', '--', sys.executable,
+                   str(script), str(tmp_path / '{shard}.txt')]
+        assert ci.run_parallel(*ci.parse_parallel_args(command)) == int(group == 2)
+    assert {p.name: p.read_text() for p in tmp_path.glob('*.txt')} == {
+        f'{i}.txt': f'--shard={i}/9' for i in range(1, 10)
+    }
+
+
+@pytest.mark.parametrize('group', [(0, 3), (4, 3), (1, 0)])
+def test_invalid_runner_group_cannot_silently_skip_tests(group):
+    with pytest.raises(ValueError):
+        ci.run_parallel(3, ['pytest'], group)
 
 
 @pytest.mark.parametrize('failed', [False, True])

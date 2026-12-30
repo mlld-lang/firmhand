@@ -1,4 +1,5 @@
 """Conservative change routing, parallel shard execution, and the single required CI result. Standard library only."""
+import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
@@ -78,33 +79,39 @@ def prepare_chrome(binary, platform, temporary):
     return target / binary.relative_to(bundle)
 
 
-def run_parallel(shards, command):
+def run_parallel(shards, command, group=(1, 1)):
     if shards < 1 or not command:
         raise ValueError('parallel requires shards >= 1 and a command')
+
+    number, count = group
+    if not 1 <= number <= count:
+        raise ValueError('parallel requires 1 <= group number <= group count')
+    total = shards * count
+    first = (number - 1) * shards + 1
 
     def run_one(index):
         cmd = [arg.replace('{shard}', str(index)) for arg in command]
         for arg in cmd:
             if arg.startswith('--junitxml='):
                 Path(arg.split('=', 1)[1]).parent.mkdir(parents=True, exist_ok=True)
-        cmd.append(f'--shard={index}/{shards}')
+        cmd.append(f'--shard={index}/{total}')
         # A stalled worker may never exit. Surface progress and faulthandler traces while it is alive.
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
             for line in proc.stdout:
-                print(f'[{index}/{shards}] {line.rstrip()}', flush=True)
+                print(f'[{index}/{total}] {line.rstrip()}', flush=True)
             return proc.wait()
 
     started = time.monotonic()
     print(f'Starting {shards} parallel shards', flush=True)
     failed = False
     with ThreadPoolExecutor(max_workers=shards) as pool:
-        running = {pool.submit(run_one, i): i for i in range(1, shards + 1)}
+        running = {pool.submit(run_one, i): i for i in range(first, first + shards)}
         while running:
             done, _ = wait(running, timeout=30, return_when=FIRST_COMPLETED)
             for future in done:
                 index = running.pop(future)
                 code = future.result()
-                print(f'=== Shard {index}/{shards} (exit {code}) ===')
+                print(f'=== Shard {index}/{total} (exit {code}) ===')
                 failed = failed or code != 0
             elapsed = int(time.monotonic() - started)
             remaining = ', '.join(map(str, running.values())) or 'none'
@@ -113,22 +120,19 @@ def run_parallel(shards, command):
 
 
 def parse_parallel_args(argv):
+    parser = argparse.ArgumentParser(prog='ci.py parallel', allow_abbrev=False)
+    parser.add_argument('--shards', type=int, required=True)
+    parser.add_argument('--group', type=int, nargs=2, metavar=('INDEX', 'COUNT'), default=(1, 1))
     if '--' not in argv:
-        raise SystemExit('Usage: ci.py parallel --shards N -- <command...>')
+        parser.error('expected -- followed by a command')
     split = argv.index('--')
-    flags, command = argv[:split], argv[split + 1:]
-    if len(flags) != 2 or flags[0] != '--shards':
-        raise SystemExit('Usage: ci.py parallel --shards N -- <command...>')
-    shards = int(flags[1])
-    if shards < 1 or not command:
-        raise SystemExit('Usage: ci.py parallel --shards N -- <command...>')
-    return shards, command
+    args = parser.parse_args(argv[:split])
+    return args.shards, argv[split + 1:], args.group
 
 
 def main():
     if sys.argv[1:2] == ['parallel']:
-        shards, command = parse_parallel_args(sys.argv[2:])
-        return run_parallel(shards, command)
+        return run_parallel(*parse_parallel_args(sys.argv[2:]))
     if sys.argv[1:] == ['chrome']:
         binary = prepare_chrome(os.environ['CHROME_BINARY'], os.environ['RUNNER_OS'], os.environ['RUNNER_TEMP'])
         with open(os.environ['GITHUB_ENV'], 'a') as output:
@@ -143,7 +147,14 @@ def main():
         platforms = ['ubuntu-latest']
         if event_name != 'pull_request' or workflow != 'CI':
             platforms.append('macos-latest')
+        # Keep the limited macOS pool at one runner per Python version.
+        core = []
+        for platform in platforms:
+            groups = 3 if platform == 'ubuntu-latest' else 1
+            for number in range(1, groups + 1):
+                core.append(dict(os=platform, group=number, groups=groups))
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write(f'core={json.dumps(core)}\n')
             output.write(f'full={str(full).lower()}\n')
             output.write(f'platforms={json.dumps(platforms)}\n')
         print('Full checks required' if full else 'Documentation-only: quick checks are sufficient')
