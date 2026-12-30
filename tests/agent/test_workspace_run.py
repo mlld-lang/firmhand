@@ -59,8 +59,8 @@ def child(request, launch, tmp_path, agent_mlld, monkeypatch):
     # Use a fresh test-only tape to witness the runtime author, without a preflight or conversation.
     binding["host_session"] = dict(name="firmhand", host="firmhand", session="witness")
     env = dict(HOME=str(tmp_path), PATH=os.environ["PATH"], TMPDIR=os.environ.get("TMPDIR", "/tmp"))
-    # Only the fixed pwd/sleep controls need to run commands inside a nested test runner.
-    if "fixed_commands" in request.fixturenames:
+    # Only fixed pwd/sleep commands and the in-memory counter need a process in a nested runner.
+    if "fixed_process" in request.fixturenames:
         env["MLLD_BOX"] = "off"
     argv = [agent_mlld, "serve", "live", "--stdio"]
     with contextlib.closing(LiveMlld(argv, str(driver.AGENT_DIR if native else work), env, os.devnull)) as live:
@@ -82,11 +82,11 @@ def result(req):
 
 
 @pytest.fixture
-def fixed_commands():
-    """Opt in only for fixed, non-isolation command controls."""
+def fixed_process():
+    """Opt in only for fixed fixtures. Never disable the box for provider or storage isolation."""
 
 
-def test_nested_workspace(child, fixed_commands):
+def test_nested_workspace(child, fixed_process):
     start, storage, _ = child
     work = Path.cwd()
     root = work.parent
@@ -147,7 +147,7 @@ def test_child_inherits_no_parent_authority(child):
 
 
 @pytest.mark.parametrize("stop", ["cancel", "timeout"])
-def test_child_stops_after_one_start(child, fixed_commands, stop):
+def test_child_stops_after_one_start(child, fixed_process, stop):
     start, _, _ = child
     req = start('append "one" to "starts"\nrun cmd { sleep 2 }\nappend "late" to "effects"',
                 timeout=1 if stop == "timeout" else 10)
@@ -169,7 +169,7 @@ def test_child_stops_after_one_start(child, fixed_commands, stop):
     assert starts.read_text() == "one\n" and not Path("effects").exists()
 
 
-def test_child_cannot_reach_live_parent_service(child):
+def test_child_cannot_reach_live_parent_service(child, fixed_process):
     start, _, parent = child
     parent.write_text('''service @counter [ bump() ] = node {
   let n = 0;
