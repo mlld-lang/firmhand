@@ -57,6 +57,7 @@ class Driver(WorkspaceTools):
         self.cwd = cwd or Path.cwd()
         self.diagnostic = diagnostic
         self.auxiliary = None
+        self.auxiliary_usage = None
         self.cancelled = None
         self.host = agent.SessionHost(directory)
         self.host.structured_notes = True
@@ -652,7 +653,10 @@ class Driver(WorkspaceTools):
             raise Stop(f"mlld run failed ({frame['error'].get('code', 'unknown')})")
         if callbacks.active is not None or pending is not None:
             raise Stop("Incomplete turn exchange from agent.mld")
-        return json.loads(frame["result"]["output"])
+        result = json.loads(frame["result"]["output"])
+        if self.auxiliary_usage is not None and result.get("usage"):
+            self.auxiliary_usage.update(result["usage"])
+        return result
 
     @staticmethod
     def answer(result, provider="ChatGPT", *, allow_empty=False):
@@ -1259,7 +1263,17 @@ def run_session(args, link, binary, screen, read):
                 link.sdk.close()
         return text
 
+    def side_request():
+        from .transfer import auxiliary_tag
+
+        # Use the already pinned target, never a connection reconstructed from saved session data.
+        if not worker or worker.target is not link or not worker.bound_tag or not link.identity:
+            return None
+        sid = directory.name
+        return dict(link.cfg), (sid, auxiliary_tag(link, sid))
+
     if screen:
+        screen.side_request = side_request
         screen.export_rows = lambda: export_rows(binary, directory)
         screen.rename = lambda text: rename_session(binary, directory, text)
         screen.change_target = change_target
@@ -1488,7 +1502,7 @@ def live_check(store, preset, model, effort, task):
         return rc, run.host.meta, run.host.items, events
 
 
-def auxiliary(config, prompt, text, cancelled=None, *, expected=None):
+def auxiliary(config, prompt, text, cancelled=None, *, expected=None, usage=None, root=None):
     """One private UI inference. Never open a conversation, workspace, hook, or tape."""
     binary = shutil.which(os.environ.get("FIRMHAND_MLLD_BIN") or "mlld")
     if not binary or (cancelled and cancelled.is_set()):
@@ -1501,11 +1515,12 @@ def auxiliary(config, prompt, text, cancelled=None, *, expected=None):
     if provider.name == providers.COPILOT:
         cfg.pop("max_output_tokens", None)
     link = Connection(auth.Store(), cfg)
-    with pinned_project(AGENT_DIR), tempfile.TemporaryDirectory(prefix="firmhand-ui-") as td:
+    with pinned_project(root or AGENT_DIR), tempfile.TemporaryDirectory(prefix="firmhand-ui-") as td:
         worker = Driver(Path(td), link)
         worker.host.cfg = cfg
         worker.host.prompt = prompt
         worker.auxiliary = text
+        worker.auxiliary_usage = usage
         worker.cancelled = cancelled
         try:
             link.pin()

@@ -30,6 +30,7 @@ exe @submit(event, facts) = [
   => match [
     @command == "/quit" => { action: "quit" }
     @command == "/context" => { action: "context" }
+    @command == "/btw" => { action: "side" }
     @command == "/tool" => { action: "tool" }
     ["/sessions", "/resume", "/new", "/fork", "/rename"].includes(@command) => { action: "navigation" }
     ["/model", "/provider", "/effort"].includes(@command) => { action: "target" }

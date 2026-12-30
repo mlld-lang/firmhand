@@ -53,6 +53,11 @@ The terminal, headless CLI, browser and ACP clients share one mlld agent loop. E
 with fresh bindings. File changes persist. In the terminal, use `/tool` to inspect the latest script and its
 result, or `/context` to see the current working transcript.
 
+In a terminal conversation, `/btw QUESTION` asks the same model and account a separate, billed question, even
+while a command runs. It sends up to eight recent dialogue messages (1,500 characters each), without tools,
+images, private reasoning or pending input. The answer and usage appear separately, not in the main conversation.
+`/btw cancel` stops just that question. The provider may still charge for work already done.
+
 Editing `transcript.json` changes what the model sees next. It doesn't erase the session's recorded history.
 Resuming a session reconstructs the conversation from its mlld tape without rerunning scripts. Forking creates
 a separate conversation, not a copy of your workspace.
