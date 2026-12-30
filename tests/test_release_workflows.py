@@ -107,7 +107,13 @@ def test_mlld_cache_only_shares_the_pinned_executable_and_never_checks_out_on_a_
     assert "github.repository == 'mlld-lang/firmhand'" in build
     assert "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')" in build
     assert "(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))" in build
-    cache, cold, checkout, compile_step, verify, upload = build.split("\n      - ")[1:]
+    stage, cache, cold, checkout, compile_step, verify, upload = build.split("\n      - ")[1:]
+    option = source.split("      candidate_mlld:", 1)[1].split("  workflow_call:", 1)[0]
+    assert "type: boolean" in option and "default: false" in option
+    assert "github.event_name == 'workflow_dispatch' && github.workflow == 'CI' &&" in stage
+    assert "github.ref == 'refs/heads/main' && inputs.candidate_mlld && env.CAN_BUILD == 'true'" in stage
+    assert re.search(r"run: echo 'MLLD_REV=[a-f0-9]{40}' >> \"\$GITHUB_ENV\"", stage)
+    assert source.count("inputs.candidate_mlld") == 1
     assert "actions/cache@" in cache and "restore-keys:" not in cache
     assert "key: mlld-cli-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.MLLD_REV }}" in cache
     for step in (cache, upload):
