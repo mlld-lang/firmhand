@@ -5,10 +5,11 @@ import { @commitPlan } from "./turn.mld"
 import { @portable } from "./transcript.mld"
 
 >> Strings preserve integers across host:call, including turn numbers and token counters.
-exe @persist(save, packet) = [
-  let @wire = @packet | @pretty
+exe @persist(save, packet, binding = null) = [
+  let @write = @binding ? { ...@packet, records: [...@packet.records, @binding] } : @packet
+  let @wire = @write | @pretty
   let @ok = @save(@wire)
-  if @ok != true [ bail "Could not save standalone session" ]
+  if @ok != (@binding ?? true) [ bail "Could not save standalone session" ]
   => true
 ]
 

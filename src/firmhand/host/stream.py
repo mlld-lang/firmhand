@@ -1015,7 +1015,7 @@ class StreamTurn(WorkspaceTools):
         self.tool_args = action.get("args", {})
         self.tool_status, self.tool_security = "error", {}
         if self.recorder:
-            self.recorder.history.call(dict(call_id=key, args=self.tool_args, records=action.get("records")))
+            self.recorder.history.call(dict(action, call_id=key, args=self.tool_args))
         output = host.start_tool(action["number"], call, self.tool_args, action.get("error"), self.execute_tool,
                                  abort_on=(Stop, HistoryError))
         return self.planner.tool_facts(key, self.tool_status, output, self.tool_security)
@@ -1130,7 +1130,7 @@ class StreamTurn(WorkspaceTools):
         cfg = host.cfg
         rates = host.pricing()
         options = dict(max_turns=int(cfg.get("max_turns") or 0), max_cost_usd=float(cfg.get("max_cost_usd") or 0),
-                       provider=host.provider.name, rates=rates,
+                       provider=host.provider.name, rates=rates, session=host.meta["session_id"],
                        cache_keepalive_s=cfg.get("cache_keepalive_s"),
                        cache_keepalive_max=cfg.get("cache_keepalive_max"),
                        long_above=int(rates.get("long_above") or agent.LONG_CONTEXT_ABOVE),
@@ -1141,7 +1141,7 @@ class StreamTurn(WorkspaceTools):
                        reconnect=cfg.get("unbounded_connection_retries", True))
         payload = dict(connection=options, previous={"turn": host.meta["turn"]},
                        balance={"cost_usd": host.meta["cost_usd"]})
-        callbacks = HostedBatch(self.service, HistoryError)
+        callbacks = HostedBatch(self.service, HistoryError, options["session"])
         exchange = Exchange(self.planner.live, HOSTED, callbacks,
                             lambda *_: host._check_cancel(), HistoryError)
         host.ws_reader = self.read_ws

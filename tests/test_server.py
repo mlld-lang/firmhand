@@ -1670,7 +1670,7 @@ def test_streaming_dispatch_rejects_duplicate_and_fractional_timeout():
     turn = StreamTurn(host, Mock())
     turn.phase = "accepted"
     turn.calls = [{"name": "mlld", "call_id": name} for name in ("first", "second")]
-    service = HostedBatch(turn.service, HistoryError)
+    service = HostedBatch(turn.service, HistoryError, "session")
     service.active = {"turn": 1, "calls": ["first", "second"]}
     service("workspace", {"turn": 1, "number": 0})
     action = {"turn": 1, "number": 1.0, "call_id": "first", "args": {"source": "show 1"}, "timeout": 2.0}
@@ -1680,14 +1680,25 @@ def test_streaming_dispatch_rejects_duplicate_and_fractional_timeout():
         service("workspace", {**action, "timeout": 2.5})
     host.start_tool.assert_not_called()
     turn.planner.tool_facts.return_value = {"call_id": "first"}
+    attempt = dict(id="attempt", session="session", turn=1, number=1, call_id="first")
+    binding = dict(kind="event", type="firmhand.attempt", data=attempt)
+    with pytest.raises(HistoryError, match="workspace attempt"):
+        service("workspace", dict(action, binding=dict(binding, data=dict(attempt, session="other"))))
+    host.start_tool.assert_not_called()
+    action["binding"] = binding
     service("workspace", action)
     assert type(turn.seconds) is int and turn.seconds == 2
     with pytest.raises(HistoryError, match="Unexpected tool dispatch"):
         service("workspace", action)
     with pytest.raises(HistoryError, match="workspace slot"):
         service("save_result", {"turn": 1, "number": 2})
+    receipt = dict(kind="event", type="firmhand.receipt", data=attempt)
+    plan = dict(item={"call_id": "first"}, binding=receipt)
+    with pytest.raises(HistoryError, match="workspace receipt"):
+        stale = dict(plan, binding=dict(receipt, data=dict(attempt, id="old")))
+        service("save_result", {"turn": 1, "number": 1, "plan": stale, "item": {}})
     with pytest.raises(HistoryError, match="Invalid streamed tool outcome"):
-        service("save_result", {"turn": 1, "number": 1, "plan": {"item": {"call_id": "first"}}, "item": {}})
+        service("save_result", {"turn": 1, "number": 1, "plan": plan, "item": {}})
     host.finish_tool.assert_not_called()
     with pytest.raises(HistoryError, match="Unexpected turn commit"):
         service("commit", {})

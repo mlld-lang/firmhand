@@ -90,8 +90,9 @@ def retry_event(action, turn, error):
 class HostedBatch:
     """One non-replayable callback sequence per response, independent of the editing view."""
 
-    def __init__(self, service, error):
-        self.service, self.error = service, error
+    def __init__(self, service, error, session):
+        self.service, self.error, self.session = service, error, session
+        self.attempt = None
         self.active = None
         self.closing = False
         self.awaiting = None
@@ -148,6 +149,9 @@ class HostedBatch:
             item = plan.get("item") if isinstance(plan, dict) else None
             if self.awaiting is None or not isinstance(item, dict) or item.get("call_id") != self.awaiting:
                 raise self.error("Unexpected workspace result from agent.mld")
+            expected = dict(kind="event", type="firmhand.receipt", data=self.attempt) if self.attempt else None
+            if plan.get("binding") != expected:
+                raise self.error("Unexpected workspace receipt from agent.mld")
         elif self.slot == 0:
             if set(packet) != {"turn", "number"}:
                 raise self.error("Unexpected workspace gate from agent.mld")
@@ -158,12 +162,23 @@ class HostedBatch:
                 raise self.error("Unexpected tool dispatch from agent.mld")
             if "args" in packet:
                 packet["timeout"] = tool_timeout(packet.get("timeout"), self.error)
+            binding = packet.get("binding")
+            if "skip" not in packet:
+                data = binding.get("data") if isinstance(binding, dict) else None
+                token = data.get("id") if isinstance(data, dict) else None
+                attempt = dict(id=token, session=self.session, turn=batch["turn"], number=self.slot, call_id=key)
+                if (not isinstance(token, str) or not token
+                        or binding != dict(kind="event", type="firmhand.attempt", data=attempt)):
+                    raise self.error("Unexpected workspace attempt from agent.mld")
+                self.attempt = attempt
+            elif binding is not None:
+                raise self.error("Unexpected attempt for skipped tool")
             self.awaiting = key
-            return dict(self.service(name, packet), turn=batch["turn"], number=self.slot)
+            return dict(self.service(name, packet), turn=batch["turn"], number=self.slot, attempt=self.attempt)
         result = self.service(name, packet)
         if self.slot:
-            result["saved"] = self.awaiting
-            self.awaiting = None
+            result.update(saved=self.awaiting, attempt=self.attempt)
+            self.awaiting = self.attempt = None
         self.slot += 1
         return dict(result, turn=batch["turn"], number=packet["number"])
 
