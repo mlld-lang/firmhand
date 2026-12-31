@@ -24,13 +24,11 @@ exe @receive(gate) = [
   let @commands = @schedule[@key] ?? []
   => for @cmd in @commands => { ...@gate, id: @gate.last + @mx.for.index + 1, ...@cmd }
 ]
-exe @transport(entry) = [
-  if @entry.resume [ @report(@entry.resume) ]
-  @report(@entry.receipt)
-  => { state: @entry.state, receive: @receive, report: @report }
+exe @transport(entry, save) = [
+  => { ...@entry, receive: @receive, report: @report, save: @save }
 ]
-exe @leave(result) = [
-  let @closed = @closeOwner(@result.owner)
+exe @leave(result, save) = [
+  let @closed = @closeOwner(@result.owner, @save)
   @report(@result.outcome)
   => @closed
 ]

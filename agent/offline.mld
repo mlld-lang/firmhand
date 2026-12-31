@@ -1,3 +1,4 @@
+import { @projectSlot, @projection } from "./projection.mld"
 import { @recipient, @eventRef, @permittedCall } from "./event-view.mld"
 import { @paired, @slot, @toolItem } from "./batch-evidence.mld"
 
@@ -79,11 +80,15 @@ exe @batch(grant, log, query, events, turn, end, hidden) = [
     let @call = @calls.find(@item.call_id == @id) ?? { call_id: @id }
     let @step = @slot(@records, @prior.next, @key, true, @hidden, @call, true)
     let @view = @permittedCall(@grant, @ref, @key, @step)
-    let @selected = @view && (@query.op == "calls" || @query.ref == @view.ref)
+    let @selected = @view && (@query.op != "exchange" || @query.ref == @view.ref)
     let @next = { ...@prior, next: @step.next, index: @index + 1 }
     if !@selected => continue @next
     let @detail = @query.op == "exchange" ? @exchange(@log, @call, @step, @view.withheld) : {}
-    continue { ...@next, calls: [...@prior.calls, { ...@view, ...@detail }] }
+    let @row = match [
+      @query.op == "events" => @projectSlot(@grant, @view, @step, @key.number)
+      * => { ...@view, ...@detail }
+    ]
+    continue { ...@next, calls: [...@prior.calls, @row] }
   ]
   if @rows.next != @records.length [ bail "Unexpected trailing evidence" ]
   => @rows.calls
@@ -150,6 +155,15 @@ exe @read(grant, query) = [
     => @batch(@grant, @log, @query, @events, @turn, @end, @hidden)
   ]
   let @calls = @groups.flat()
+  if @query.op == "events" [
+    let @visible = @grant.role == "owner" ? @turns : []
+    let @openings = for @turn in @visible [
+      let @ref = @eventRef(@session, @events.at(@turn.at - 1))
+      let @usage = @usageView(@session, @events[@turn.at])
+      => [{ kind: "turn_accepted", ref: @ref, turn: @turn.turn }, { kind: "usage", ...@usage }]
+    ]
+    => @projection(@grant, @events, @openings.flat(), @calls)
+  ]
   if @query.op == "calls" [ => { status: "ok", calls: @calls } ]
   if @calls.length != 1 [ => { status: "unavailable" } ]
   => { status: "ok", exchange: @calls[0] }
@@ -164,4 +178,12 @@ exe @readHistory(session, query) = [
   => @result.ok ? @result.value : { status: "unavailable" }
 ]
 
-export { @readHistory }
+>> Pull from one verified cut. No registration, subscriber acknowledgement or writer-side queue.
+exe @applicationView(session) = [
+  let @grant = @recipient(@session)
+  if !@grant [ => { status: "denied" } ]
+  let @result = try @read(@grant, { op: "events" })
+  => @result.ok ? @result.value : { status: "unavailable" }
+]
+
+export { @readHistory, @applicationView }

@@ -1,4 +1,4 @@
-import { @poll, @finishInteraction } from "./app/interaction.mld"
+import { @beginInteraction, @poll, @finishInteraction, @recordOutcome } from "./app/interaction.mld"
 import { @warming, @settled } from "./warm.mld"
 import { @turnLimit, @price } from "./usage.mld"
 import { @privateInput } from "./side.mld"
@@ -389,8 +389,11 @@ exe @drive(start, harness, services, control = null) = [
     if !@same || @accepted.phase != "running" || @cfg.chat || @start.series [
       bail "Expected one accepted interaction at the current checkpoint"
     ]
+    @beginInteraction(@control)
   ]
-  => @turns(@start, @cfg, @harness, @services, @control)
+  let @result = @turns(@start, @cfg, @harness, @services, @control)
+  if @control && @result.outcome [ @recordOutcome(@control.save, @result.outcome) ]
+  => @result
 ]
 
 export { @drive }

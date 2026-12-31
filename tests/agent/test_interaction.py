@@ -11,7 +11,7 @@ from firmhand.host import driver
 
 from . import test_handoff as hosts
 from .handoff_project import checkpoint, writer_command
-from .support import history_events
+from .support import application_view, history_events
 
 handoff = hosts.handoff
 host_env = hosts.host_env
@@ -32,12 +32,32 @@ def commands(request, project, handoff, host_env, tmp_path, monkeypatch):
         source = entry.read_text().replace("const @start = @openSession", '''
 const @accepted = @enter(@data.id, @data.meta.session_id, @data.restored.turn ?? 0,
                          @data.args.session, @initial.questions[0])
-const @control = @transport(@accepted)
+const @control = @transport(@accepted, @save)
 const @start = @openSession''')
         source = source.replace("@harness, null)", "@harness, null, @control)")
-        source = source.replace("=> { ...@result, session:", "@leave(@result)\n=> { ...@result, session:")
+        source = source.replace("=> { ...@result, session:", "@leave(@result, @save)\n=> { ...@result, session:")
     else:
+        # Bind the private control's save capability only on this disposable host.
+        monkeypatch.setitem(driver.HOSTED.functions, "lifecycle", ["wire"])
+
+        class Batch(driver.HostedBatch):
+            def __call__(self, name, arg):
+                if name == "lifecycle" and not self.closing and not self.awaiting:
+                    return self.service(name, arg)
+                return super().__call__(name, arg)
+
+        monkeypatch.setattr(driver, "HostedBatch", Batch)
+        start += 'import { @lifecycle } from @firmhand/driver\n'
+
         class Owner(driver.Driver):
+            def host_service(self, name, value, deadline):
+                if name == "lifecycle":
+                    records = json.loads(value)["records"]
+                    assert all(row["type"] == "firmhand.lifecycle" for row in records)
+                    self.history.record(records)
+                    return True
+                return super().host_service(name, value, deadline)
+
             def submit(self, messages, **kwargs):
                 if not hasattr(self, "entry"):
                     session = self.host.h.name
@@ -53,9 +73,11 @@ const @start = @openSession''')
 
         monkeypatch.setattr(driver, "Driver", Owner)
         entry = root / "hosted-agent.mld"
-        source = entry.read_text().replace("@drive(@input.sdk, null, @services)",
-                                           "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted))")
-        source = source.replace("const @discard =", "@leave(@result)\nconst @discard =")
+        source = entry.read_text().replace(
+            "@drive(@input.sdk, null, @services)",
+            "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted, @lifecycle))",
+        )
+        source = source.replace("const @discard =", "@leave(@result, @lifecycle)\nconst @discard =")
     entry.write_text(start + source)
 
     def run(script, *, session=None, task="Begin.", status="completed", code=0):
@@ -114,6 +136,22 @@ def test_steer_between_slots(commands, handoff, agent_mlld):
     assert str(redirected["input"]).count("Redirect.") == str(final["input"]).count("Redirect.") == 2
     assert hosts.attempt_trace(session, history_events(session)) == (2, 2)
     assert checkpoint(agent_mlld, session)["turn"] == 3
+    view = application_view(session)
+    assert view["status"] == "ok", view
+    rows = view["events"]
+    assert [row["kind"] for row in rows] == [
+        "session_started", "input_accepted", "turn_accepted", "usage", "tool_attempt", "tool_result",
+        "input_accepted", "input_accepted", "tool_result", "turn_accepted", "usage", "tool_attempt", "tool_result",
+        "turn_accepted", "usage", "final", "session_ended",
+    ]
+    assert all(row["interaction"] == submit["interaction"] for row in rows[1:-1])
+    assert [row["input_id"] for row in rows if row["kind"] == "input_accepted"] == [
+        decision["input_id"] for decision in (submit, one, two)
+    ]
+    assert rows[8]["status"] == "not_started" and "attempt" not in rows[8] and rows[8]["slot"] == 2
+    assert rows[-2]["submission"] == submit["input_id"] and rows[-2]["reason"] == "done"
+    assert view["snapshot"]["checkpoint"] == rows[-1]["ref"]
+    assert not any(private in json.dumps(view) for private in ("Begin.", "Redirect.", "Finished.", "effects"))
 
 
 @pytest.mark.parametrize("gate,requests,started", [("request:1:0", 0, 0), ("batch:1:0", 1, 0), ("batch:1:1", 1, 1)])
@@ -137,6 +175,17 @@ def test_interrupt_boundaries(commands, handoff, agent_mlld, gate, requests, sta
     events = history_events(session)
     assert hosts.attempt_trace(session, events) == (started, started)
     assert "Too late." not in str(events)
+    view = application_view(session)
+    rows = view["events"]
+    assert view["snapshot"]["turn"] == requests and view["snapshot"]["final"] == rows[-2]
+    requested, = [row for row in rows if row["kind"] == "interrupt_requested"]
+    assert requested["interaction"] == final["interaction"]
+    assert requested.get("slot") == (started if requests else None)
+    assert rows[0]["turn"] == 0 and rows[-2]["turn"] == requests
+    assert rows[-2]["kind"] == "final" and rows[-2]["reason"] == "interrupted" and rows[-2]["status"] == "stopped"
+    assert rows.index(requested) < len(rows) - 2
+    assert sum(row["kind"] == "tool_attempt" for row in rows) == started
+
     if requests:
         saved = checkpoint(agent_mlld, session)
         assert saved["turn"] == 1 and not saved.get("recovery")
@@ -150,7 +199,9 @@ def test_failure_stops_before_another_request(commands, handoff, monkeypatch):
         fakes.send_json(handler, 400, {"error": {"message": "invalid"}})
 
     monkeypatch.setattr(fakes, "send_sse", reject)
-    _, records = commands({}, status="failed", code=1)
+    session, records = commands({}, status="failed", code=1)
+    final = application_view(session)["snapshot"]["final"]
+    assert final["turn"] == 0 and final["status"] == "failed" and "invalid" not in str(final)
     assert len(server.requests) == 1
     assert records[-1]["turn"] == 0 and records[-1]["reason"] == "failed"
 
@@ -195,6 +246,14 @@ def test_resume_after_lost_reply(commands, project, handoff, host_env, tmp_path,
     stale = dict(op="interrupt", instance=opened["instance"])
     _, (again, submit, rejected, end) = commands({"request:3:0": [stale]}, session=session, task="Another.")
     assert again["instance"] != opened["instance"] and submit["interaction"] != accepted["interaction"]
+    rows = application_view(session)["events"]
+    assert [row["instance"] for row in rows if row["kind"] == "session_resumed"] == [
+        opened["instance"], again["instance"],
+    ]
+    turns = [row for row in rows if row["kind"] == "turn_accepted"]
+    assert [row.get("interaction") for row in turns] == [None, accepted["interaction"], submit["interaction"]]
+    assert [row["submission"] for row in rows if row["kind"] == "final"] == [final["submission"], end["submission"]]
+
     assert rejected["reason"] == "wrong_owner" and end["turn"] == 3
     assert len(server.requests) == 3 and server.requests[-1]["input"][-1] == hosts.message("Another.")
     assert Path("ledger.txt").read_text() == "initial\nentry\n" and not Path("third.txt").exists()

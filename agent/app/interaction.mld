@@ -1,8 +1,11 @@
+import { @persist } from "../session.mld"
+
 >> Only the lock holder constructs this state, after checking the exact session, account and workspace.
 >> A new instance never inherits commands from an earlier owner, even at the same checkpoint.
 exe @owner(session, cache, turn, resuming) = [
   let @phase = @resuming ? "opening" : "idle"
-  => { session: @session, cache: @cache, instance: @uuid(), turn: @turn, last: 0, phase: @phase }
+  => { session: @session, cache: @cache, instance: @uuid(), turn: @turn, last: 0, phase: @phase,
+       opening: @resuming ? "session_resumed" : "session_started" }
 ]
 
 exe @target(state) = [
@@ -45,6 +48,40 @@ exe @command(state, cmd, point = null) = [
   => { state: @next, receipt: @accepted }
 ]
 
+>> Only the verified owner has a save capability. Store identities, never the command, input or provider answer.
+exe @lifecycle(state, fields) = [
+  let @data = { instance: @state.instance, ...@fields }
+  => { kind: "event", type: "firmhand.lifecycle", data: @data }
+]
+
+exe @beginInteraction(control) = [
+  let @active = @control.state
+  let @open = @lifecycle(@active, { kind: @active.opening, turn: @active.turn })
+  let @accepted = @lifecycle(@active, { kind: "input_accepted", op: "submit", interaction: @active.interaction,
+                                       input_id: @active.submission })
+  @persist(@control.save, { records: @active.opening ? [@open, @accepted] : [@accepted] })
+
+  if @control.resume [ @control.report(@control.resume) ]
+  @control.report(@control.receipt)
+  => true
+]
+
+exe @recordDecision(control, receipt, gate) = [
+  if @receipt.status == "rejected" [ => null ]
+  let @inputEvent = @receipt.op == "steer"
+  let @position = @gate.slot == null ? {} : { slot: @gate.slot }
+  let @fields = { kind: @inputEvent ? "input_accepted" : "interrupt_requested", op: @receipt.op,
+                  interaction: @gate.interaction, turn: @gate.turn, ...@position, "input_id"?: @receipt.input_id }
+
+  => @persist(@control.save, { records: [@lifecycle(@control.state, @fields)] })
+]
+
+exe @recordOutcome(save, outcome) = [
+  let @fields = { kind: "final", interaction: @outcome.interaction, submission: @outcome.submission,
+                  turn: @outcome.turn, status: @outcome.status, reason: @outcome.reason }
+  => @persist(@save, { records: [@lifecycle(@outcome, @fields)] })
+]
+
 >> Poll only the trusted owner's transport. Never send it prompts, tool arguments or provider material.
 exe @poll(control, state, point, turn, slot = null) = [
   if !@control || @state.phase == "stopping" [ => @state ]
@@ -57,6 +94,7 @@ exe @poll(control, state, point, turn, slot = null) = [
     let @prior = @input ?? { state: @state, index: 0 }
     if @prior.index == @commands.length => done @prior.state
     let @step = @command(@prior.state, @commands[@prior.index], @point)
+    @recordDecision(@control, @step.receipt, @gate)
     @control.report(@step.receipt)
     continue { state: @step.state, index: @prior.index + 1 }
   ]
@@ -83,9 +121,13 @@ exe @finishInteraction(state, turn, result) = [
   => { ...@result, owner: @idle, outcome: @outcome }
 ]
 
-exe @closeOwner(state) = [
+exe @closeOwner(state, save = null) = [
   if ["running", "stopping"].includes(@state.phase) [ bail "Interaction still active" ]
+  if @save && @state.phase == "idle" [
+    let @end = @lifecycle(@state, { kind: "session_ended", turn: @state.turn })
+    @persist(@save, { records: [@end] })
+  ]
   => { ...@state, phase: "closed" }
 ]
 
-export { @owner, @command, @poll, @finishInteraction, @closeOwner }
+export { @owner, @command, @beginInteraction, @poll, @finishInteraction, @recordOutcome, @closeOwner }

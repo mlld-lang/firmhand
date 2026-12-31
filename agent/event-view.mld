@@ -39,4 +39,14 @@ exe @permittedCall(grant, batch, key, step) = [
        command_failures: @known ? @codes : null }
 ]
 
-export { @recipient, @eventRef, @permittedCall }
+>> A live transport can drop the entire update. Never wait for a reader or retain a provider frame for catch-up.
+exe @transientProgress(owner, turn, phase, ready) = [
+  let @grant = @recipient(@owner.session)
+  if @grant.role != "owner" || @grant.cache != @owner.cache || @ready != true [ => null ]
+  if @owner.phase != "running" || !@owner.interaction || !@turn.isNumber() [ => null ]
+  if !["thinking", "writing"].includes(@phase) [ => null ]
+  => { kind: "progress", transient: true, session: @owner.session, instance: @owner.instance,
+       interaction: @owner.interaction, turn: @turn, phase: @phase }
+]
+
+export { @recipient, @eventRef, @permittedCall, @transientProgress }

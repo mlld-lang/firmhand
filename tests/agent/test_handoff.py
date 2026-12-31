@@ -16,7 +16,7 @@ from firmhand.host import driver
 
 from . import handoff_project
 from .handoff_project import bind_fray_project, checkpoint, influence_rules, policy_files, snapshot, writer_command
-from .support import history_events, read_history, replay_screen
+from .support import application_view, history_events, read_history, replay_screen
 
 project = handoff_project.project
 
@@ -320,6 +320,12 @@ def test_reused_call_and_source_get_new_attempts(handoff, fray, host):
     first, second = read_history(session)["calls"]
     assert first["ref"]["call_id"] == second["ref"]["call_id"] and first["ref"] != second["ref"]
     assert first["attempt"] != second["attempt"] and first["receipt"] != second["receipt"]
+    events = application_view(session)["events"]
+    assert len({row["ref"]["event"] for row in events}) == len(events)
+    results = [row for row in events if row["kind"] == "tool_result"]
+    assert [row["ref"] for row in results] == [first["receipt"], second["receipt"]]
+    assert [row["call"] for row in results] == [first["ref"], second["ref"]]
+
     for call in (first, second):
         exchange = read_history(session, dict(op="exchange", ref=call["ref"]))["exchange"]
         assert exchange["attempt"] == call["attempt"]
@@ -927,6 +933,16 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
     done, unknown, untouched_slot = view["calls"]
     assert [row["status"] for row in view["calls"]] == ["completed", "unknown", "not_started"]
     assert done["receipt"] and done["attempt"] != unknown["attempt"] and "receipt" not in unknown
+    cut = application_view(session)
+    assert cut["snapshot"]["calls"] == [dict(call, slot=i) for i, call in enumerate(view["calls"], 1)]
+    assert [row["kind"] for row in cut["events"]] == [
+        "turn_accepted", "usage", "tool_attempt", "tool_result", "tool_attempt",
+    ]
+    assert cut["events"][-1]["attempt"] == unknown["attempt"]
+    assert cut["events"][-1]["ref"] == cut["snapshot"]["checkpoint"]
+    restricted = application_view(session, role="progress", attempts=[unknown["attempt"]])
+    assert restricted["snapshot"] == {"calls": [dict(attempt=unknown["attempt"], status="unknown")]}
+
     assert "attempt" not in untouched_slot and "receipt" not in untouched_slot
     detail = read_history(session, dict(op="exchange", ref=done["ref"]))["exchange"]
     assert detail["result"] == read and detail["delivery"] is None
@@ -966,6 +982,11 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
     check_project_requests(server.requests, session, decoy, read, tail)
     offline = snapshot(sessions), snapshot(root / ".llm/tapes")
     assert read_history(session)["calls"][:3] == view["calls"]
+    reopened = application_view(session)
+    assert reopened["events"][:len(cut["events"])] == cut["events"]
+    assert reopened["snapshot"]["calls"][:3] == cut["snapshot"]["calls"]
+    assert application_view(session, role="progress", attempts=[unknown["attempt"]]) == restricted
+
     assert read_history(session, role="progress", attempts=[unknown["attempt"]]) == limited
     assert read_history(session, dict(op="exchange", ref=done["ref"]))["exchange"] == detail
     usage = read_history(session, dict(op="usage"))["usage"]

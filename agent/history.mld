@@ -83,7 +83,19 @@ exe @recover(query, opening, reply, tail, restored) = [
      @output.length != @batch.output_count || @restored.items.slice(-@output.length) != @output [
     bail "Invalid pending assistant turn"
   ]
-  let @events = @tail.filter(@item.producer == "host")
+  >> A steering or interrupt decision at a batch gate is not evidence of another dispatch or receipt.
+  let @host = @tail.filter(@item.producer == "host")
+  let @events = for @event in @host [
+    if @event.type == "firmhand.lifecycle" [
+      let @data = @event.payload.data
+      let @steer = @data.kind == "input_accepted" && @data.op == "steer"
+      if @data.turn != @batch.turn || (!@steer && @data.kind != "interrupt_requested") [
+        bail "Unexpected pending interaction boundary"
+      ]
+      skip
+    ]
+    => @event
+  ]
   if @batch.attempts != null && @batch.attempts != true [ bail "Invalid batch format" ]
   >> The first attempt-aware writers didn't mark the batch. Never fall back slot-by-slot.
   let @attempts = @history.select({ ...@query, type: "firmhand.attempt" }).map(@item.payload.data.id)
