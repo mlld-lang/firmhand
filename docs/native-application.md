@@ -337,11 +337,12 @@ workspace grants, I/O and writer exclusion. The launcher closes the old owner be
 
 A fresh session starts idle. Rejections leave the state unchanged and return `rejected` with `wrong_owner`,
 `wrong_interaction`, `stale_command`, `closed`, `unknown_command`, `not_opening`, `not_idle`, `not_running`,
-`not_steerable` or `empty_input`. The host supplies the accepted submission to its normal transcript writer.
-Only then pass `{state, receipt, resume, receive, report, save}` to the private drive. `receipt` is the accepted
+`not_steerable`, `invalid_images` or `empty_input`. The host writes the accepted submission to its normal transcript.
+Only then pass `{state, receipt, input, resume, receive, report, save}` to the private drive. `receipt` is the accepted
 submission and `resume` the optional resume receipt. The trusted `save` callback takes a JSON packet of lifecycle
-records and returns true only after the conversation writer acknowledges the batch. The drive saves identifiers
-before reporting acceptance, saves gate decisions before reporting them, and saves the final before returning.
+records and returns true only after the conversation writer acknowledges the batch. The drive saves private inputs
+and identifiers before reporting acceptance, saves gate decisions before reporting them, and saves the final
+before returning.
 Do not run a chat prompt loop or a series of canned follow-ups inside that drive.
 
 `receive` drains a finite list before each request and at batch slot zero and after each acknowledged result.
@@ -380,6 +381,61 @@ failure or handoff, report what the owner can establish:
   draft, preserving order and attachments. Sending it requires a new submission.
 - **Uncertain:** delivery may have occurred. Surface the uncertainty; never infer non-delivery from a lost reply
   or automatically resubmit the input.
+
+#### Private owner request evidence
+
+[Delivery tracking](../agent/app/delivery.mld) is part of the bounded command binding, not a second queue.
+The writer acknowledges `firmhand.input` events before the owner advances. The verified session directory,
+cache identity, owner instance and interaction scope each event. Account checks precede returning a private view.
+The provider receives the normal transcript, never the input IDs or receipt records.
+
+| Evidence at stop or handoff | Result |
+| --- | --- |
+| `accepted` only, including a steer held at a tool gate | Known unsent: return an editable draft |
+| `sending` with a fresh attempt ID and ordered input IDs | Uncertain until a matching durable witness |
+| `delivered` for that attempt after a completed or incomplete provider reply | Delivered, even if later work fails |
+
+A local editor acknowledgement, a user record and a successful socket write are not delivery evidence.
+A retry of an active request gets another attempt, not new input IDs. A transport failure or lost acknowledgement
+can leave uncertainty even when the provider actually received the input. Do not retry as part of recovery.
+
+On stop the private outcome's `delivery` contains `delivered` and `uncertain` ID lists and ordered `drafts` with
+`input_id`, original `text` and `images` (immutable session snapshot references). The authorized `resume` receipt
+can report the last interaction's view, including when no first turn finished. These are not progress events.
+Never put a draft back into provider context automatically. An explicit new submit starts a new interaction with
+new IDs. Forks do not inherit the original owner's pending inputs.
+
+#### Live steering evidence
+
+The streaming controller writes the same `firmhand.input` facts to the session tape. It records the original
+submission before starting the worker, queued drafts before offering them to the socket, and a fresh attempt
+before every live write. An ordinary WebSocket request is witnessed by its `response.created`. For streamed HTTP,
+the first nonempty answer text on that request is a witness even if the user stops the reply. Without text, wait
+for the correlated reply. Transport activity, local staging and a saved transcript alone are not witnesses.
+The WebSocket successor commits the steer independently of saving its parent's assistant turn.
+
+The [WebSocket API](https://developers.openai.com/api/reference/resources/responses/websocket-events#response.steer)
+assigns IDs at acceptance. Send one unacknowledged steer at a time per connection. After acceptance, another
+can be sent without waiting for the continuation. Bind the provider ID to that specific local submission and
+parent, never to the text. A duplicate receipt cannot acknowledge the next submission.
+
+| Evidence | Live steering state |
+| --- | --- |
+| Waiting locally, no send attempted | Pending; known unsent on stop |
+| Send attempted, including a possible partial write | Pending; uncertain if interrupted |
+| `response.steer.accepted` or `response.steer.pending` | Provider queued; still uncertain on disconnect |
+| Correlated `response.steer.failed` | Not committed; eligible for the normal follow-up path |
+| Matching successor `response.created` | Committed, even if the rest of that response is lost |
+
+For a tool call, send the saved outputs on the same socket with the parent response ID. The provider adds its
+queued input; do not include it again. A missing commitment ends the interaction without replaying the steer
+through HTTP fallback, the next turn or the draft editor. The browser identifies uncertain submissions separately.
+Ordinary retries after commitment still use conversation history, not a new steering submission.
+
+The authorized browser client can offer **Edit draft** on reopening the same session with the same destination.
+This only copies the text and ordered images into the editor. It never sends them. Withdrawn drafts are excluded;
+uncertain inputs produce a separate notice. The session-open view is not part of public history, the waiting
+queue, or the provider request. The private owner can read the same evidence on an authorized exact-ID handoff.
 
 ### Headless output
 

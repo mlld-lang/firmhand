@@ -104,7 +104,8 @@ const @ops = [
 ]
 >> direct.sh releases the reply only after the whole record batch has been written.
 const @last = (@packet.records ?? []).slice(-1)[0]
-const @bound = @last.type == "firmhand.attempt" || @last.type == "firmhand.receipt"
+const @bindings = ["firmhand.attempt", "firmhand.receipt", "firmhand.input"]
+const @bound = @bindings.includes(@last.type)
 const @ack = { ...@receipt, value: @bound ? @last : true }
 show @ops.filter(@item != null).join(" ")
 => { method: "host:result", id: 2, params: @ack }

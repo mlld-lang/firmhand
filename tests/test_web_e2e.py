@@ -726,6 +726,7 @@ def test_web_e2e_the_page_an_error_names_can_be_opened(tmp_path, isolated_home, 
         said = "(() => { const r = document.querySelector('.receipt.err').cloneNode(true); "
         said += "r.querySelector('.again')?.remove(); return r.textContent; })()"     # less its "Try again"
         assert chrome_page.eval(said).endswith("credits.")
+        assert "Not resent" in chrome_page.eval("document.querySelector('.receipt.uncertain').textContent")
     finally:
         httpd.shutdown()
         httpd.server_close()

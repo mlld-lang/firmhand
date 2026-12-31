@@ -1748,14 +1748,22 @@ function showEvent(ev) {
         ...image, url: image.url || `data:image/png;base64,${image.data}`,
       })));
       drawThumbs();
-      for (const text of ev.texts) {
-        const i = view.waiting.findIndex((n) => n.dataset.text === text);
+      for (const [index, text] of ev.texts.entries()) {
+        const key = ev.draft_ids?.[index];
+        const i = view.waiting.findIndex((n) => key ? n.dataset.id === key : n.dataset.text === text);
         if (i !== -1) view.waiting.splice(i, 1)[0].remove();
       }
       syncOutbox();
-      notice("Queued messages were not sent; they are back in the input.");
+      notice("Unsent messages are back in the input.");
       break;
     }
+    case "input_uncertain":
+      showUncertain(ev.count);
+      break;
+    case "steering_uncertain":
+      removeWaiting(ev);
+      add(el("div", "receipt uncertain", "Steering delivery uncertain. Not resent: " + ev.text));
+      break;
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
       break;
@@ -2025,6 +2033,11 @@ function withLinks(node, text) {
     node.append(a);
   }
   return node;
+}
+
+function showUncertain(count) {
+  const inputs = count === 1 ? "1 input" : `${count} inputs`;
+  add(el("div", "receipt uncertain", `${inputs} may have been delivered. Not resent.`));
 }
 
 function drawHistory(history, busy = false) {
@@ -3646,6 +3659,25 @@ async function openSession(id, carry = false) {
   if (location.hash !== `#${id}`) history.pushState(null, "", `#${id}`);    // Back goes to the one before
   setState(null);
   drawHistory(data.history, atWork(data.state));
+  if (data.delivery?.uncertain?.length) {
+    showUncertain(data.delivery.uncertain.length);
+  }
+  for (const draft of data.delivery?.drafts || []) {
+    const row = el("div", "receipt", "Not sent: " + draft.text + " ");
+    const edit = el("button", "", "Edit draft");
+    edit.onclick = () => {
+      if (view.session !== id) return;
+      restoreUserMessage(draft.text);
+      view.images.push(...draft.images);
+      drawThumbs();
+      keepDraft();
+      row.remove();
+      input.focus();
+    };
+    row.append(edit);
+    add(row);
+  }
+
   setState(data.state);
   window.firmhandSuggestions?.resume();
   // Focus the loaded conversation now, not after the stream handshake: the person may navigate while it connects.

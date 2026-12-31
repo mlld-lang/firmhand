@@ -57,7 +57,8 @@ def test_a_message_steered_at_a_tool_call_waits_for_the_next_call(tmp_path):
         srv.close()
     assert status == "replied" and reply == "Done, and noted."
     second = json.dumps(srv.creates[1]["input"])
-    assert "also note this" in second and second.index("function_call_output") < second.index("also note this")
+    assert "also note this" not in second and "function_call_output" in second
+    assert str(transcript(h)).count("also note this") == 1
     assert agent.take_inbox() == []
 
 
@@ -157,22 +158,25 @@ def test_stream_checkpoints_each_steered_response_before_reading_the_next(tmp_pa
 
 
 @pytest.mark.parametrize("first", [[], [say("First")]])
-def test_dropped_steered_continuation_retries_from_checkpoint(tmp_path, first):
-    srv = FakeResponsesWS([{"output": first, "hold": True, "disconnect": True}, [say("Recovered")]])
+@pytest.mark.parametrize("ack", [False, True])
+def test_dropped_steer_is_uncertain_without_successor(tmp_path, first, ack):
+    srv = FakeResponsesWS([{"output": first, "hold": True, "ack": ack, "disconnect": True}, [say("Fresh")]])
     try:
-        root, client = streaming_client(tmp_path, srv, stream_max_retries=0)
-        assert run_and_steer(client, srv, "start", "change course") == ("replied", "Recovered")
+        root, client = streaming_client(tmp_path, srv, stream_max_retries=1)
+        notices = []
+        client.observer = lambda kind, data: notices.append(kind)
+        status, message = run_and_steer(client, srv, "start", "change course")
+        assert status == "error" and "uncertain" in message
+        assert notices.count("steering_uncertain") == 1 and "delivered" not in notices
+        assert len(srv.creates) == len(srv.steers) == 1 and not srv.http
+        assert "change course" not in str(transcript(root)) and not client.take_inbox()
+        if first:
+            assert "First" in str(transcript(root))
+        assert client.submit("fresh input") == ("replied", "Fresh")
+        assert len(srv.creates) == 2 and len(srv.steers) == 1 and not srv.http
+        assert "change course" not in str(srv.creates[1])
     finally:
         srv.close()
-    assert len(srv.creates) == len(srv.http) == len(srv.steers) == 1
-    for history in (srv.http[0]["input"], transcript(root)):
-        text = str(history)
-        assert text.count("change course") == 1
-        if first:
-            assert text.count("First") == 1 and text.index("First") < text.index("change course")
-    assert meta(root)["turn"] == meta(root)["model_calls"] == 2 and meta(root)["input_tokens"] == 110
-    assert meta(root)["cost_usd"] == pytest.approx(0.0014)
-    assert not client.take_inbox() and client._ws_off
 
 
 @pytest.mark.parametrize("options,stop", [({"max_turns": 1}, "stopped_max_turns"),
@@ -198,11 +202,69 @@ def test_stream_steering_at_a_tool_waits_until_after_the_result(tmp_path):
     finally:
         srv.close()
     second = str(srv.creates[1]["input"])
-    assert second.count("change course") == 1 and second.index("function_call_output") < second.index("change course")
+    assert "change course" not in second and "function_call_output" in second
+    assert srv.connections[0] is srv.connections[1] and srv.creates[1]["previous_response_id"] == "resp1"
+    assert str(transcript(root)).count("change course") == 1
     assert meta(root)["tool_calls"] == 1 and meta(root)["turn"] == 2 and not client.take_inbox()
 
 
+def test_serial_receipts_do_not_wait_for_commit_or_match_duplicate_text(tmp_path):
+    srv = FakeResponsesWS([{"output": [say("First")], "hold": True, "count": 2, "duplicate": True,
+                            "continue": [say("Second")]}])
+    try:
+        root, client = streaming_client(tmp_path, srv)
+        ids = []
+        client.observer = lambda kind, data: ids.append(data["queue_id"]) if kind == "delivered" else None
+
+        def steer():
+            assert srv.holding.wait(10)
+            for key in ("private-one", "private-two"):
+                client.queue_message("same message", queue_id=key)
+
+        worker = threading.Thread(target=steer, daemon=True)
+        worker.start()
+        assert client.submit("start") == ("replied", "Second")
+        worker.join(5)
+        assert ids == ["private-one", "private-two"]
+        assert len(srv.creates) == 1 and not srv.http
+        assert srv.steers == [dict(type="response.steer", previous_response_id="resp1", input="same message")] * 2
+        assert str(transcript(root)).count("same message") == 2 and not client.take_inbox()
+    finally:
+        srv.close()
+
+
+def test_only_one_unacknowledged_steer_and_late_failure_by_id():
+    from firmhand.runtime import providers
+    from firmhand.runtime.agent import PendingMessage
+
+    class Socket:
+        sent = []
+
+        def send_json(self, event):
+            self.sent.append(event)
+
+    socket = Socket()
+    live = providers._Steering(socket)
+    first, second = [PendingMessage("same", [], key) for key in ("a", "b")]
+    live.offer(first)
+    live.offer(second)
+    live.created({"id": "parent"})
+    assert len(socket.sent) == 1
+    receipt = dict(id="one", previous_response_id="parent")
+    live.receipt(dict(type="response.steer.accepted", steer=dict(receipt, previous_response_id="wrong")))
+    assert len(socket.sent) == 1
+    live.receipt(dict(type="response.steer.accepted", steer=receipt))
+    assert len(socket.sent) == 2
+    live.receipt(dict(type="response.steer.accepted", steer=receipt))
+    live.receipt(dict(type="response.steer.failed", steer=receipt))
+    live.receipt(dict(type="response.steer.failed", steer=receipt))
+    assert live.unresolved() == [second]
+    live.receipt(dict(type="response.steer.accepted", steer=dict(receipt, id="two")))
+    assert live.created({"id": "next", "previous_response_id": "parent"}) == [second]
+
+
 def test_steered_service_error_retries_only_the_continuation(tmp_path, monkeypatch):
+
     events = fake_ws.stream_events
 
     def fail_second(response):

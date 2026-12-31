@@ -18,8 +18,8 @@ from .connection import Stop, endpoint, provider_project
 from .exchange import DISPLAY, HOSTED, Exchange, HostedBatch, display_event, retry_event
 from .history import History, HistoryError, interpreter, redact_results
 from .sessions import conversation, has_history, native_context, status_facts
-from .stream_history import Recorder, restore
-from .transfer import Destination
+from .stream_history import Recorder, StreamInputs, restore
+from .transfer import Destination, history_tag, identity
 from .workspace import WorkspaceTools
 
 
@@ -134,12 +134,14 @@ class StreamingClient(agent.StreamHost):
         info = agent.read_json(self.h / "session.json", {})
         self.history_key = info.get("history_session", self.h.name) if info.get("id") == self.h.name else None
         self.last_account = self.recovery = None
+        self.inputs = self.input_recovery = None
         self.committed_sha = None
         self.recorded_length = None
 
     @contextlib.contextmanager
     def _session_lock(self):
-        with super()._session_lock():
+        lock = super()._session_lock()
+        with self.inputs.hold(lock) if self.inputs else lock:
             before = self.transcript_sha
             self.submission_account = None
             try:
@@ -152,17 +154,44 @@ class StreamingClient(agent.StreamHost):
 
     def save_revision(self, previous):
         # A rewind, shared shell result, cancelled draft or failed edit can change the working copy
-        # without a provider completion. The writer is closed here but the session lock is still held.
+        # without a provider completion. The session lock is still held.
         if not self.history_key or not self.transcript_sha:
             return
-        if not self.meta["turn"] or self.meta.get("transcript_sha") != self.transcript_sha:
+        # A first reply stopped mid-sentence has no completed turn, but does have a witnessed prompt.
+        if not self.meta["turn"] and (not self.inputs or self.inputs.staged or not self.items):
+            return
+        if self.meta.get("transcript_sha") != self.transcript_sha:
             return
         # Never bind a local edit to a destination merely proposed by a preflight or cancelled prompt.
         account = self.submission_account or self.last_account
         if account == self.last_account and self.transcript_sha in (previous, self.committed_sha):
             return
-        with pinned_project(AGENT_DIR), conversation(interpreter(), self.h) as history:
+        with pinned_project(AGENT_DIR), self.writer() as history:
             Recorder(self, history, account).revise()
+
+    def writer(self):
+        if self.inputs and self.inputs.history:
+            return contextlib.nullcontext(self.inputs.history)
+        return conversation(interpreter(), self.h)
+
+    def recover_inputs(self):
+        saved = self.input_recovery
+        if saved and saved.get("recipient") == "web" and saved["account_tag"] == history_tag(self, *identity(self)):
+            return saved["view"]
+
+    def begin_inputs(self, draft, recipient):
+        if not self.history_key:
+            return
+        inputs = StreamInputs(self, self.destination.history, recipient)
+        inputs.accept(draft)
+        inputs.staged.append(draft.id)
+        self.inputs = inputs
+        self.input_recovery = None
+
+    def sending(self, body, key, cache_points=None):
+        super().sending(body, key, cache_points)
+        if self.inputs:
+            self.inputs.sending()
 
     def redact(self, items):
         return redact_results(items, self.withheld)
@@ -432,7 +461,7 @@ class StreamingClient(agent.StreamHost):
                            effort=cfg.get("reasoning_effort"))
         return options, items
 
-    def provider_request(self, kind):
+    def provider_request(self, kind, *, start=0):
         # SDKs and WebSocket steering still need a body for their own transport.
         options, items = self.request_inputs(kind)
         module, function = {
@@ -443,7 +472,7 @@ class StreamingClient(agent.StreamHost):
         }[self.provider.name]
         with self.private_planner() as planner:
             planner.on_wait = lambda *_: self._check_cancel()
-            body = planner.pure(module, function, cfg=options, items=items)
+            body = planner.pure(module, function, cfg=options, items=items[start:])
         self._check_cancel()
         points = None
         if self.provider.name == providers.ANTHROPIC:
@@ -626,18 +655,45 @@ class StreamingClient(agent.StreamHost):
                 raise
             return 1
 
+    def claim_steers(self, rows):
+        # A stop can arrive before the parent checkpoint. Neither committed nor uncertain rows are drafts.
+        with self._inbox_lock:
+            self._inbox[:] = [row for row in self._inbox if not any(row is sent for sent in rows)]
+
+    def uncertain_steers(self, rows):
+        self.steering_uncertain = True
+        self.claim_steers(rows)
+
+        for row in rows:
+            self.journal("steering_uncertain", queue_id=row.queue_id)
+            self.observe("steering_uncertain", queue_id=row.queue_id)
+
+    def tool_steered(self, rows):
+        # The parent batch has already checkpointed its results. Extend local context only at commit.
+        for row in rows:
+            self.append_prompt(row.text, row.images)
+        self.steered(rows)
+
     def run_turn(self, interactive=False):
+        self.steering_uncertain = False
         if not self.destination.tag:
             self.before_submit()
         with pinned_project(AGENT_DIR), contextlib.closing(History(interpreter(), project())) as planner:
             planner.withheld = self.withheld
             try:
+                if self.inputs:
+                    # On a hard stop this is our own uncommitted prompt, not an offline edit to replay.
+                    self.save_meta()
                 turn = StreamTurn(self, planner)
                 if self.history_key:
-                    with conversation(interpreter(), self.h) as tape:
+                    with self.writer() as tape:
                         turn.recorder = Recorder(self, tape, self.destination.history)
                         return turn.run()
                 return turn.run()
+            except BaseException:
+                if self.inputs and self.inputs.staged:
+                    self.discard_prompts(planner)
+                raise
             finally:
                 self.prompt_tail.clear()
 
@@ -651,17 +707,26 @@ class StreamTurn(WorkspaceTools):
         self.failure = None
         self.serial = 0
         self.chain = None
+        self.tool_parent = None
         self.steers = []
         self.results_at = None
         self.progress = progress.Reminder() if host.cfg.get("progress_updates") is True else None
 
     def read_ws(self, chain):
+        delta = None
+        if self.tool_parent:
+            body, _ = self.host.provider_request(self.host.meta["auth"], start=self.delta_start)
+            delta = body["input"]
+            results = [item.get("call_id") for item in delta if item.get("type") == "function_call_output"]
+            if results != [call["call_id"] for call in self.calls]:
+                raise HistoryError("Missing WebSocket continuation results")
+            self.host.sending(dict(body, previous_response_id=self.tool_parent), "input")
         self.chain = None
         try:
-            response, self.steers = next(chain)
+            response, self.steers, self.tool_parent = chain.send(delta)
         except StopIteration:
             raise providers.StreamInterrupted("Missing WebSocket continuation") from None
-        if self.steers:
+        if self.steers or self.tool_parent:
             self.chain = chain
         else:
             chain.close()
@@ -727,6 +792,9 @@ class StreamTurn(WorkspaceTools):
             _, event, data = display_event(write)
             last = time.monotonic()
             host._response_started = True
+            # Persist the provider's answer before displaying it: a stop can follow the first delta.
+            if sent is not None and host.inputs and event == "response.output_text.delta" and data["delta"]:
+                host.inputs.received()
             if event != "activity":
                 host._on_stream(event, data)
 
@@ -923,8 +991,12 @@ class StreamTurn(WorkspaceTools):
                 self.response = host._send_once(*self.credentials)
         except (agent.ModelError, providers.HTTPStatusError, providers.StreamFailure, providers.StreamInterrupted,
                 json.JSONDecodeError, *agent.NETWORK_ERRORS) as exc:
+            if host.steering_uncertain:
+                return {"failed": True}
             return self.failed_attempt(exc)
         self.credentials = None
+        if host.inputs:
+            host.inputs.received()
         self.phase = "received"
         prefix = dict(recorded=host.recorded_length, rows=len(host.items), slots=len(host.prompt_tail),
                       prompts=sum(host.prompt_tail))
@@ -1066,6 +1138,7 @@ class StreamTurn(WorkspaceTools):
             host.items.extend(self.items)
         else:
             self.results_at = len(host.items) + len(self.items)
+            self.delta_start = self.results_at
             self.start = host.accept_stream(self.response, self.items, self.text, self.progress, self.notices)
         return {"opened": host.meta["turn"]}
 
@@ -1102,7 +1175,7 @@ class StreamTurn(WorkspaceTools):
             if self.disposition != "empty":
                 host.prepare_stream_checkpoint(self.start, self.calls)
             return dict(status=status_facts(host), state=dict(edited=host.edited_pending),
-                        notices=[], interrupted=False)
+                        notices=[], interrupted=False, steering_uncertain=host.steering_uncertain)
         if name == "commit":
             return self.commit(packet)
         if name == "pause" and self.phase == "stream" and type(packet) in (float, int) and 0 <= packet < 3600:
@@ -1112,7 +1185,7 @@ class StreamTurn(WorkspaceTools):
             raise HistoryError("Unexpected provider request")
         if name == "request" and self.phase == "stream" and packet == {"op": "stream"}:
             if self.chain is None:
-                host.stage_stream()
+                host.stage_stream(host.inputs.staged if host.inputs else None)
             # Recovery can save metadata before the provider accepts the request. Only traces need the next ID.
             host.pending_turn = host.meta["turn"] + 1
             host.start_stream(self.progress if self.chain is None else None)
@@ -1177,6 +1250,8 @@ class StreamTurn(WorkspaceTools):
         status = outcome["status"]
         if outcome["discard"]:
             host.discard_prompts(self.planner)
+        if host.steering_uncertain:
+            return "error", "Steering delivery uncertain. Input was not resubmitted."
         if self.failure and status in ("unaccepted", "refused", "empty"):
             return self.failure
         if status in ("stopped_max_turns", "stopped_max_cost"):

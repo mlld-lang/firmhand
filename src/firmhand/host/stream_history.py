@@ -1,9 +1,14 @@
 """Store interactive provider views on the same conversation tape as the console."""
 from __future__ import annotations
 
+import contextlib
 import json
+import threading
+import uuid
 
-from .history import HistoryError
+from firmhand.runtime import agent, imagefiles
+
+from .history import HistoryError, interpreter
 from .sessions import conversation, pending_prefix, resume
 
 
@@ -16,6 +21,7 @@ def restore(host, binary, raw):
         saved = resume(history, meta, provider=provider, raw=raw)
         host.withheld.update(history.withheld)
         host.last_account = saved.get("account_tag")
+        host.input_recovery = saved.get("delivery")
         host.recovery = saved.get("recovery")
         source = saved["window"]["source"]
         if source == "view":
@@ -42,6 +48,90 @@ def restore(host, binary, raw):
             host.offline_notice = host.notes.pop()
         if host.recovery:
             host.recovery = (host.recovery, saved["items"], host.last_account)
+
+
+class StreamInputs:
+    """Append private transport evidence under the same lock and tape as the active conversation."""
+
+    def __init__(self, host, account, recipient):
+        self.host = host
+        self.scope = dict(recipient=recipient, session=host.h.name, cache=host.meta["session_id"], account_tag=account,
+                          instance=uuid.uuid4().hex, interaction=uuid.uuid4().hex)
+        self.lock = threading.RLock()
+        self.history = None
+        self.staged = []
+        self.events = []
+        self.names = {}
+        self.request = None
+        self.live = {}
+
+    @contextlib.contextmanager
+    def hold(self, session_lock):
+        # Admission precedes the worker, and another message can arrive between follow-up turns.
+        # During submit the UI shares the worker's writer rather than opening a second tape.
+        stack = contextlib.ExitStack()
+        try:
+            with self.lock:
+                stack.enter_context(session_lock)
+                # Never let an enclosing workspace become the tape root for a private web session.
+                with contextlib.suppress(FileExistsError):
+                    with (self.host.h / "mlld-config.json").open("x", encoding="utf-8") as config:
+                        config.write("{}")
+
+                tape = stack.enter_context(conversation(interpreter(), self.host.h))
+                tape.open()
+                self.history = tape
+            yield
+        finally:
+            with self.lock:
+                self.history = None
+                stack.close()
+
+    def record(self, phase, **fields):
+        with self.lock, contextlib.ExitStack() as stack:
+            if not self.history:
+                stack.enter_context(self.hold(agent.StreamHost._session_lock(self.host)))
+                meta = agent.read_json(self.host.state_dir / "meta.json", None)
+                if not meta:
+                    self.host.save_meta()
+                elif meta.get("session_id") != self.scope["cache"] or meta.get("turn") != self.host.meta["turn"]:
+                    raise HistoryError("Session changed before input acceptance")
+            fact = dict(self.scope, phase=phase, **fields)
+            self.history.record([dict(kind="event", type="firmhand.input", data=fact)])
+            self.events.append(dict(producer="host", payload=dict(data=fact)))
+
+    def recovery(self):
+        # Project only acknowledged facts, with exactly the same reducer as a fresh owner.
+        with self.host.private_planner() as planner:
+            return planner.pure("app/delivery.mld", "restoreInputs", events=self.events,
+                                session=self.scope["session"], cache=self.scope["cache"])
+
+    def accept(self, draft):
+        parts = [dict(type="input_image", image_url=imagefiles.store(self.host.h, data), detail="auto")
+                 for _, data in draft.images]
+        self.record("accepted", input_id=draft.id, text=draft.text, images=parts)
+        self.names[draft.id] = [name for name, _ in draft.images]
+
+    def sending(self):
+        if self.staged:
+            self.request = uuid.uuid4().hex
+            self.record("sending", ids=list(self.staged), attempt=self.request)
+
+    def received(self):
+        if self.request:
+            self.record("delivered", ids=self.staged, attempt=self.request)
+            self.staged = []
+            self.request = None
+
+    def steer(self, phase, row):
+        key = row.queue_id
+        if not key:  # Shared shell output is not an editable submission.
+            return
+        if phase == "sending":
+            self.live[key] = uuid.uuid4().hex
+        self.record(phase, ids=[key], attempt=self.live[key])
+        if phase != "sending":
+            del self.live[key]
 
 
 class Recorder:

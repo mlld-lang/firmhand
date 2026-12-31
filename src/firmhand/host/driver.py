@@ -66,6 +66,7 @@ class Driver(WorkspaceTools):
         self.store = self.target.store if self.target else store
         self.allow_account_change = allow_account_change
         self.bound_tag = None
+        self.input_recovery = None
         self.project_evidence = None
         self.next_prompt = None
         self.line_preview = None
@@ -178,6 +179,7 @@ class Driver(WorkspaceTools):
                 raise Stop(f"{reason}. Use --allow-account-change to send this context to the active account.")
             self.project_evidence = bind_project(self.history, self.cwd, info, meta, restored=restored)
             self.bound_tag = plan["account"]
+            self.input_recovery = restored.get("delivery")
             edit = self.history.validate_edit("resume", plan["edit"])
             if self.target:
                 self.target.restore(self.history, plan)
@@ -471,7 +473,12 @@ class Driver(WorkspaceTools):
             steering = plan.get("steering") or self.redirects + self.steering()
             if steering:
                 self.check_login()
-                messages = [as_message(value) for value in steering]
+                if plan.get("steering"):
+                    messages = [Message(row["text"], tuple(imagefiles.snapshot_bytes(self.host.h, part["image_url"])
+                                                           for part in row["images"])) for row in steering]
+                else:
+                    messages = [as_message(value) for value in steering]
+
                 submitted = self.submit(messages)
                 ack["steer"] = [event["text"] for event in submitted["steer"]]
                 for message, event in zip(messages, submitted["steer"]):
@@ -590,8 +597,18 @@ class Driver(WorkspaceTools):
             nonlocal deadline
             if pending is not None:
                 raise Stop("Unexpected host callback while waiting for input")
+            if name == "input_evidence":
+                record, = json.loads(argument)["records"]
+                data = record.get("data", {})
+                if (record.get("kind") != "event" or record.get("type") != "firmhand.input"
+                        or data.get("session") != self.host.h.name or data.get("cache") != self.host.meta["session_id"]
+                        or data.get("account_tag") != self.bound_tag):
+                    raise Stop("Unexpected input evidence")
+                self.history.record([record])
+                return record
             if name == "commit":
                 return commit(argument)
+
             if name == "open_batch":
                 if self.auxiliary is not None or argument["turn"] != self.host.meta["turn"] + 1:
                     raise Stop("Unexpected batch opening from agent.mld")

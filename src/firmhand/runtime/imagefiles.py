@@ -156,7 +156,7 @@ def capture(agent: Any) -> list[dict[str, Any]]:
     return _replace(agent.items, agent.provider.name, freeze)
 
 
-def snapshot_url(home: Path, url: str) -> str:
+def snapshot_bytes(home: Path, url: str) -> bytes:
     """Resolve only verified snapshots, never a path or remote URL from a conversation."""
     if not isinstance(url, str) or not url.startswith(PREFIX):
         raise ValueError("invalid image snapshot.")
@@ -167,6 +167,11 @@ def snapshot_url(home: Path, url: str) -> str:
     data = _read(folder / digest, MAX_BYTES)
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("image snapshot has changed.")
+    return data
+
+
+def snapshot_url(home: Path, url: str) -> str:
+    data = snapshot_bytes(home, url)
     return f"data:{image_mime(data)};base64,{base64.b64encode(data).decode('ascii')}"
 
 

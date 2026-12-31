@@ -29,7 +29,7 @@ LAUNCHER = Interface("hosted-launcher.mld", "@firmhand/launcher",
                      {"open": ["selection"], "drive": ["mode"], "close": ["code"]})
 HOST_MODULE = "@firmhand/driver"
 HOST_FUNCTIONS = {
-    "request": ["action"], "retry": ["action"],
+    "input_evidence": ["packet"], "request": ["action"], "retry": ["action"],
     "pause": ["seconds"], "repair": ["reason"], "sdk_request": ["body"], "workspace": ["intent"],
     "open_batch": ["wire"], "save_result": ["packet"], "turn_facts": ["turn"], "commit": ["plan"],
 }
@@ -108,6 +108,8 @@ class HostedBatch:
             return result
         if self.closing:
             raise self.error("Expected turn commit from agent.mld")
+        if name == "input_evidence" and self.awaiting is None:
+            return self.service(name, arg)
         if name == "open_batch":
             if self.active is not None:
                 raise self.error("Unexpected batch opening from agent.mld")

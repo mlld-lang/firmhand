@@ -18,7 +18,7 @@ import urllib.parse
 import uuid
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from .agent import PendingMessage
@@ -116,7 +116,96 @@ IMAGE_REMOVED = "[harness] an attached image was removed because the API rejecte
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+class _Steering:
+    """One socket, one unnamed lane. The API assigns IDs only on receipt, not at send time."""
+
+    def __init__(self, ws, inputs=None):
+        self.ws = ws
+        self.inputs = inputs
+        self.lock = threading.Lock()
+        self.parent = None
+        self.open = True
+        self.waiting: list[PendingMessage] = []
+        self.sent: PendingMessage | None = None
+        self.accepted: dict[str, PendingMessage] = {}
+        self.seen: set[str] = set()
+        self.rejections: set[tuple[str, int]] = set()
+
+    def offer(self, message: PendingMessage) -> None:
+        with self.lock:
+            if self.open:
+                self.waiting.append(message)
+                self._send()
+
+    def _send(self) -> None:
+        if not self.open or not self.parent or self.sent is not None or not self.waiting:
+            return
+        self.sent = self.waiting.pop(0)
+        if self.inputs:
+            self.inputs.steer("sending", self.sent)
+        try:
+            self.ws.send_json({"type": "response.steer", "previous_response_id": self.parent,
+                               "input": self.sent.text})
+        except Exception:  # A partial write cannot be distinguished from a lost reply.
+            self.open = False
+            self.ws.close()
+
+    def created(self, response: dict[str, Any]) -> list[PendingMessage]:
+        with self.lock:
+            key = response.get("id")
+            if (not isinstance(key, str) or not key or key == self.parent
+                    or response.get("previous_response_id", self.parent) != self.parent or self.sent is not None):
+                raise StreamInterrupted("Unexpected WebSocket response identity")
+            committed = list(self.accepted.values())
+            if self.inputs:
+                self.inputs.received()
+                for row in committed:
+                    self.inputs.steer("delivered", row)
+            self.accepted.clear()
+            self.parent = key
+            self.open = True
+            self._send()
+            return committed
+
+    def receipt(self, event: dict[str, Any]) -> None:
+        steer = event.get("steer")
+        if not isinstance(steer, dict) or steer.get("previous_response_id") != self.parent:
+            return
+        key = steer.get("id")
+        with self.lock:
+            if isinstance(key, str) and key:
+                if event["type"] == "response.steer.failed":
+                    # A failure after acceptance belongs to that ID, never to the next outstanding send.
+                    if key in self.accepted:
+                        if self.inputs:
+                            self.inputs.steer("rejected", self.accepted[key])
+                        del self.accepted[key]
+                        self.open = False
+                elif event["type"] == "response.steer.accepted" and key not in self.seen:
+                    self.seen.add(key)
+                    if self.sent is not None:
+                        self.accepted[key], self.sent = self.sent, None
+                        self._send()
+            elif event["type"] == "response.steer.failed" and key is None:
+                # A pre-allocation rejection has no ID. Leave this and subsequent rows in inbox order.
+                seq = event.get("sequence_number")
+                if type(seq) is int and (self.parent, seq) not in self.rejections:
+                    self.rejections.add((self.parent, seq))
+                    if self.sent and self.inputs:
+                        self.inputs.steer("rejected", self.sent)
+                    self.sent = None
+                    self.open = False
+
+    def finish(self) -> None:
+        with self.lock:
+            self.open = False
+
+    def unresolved(self) -> list[PendingMessage]:
+        return [*self.accepted.values(), *([self.sent] if self.sent is not None else [])]
+
+
 class Responses:
+
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
     name = RESPONSES
@@ -181,9 +270,8 @@ class Responses:
         auto = rules["automatic"]
         return host == auto["host"] and bool(re.match(auto["model"], slug))
 
-    def ws_responses(self, agent: Any, url: str, headers: dict[str, str], body: dict[str, Any]
-                     ) -> Iterator[tuple[dict[str, Any], list[PendingMessage]]]:
-        """Pause at each response boundary with the messages accepted for the continuation, if any."""
+    def ws_responses(self, agent: Any, url: str, headers: dict[str, str], body: dict[str, Any]):
+        """Yield a response with committed input or a parent awaiting explicit tool results."""
         ws_mod = _wsclient()
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
@@ -192,33 +280,14 @@ class Responses:
             agent._response_started = True
             request = {k: v for k, v in body.items() if k not in ("stream", "background")}
             request["type"] = "response.create"
-            lock = threading.Lock()
-            state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
-
-            def send_steer(message: PendingMessage) -> bool:        # with the lock held
-                try:
-                    ws.send_json({"type": "response.steer", "previous_response_id": state["current"],
-                                  "input": message.text})
-                except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
-                    return False
-                state["pending"].append(message)
-                return True
-
-            def steer(message: PendingMessage) -> bool:
-                with lock:
-                    if not state["open"]:
-                        return False
-                    if state["current"] is None:      # before the response has an id: sent as soon as it has one
-                        state["early"].append(message)
-                        return True
-                    return send_steer(message)
-
+            steering = _Steering(ws, agent.inputs)
             items: list[tuple[int, dict[str, Any]]] = []
             final = None
+            tools = False
             agent._resp = ws
-            watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
+            watch = _StallWatch(tracker, stall_timeout(agent))
             try:
-                agent._steer = steer                          # before the request: a message typed at once is not lost
+                agent._steer = steering.offer
                 ws.send_json(request)
                 watch.start()
                 while True:
@@ -226,40 +295,39 @@ class Responses:
                         d = ws.recv_json()
                     except (ws_mod.Closed, OSError) as exc:
                         if final is not None:
-                            # We lost a late steer acknowledgement, not the completed response.
-                            with lock:
-                                state["open"] = False
-                                accepted = state["accepted"]
-                            yield final, accepted
-                            if not accepted:
-                                return
-                        if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
+                            # Preserve the parent's usage and output, but not an uncommitted steer.
+                            break
+                        if watch.fired:
                             raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
                         raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
                     watch.data()
                     if not isinstance(d, dict):
                         continue
                     kind = str(d.get("type") or "")
-                    if kind == "response.steer.accepted":
-                        with lock:
-                            if state["pending"]:
-                                state["accepted"].append(state["pending"].pop(0))
-                    elif kind == "response.steer.failed":
-                        with lock:
-                            if state["pending"]:
-                                state["pending"].pop(0)
+                    if kind.startswith("response.steer."):
+                        steering.receipt(d)
                     else:
                         if kind == "response.created":
-                            with lock:
-                                state["current"] = (d.get("response") or {}).get("id")
-                                early, state["early"] = state["early"], []
-                                for message in early:
-                                    send_steer(message)
+                            if steering.parent and not tools and final is None:
+                                raise StreamInterrupted("Unexpected overlapping WebSocket response")
+                            committed = steering.created(d.get("response") or {})
+                            if committed:
+                                agent.claim_steers(committed)
+
+                            if tools:
+                                agent.tool_steered(committed)
+                                tools = False
+                            elif final is not None:
+                                yield final, committed, None
+                                items, final = [], None
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
                             items.append((int(d.get("output_index", len(items))), d["item"]))
                         elif kind in ("response.completed", "response.incomplete"):
+                            steering.finish()
                             final = dict(d.get("response") or {})
+                            if steering.parent and final.get("id") != steering.parent:
+                                raise StreamInterrupted("Unexpected WebSocket completion identity")
                             if items:
                                 final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
                         elif kind == "response.failed":
@@ -267,27 +335,31 @@ class Responses:
                             raise StreamFailure(err.get("code"), json.dumps({"error": err}))
                         elif kind == "error":
                             raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), json.dumps(d))
-                    if final is not None:
-                        with lock:
-                            # The service does not continue a tool call. Leave its input queued until after results.
-                            calls = any(it.get("type") == "function_call" for it in final.get("output") or [])
-                            if not calls and state["pending"]:
-                                continue
-                            accepted = [] if calls else state["accepted"]
-                            state["current"], state["accepted"], state["open"] = None, [], bool(accepted)
-                        if not accepted:
-                            break
-                        # Never hold the send lock across a host checkpoint. New steers wait for the next ID.
-                        yield final, accepted
-                        items, final = [], None
+                    if final is None or steering.sent is not None:
+                        continue
+                    if not steering.accepted:
+                        break
+                    if any(it.get("type") == "function_call" for it in final.get("output") or []):
+                        # The API prepends accepted steers itself on this lane. Never include them in the delta.
+                        watch.stop()
+                        delta = yield final, [], steering.parent
+                        items, final, tools = [], None, True
+                        watch = _StallWatch(tracker, stall_timeout(agent)).start()
+                        try:
+                            ws.send_json({**request, "previous_response_id": steering.parent, "input": delta})
+                        except (ws_mod.Closed, OSError) as exc:
+                            raise StreamInterrupted("WebSocket tool continuation interrupted") from exc
+
             finally:
                 watch.stop()
-                with lock:
-                    state["open"] = False
+                steering.finish()
                 agent._steer = None
                 agent._resp = None
                 ws.close()
-        yield final, []
+                unknown = steering.unresolved()
+                if unknown:
+                    agent.uncertain_steers(unknown)
+        yield final, [], None
 
 
 def _wsclient() -> Any:

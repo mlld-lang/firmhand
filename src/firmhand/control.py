@@ -214,6 +214,7 @@ class Draft:
 
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path, *, client: str = "web") -> None:
+        self.client = client
         self.rules = stream_lifecycle(client)
         self.phase = self.rules["states"][self.rules["initial"]]
         self.generation = 0
@@ -232,6 +233,7 @@ class Controller:
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
         self.lock = threading.RLock()
         self._interrupted_event: dict[str, Any] | None = None
+        self._failed_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
         self.waiting: list[Draft] = []
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
@@ -512,6 +514,14 @@ class Controller:
                        "status": status + export.command_warning(failures), "command_failures": failures})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
+        elif kind == "steering_uncertain":
+            with self.lock:
+                key = data.get("queue_id")
+                for entry in self.waiting:
+                    if key and entry.mode == "steer" and entry.id == key:
+                        self.waiting.remove(entry)
+                        self.emit({"type": kind, "queue_id": key, "text": entry.text})
+                        break
         elif kind == "delivered":
             text = str(data.get("text", ""))
             with self.lock:
@@ -571,6 +581,8 @@ class Controller:
                 pictures = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
                             for name, data in uploads]
                 entry = Draft(text, mode, uploads, pictures)
+                if self.agent.inputs:
+                    self.agent.inputs.accept(entry)
                 self.waiting.append(entry)
                 if action == "steer":
                     parts = [image_part(data) for _, data in uploads]
@@ -588,7 +600,8 @@ class Controller:
                 raise ControlError(problem)
             try:
                 self.agent.destination.authorize(self.agent, confirmation)
-            except (auth.AuthError, providers.RequestConfigError) as exc:
+                self.agent.begin_inputs(Draft(text, mode, images or [], []), self.client)
+            except (auth.AuthError, providers.RequestConfigError, HistoryError, SessionBusy) as exc:
                 raise ControlError(str(exc)) from None
             self.invalidate_suggestion()
             self.agent.reset_cancel()
@@ -598,6 +611,30 @@ class Controller:
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="firmhand-turn", daemon=True)
         self.worker.start()
         return "started"
+
+    def recovered_inputs(self):
+        # Session-open recovery is private, not part of public history or shared session summaries.
+        if self.client != "web" or self.busy or not self.agent.input_recovery or self.locked_elsewhere():
+            return None
+        try:
+            view = self.agent.recover_inputs()
+        except auth.AuthError:
+            return None
+        if not view or not (view["drafts"] or view["uncertain"]):
+            return None
+        return dict(drafts=self._drafts(view, {}), uncertain=view["uncertain"])
+
+    def _drafts(self, view, names):
+        drafts = []
+        for row in view["drafts"]:
+            images = []
+            key = row["input_id"]
+            for i, part in enumerate(row["images"]):
+                data = imagefiles.snapshot_bytes(self.dir, part["image_url"])
+                name = names[key][i] if key in names else "image"
+                images.append(dict(name=name, url=image_part(data)["image_url"], data=base64.b64encode(data).decode()))
+            drafts.append(dict(id=key, text=row["text"], images=images))
+        return drafts
 
     def forget_waiting(self, text: str, mode: str, queue_id: str = "") -> Draft | None:
         # Older event sources only provided text. An explicit ID never falls back to another draft.
@@ -614,6 +651,8 @@ class Controller:
                         continue
                     if mode == "steer" and not self.agent.unqueue(entry.text, entry.id):
                         raise ControlError("The model has read it already.")
+                    if self.agent.inputs:
+                        self.agent.inputs.record("withdrawn", ids=[entry.id])
                     self.waiting.remove(entry)
                     self.emit({"type": "unqueued", "text": entry.text, "queue_id": entry.id, "state": self.state()})
                     return
@@ -670,6 +709,8 @@ class Controller:
                     if entry is None:
                         notice = self._settle(plan)
                         break
+                    if entry.id and self.agent.inputs:
+                        self.agent.inputs.staged.append(entry.id)
                     text, images = entry.text, entry.images
                     pics = [p["image_url"] for _, data in images if (p := image_part(data))]
                     self.emit({"type": "user", "text": text, "images": len(images), "queue_id": entry.id or None,
@@ -705,7 +746,31 @@ class Controller:
             return {"type": "returned", "texts": texts, "images": images}
         return None
 
+    def _return_inputs(self, notice):
+        # The applying phase excludes new admissions. Don't hold the controller lock during replay.
+        inputs, self.agent.inputs = self.agent.inputs, None
+        if (not inputs or self.client != "web" or self.elsewhere
+                or not (notice or inputs.staged or inputs.live)):
+            return notice
+        try:
+            recovery = inputs.recovery()
+            self.agent.input_recovery = recovery
+            view = recovery["view"]
+            drafts = self._drafts(view, inputs.names)
+        except (HistoryError, ValueError, OSError):
+            return notice
+        if inputs.request and view["uncertain"]:
+            self.emit({"type": "input_uncertain", "count": len(view["uncertain"])})
+        texts = [row["text"] for row in drafts]
+        images = [image for row in drafts for image in row["images"]]
+        ids = [row["id"] for row in drafts]
+        if notice and notice["type"] == "turn_end":
+            return dict(notice, not_sent=texts, give_back=texts, returned_images=images, draft_ids=ids)
+        if drafts:
+            return dict(type="returned", texts=texts, images=images, draft_ids=ids)
+
     def _publish_idle(self, notice: dict[str, Any] | None, *, announce: bool = True) -> None:
+        notice = self._return_inputs(notice)
         problem = None
         while True:
             with self.lock:
@@ -714,7 +779,10 @@ class Controller:
                     if not announce:
                         return
                     state = self.state()
-                    # A visible "Stopped" receipt must mean rewind is safe.
+                    # Both Stopped and Try again promise that rewind is safe, including after draft recovery.
+                    failed, self._failed_event = self._failed_event, None
+                    if failed:
+                        self.emit({**failed, "state": state})
                     if notice:
                         self.emit({**notice, "state": state})
                     self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
@@ -809,7 +877,7 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.report_changes(snap.get("commit"))
-            self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
+            self._failed_event = {"type": "turn_end", "status": "error", "summary": repr(exc)}
             return False
         finally:
             self.agent.tools_gate = None
@@ -819,8 +887,13 @@ class Controller:
             self.fresh = True
         self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
-        self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
+        event = {"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
+                 "elapsed_s": elapsed_s}
+        if status == "error":
+            self._failed_event = event
+        else:
+            self.emit(event)
+
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         return status in self.rules["success"]

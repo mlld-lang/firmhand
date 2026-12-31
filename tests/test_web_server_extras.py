@@ -111,6 +111,16 @@ def test_a_reply_stopped_midway_is_kept_for_the_model_and_the_history(tmp_path, 
         client.request(at + "/interrupt", {})
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the stop")
         assert next(e for e in seen if e["type"] == "turn_end")["kept"] is True
+        assert not any(e["type"] == "input_uncertain" for e in seen)
+        resumed = Agent(client.hub.controller(sid).dir)
+        try:
+            resumed.start()
+            assert "Half of a reply" in str(resumed.items)
+            delivery = resumed.recover_inputs()
+            assert len(delivery["delivered"]) == 1 and not delivery["uncertain"] and not delivery["drafts"]
+        finally:
+            resumed.close()
+
         history = client.request(at)[1]["history"]
         assert [(e["type"], e.get("text"), e.get("cut")) for e in history[1:3]] == [
             ("assistant", "Half of a reply", True), ("interrupt", None, None)]
@@ -243,6 +253,44 @@ def test_a_service_that_needs_no_key_is_not_said_to_be_signed_out_and_models_are
                                                        "models_scope": ui.models_scope(cfg),
                                                        "efforts": {"fake-a": list(ui.EFFORTS),
                                                                    "fake-b": list(ui.EFFORTS)}})
+    finally:
+        client.close()
+        srv.close()
+
+
+def test_failure_offers_try_again_only_when_rewind_is_ready(tmp_path, isolated_home, monkeypatch):
+    from fakes import send_json
+    import fakes
+
+    srv = FakeResponses([[], [say("fine")]])
+    client = _client(tmp_path, srv.url)
+
+    def reject_once(handler, events):
+        if len(srv.requests) == 1:
+            return send_json(handler, 401, {"error": {"message": "bad key"}})
+        return send_sse(handler, events)
+
+    monkeypatch.setattr(fakes, "send_sse", reject_once)
+    try:
+        sid = client.request("/api/sessions", {})[1]["id"]
+        at = f"/api/sessions/{sid}"
+        owner = client.hub.controller(sid)
+        ends = []
+
+        def observed(event):
+            if event["type"] == "turn_end" and event["status"] == "error":
+                ends.append((owner.busy, event.get("state", {}).get("busy")))
+
+        owner.listeners.append(observed)
+        message = {"text": "count the files"}
+        assert client.request(at + "/message", message)[0] == 200
+        owner.worker.join(10)
+        assert ends == [(False, False)] and len(srv.requests) == 1
+        assert client.request(at + "/rewind", {"n": 0, "what": "conversation"})[0] == 200
+        assert client.request(at + "/message", message)[0] == 200
+        owner.worker.join(10)
+        assert len(srv.requests) == 2 and str(srv.requests[1]["input"]).count(message["text"]) == 1
+        assert "fine" in str(owner.agent.items)
     finally:
         client.close()
         srv.close()

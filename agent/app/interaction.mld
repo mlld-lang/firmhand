@@ -1,3 +1,4 @@
+import { @acceptInput, @inputView } from "./delivery.mld"
 import { @persist } from "../session.mld"
 
 >> Only the lock holder constructs this state, after checking the exact session, account and workspace.
@@ -12,6 +13,13 @@ exe @target(state) = [
   => { instance: @state.instance, session: @state.session, interaction: @state.interaction }
 ]
 
+exe @snapshots(parts) = [
+  if @parts == null [ => true ]
+  if !@parts.isArray() [ => false ]
+  => @parts.every(@item.type == "input_image" && @item.image_url.isString() &&
+                  @item.image_url.match(/^firmhand-image:[0-9a-f]{64}$/))
+]
+
 exe @reject(state, cmd, point) = match [
   @state.phase == "closed" => "closed"
   @cmd.instance != @state.instance || @cmd.session != @state.session => "wrong_owner"
@@ -23,6 +31,7 @@ exe @reject(state, cmd, point) = match [
   ["interrupt", "steer"].includes(@cmd.op) && @state.phase != "running" => "not_running"
   @cmd.op == "steer" && @point != "batch" => "not_steerable"
   ["submit", "steer"].includes(@cmd.op) && (!@cmd.text.isString() || !@cmd.text.trim()) => "empty_input"
+  ["submit", "steer"].includes(@cmd.op) && !@snapshots(@cmd.images) => "invalid_images"
   * => null
 ]
 
@@ -40,12 +49,14 @@ exe @command(state, cmd, point = null) = [
     => { state: { ...@updated, phase: "stopping" }, receipt: { ...@base, status: "requested" } }
   ]
   let @id = @uuid()
+  let @message = { text: @cmd.text, images: @cmd.images ?? [] }
   let @next = match [
     @cmd.op == "submit" => { ...@updated, interaction: @uuid(), phase: "running", submission: @id, steering: [] }
-    * => { ...@updated, steering: [...@state.steering, @cmd.text] }
+    * => { ...@updated, steering: [...@state.steering, @message] }
   ]
   let @accepted = { ...@base, interaction: @next.interaction, status: "accepted", input_id: @id }
-  => { state: @next, receipt: @accepted }
+  let @row = { input_id: @id, ...@message }
+  => { state: @next, receipt: @accepted, input: @row }
 ]
 
 >> Only the verified owner has a save capability. Store identities, never the command, input or provider answer.
@@ -54,16 +65,19 @@ exe @lifecycle(state, fields) = [
   => { kind: "event", type: "firmhand.lifecycle", data: @data }
 ]
 
-exe @beginInteraction(control) = [
-  let @active = @control.state
+exe @beginInteraction(control, prior) = [
+  let @active = @acceptInput(@control, @control)
   let @open = @lifecycle(@active, { kind: @active.opening, turn: @active.turn })
   let @accepted = @lifecycle(@active, { kind: "input_accepted", op: "submit", interaction: @active.interaction,
                                        input_id: @active.submission })
   @persist(@control.save, { records: @active.opening ? [@open, @accepted] : [@accepted] })
 
-  if @control.resume [ @control.report(@control.resume) ]
+  if @control.resume [
+    let @view = @prior.account_tag == @control.account ? @prior.view : null
+    @control.report({ ...@control.resume, "delivery"?: @view })
+  ]
   @control.report(@control.receipt)
-  => true
+  => @active
 ]
 
 exe @recordDecision(control, receipt, gate) = [
@@ -94,9 +108,10 @@ exe @poll(control, state, point, turn, slot = null) = [
     let @prior = @input ?? { state: @state, index: 0 }
     if @prior.index == @commands.length => done @prior.state
     let @step = @command(@prior.state, @commands[@prior.index], @point)
+    let @saved = @acceptInput(@control, @step)
     @recordDecision(@control, @step.receipt, @gate)
     @control.report(@step.receipt)
-    continue { state: @step.state, index: @prior.index + 1 }
+    continue { state: @saved, index: @prior.index + 1 }
   ]
   => @result
 ]
@@ -115,7 +130,8 @@ exe @finishInteraction(state, turn, result) = [
     * => "failed"
   ]
   let @ids = @target(@state)
-  let @outcome = { ...@ids, submission: @state.submission, turn: @turn, status: @status, reason: @reason }
+  let @outcome = { ...@ids, submission: @state.submission, turn: @turn, status: @status, reason: @reason,
+                   delivery: @inputView(@state.inputs ?? []) }
   let @idle = { instance: @state.instance, session: @state.session, cache: @state.cache,
                 turn: @turn, last: @state.last, phase: "idle" }
   => { ...@result, owner: @idle, outcome: @outcome }

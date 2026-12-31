@@ -43,6 +43,7 @@ class FakeResponsesWS:
         self.script = list(script)
         self.creates: list[dict] = []          # every response.create body
         self.steers: list[dict] = []
+        self.connections = []
         self.http: list[dict] = []             # bodies POSTed over HTTP (the fallback)
         self.holding = threading.Event()       # a held response is waiting for a steer
         srv = self
@@ -101,6 +102,7 @@ class FakeResponsesWS:
                     if msg is None or msg.get("type") != "response.create":
                         return
                     srv.creates.append(msg)
+                    srv.connections.append(self.connection)
                     entry = srv.script.pop(0) if srv.script else [{"type": "message", "role": "assistant",
                                                                    "content": [{"type": "output_text",
                                                                                 "text": "script exhausted"}]}]
@@ -115,15 +117,24 @@ class FakeResponsesWS:
                         send(events[-1])
                         continue
                     srv.holding.set()
-                    try:
-                        steer = inbox.get(timeout=10)
-                    except queue.Empty:
-                        steer = None
-                    if steer and steer.get("type") == "response.steer":
+                    for i in range(spec.get("count", 1)):
+                        try:
+                            steer = inbox.get(timeout=10)
+                        except queue.Empty:
+                            return
+                        if not steer or steer.get("type") != "response.steer":
+                            return
                         srv.steers.append(steer)
-                        send({"type": "response.steer.accepted", "steer": {"id": "steer1",
-                                                                         "previous_response_id": steer.get("previous_response_id")}})
+                        receipt = {"id": f"steer{i + 1}", "previous_response_id": steer.get("previous_response_id")}
+                        if spec.get("ack", True):
+                            send({"type": "response.steer.accepted", "steer": receipt})
+                        if spec.get("duplicate"):
+                            send({"type": "response.steer.accepted", "steer": receipt})
                     send(events[-1])
+                    if any(item.get("type") == "function_call" for item in spec["output"]):
+                        send({"type": "response.steer.pending", "steer": receipt,
+                              "reason": "waiting_for_required_input"})
+
                     if spec.get("disconnect"):
                         self.connection.shutdown(socket.SHUT_RDWR)
                         return
