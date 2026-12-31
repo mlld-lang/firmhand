@@ -1,0 +1,15 @@
+>> Keep the synthetic binding off the writer's storage path. The reader has no provider or host callbacks.
+exe @reader(bin, wire) = cmd { "$bin" serve live --stdio } with { stdin: @wire }
+>> Capture before the application loop binds its own input.
+const @cache = @input.sdk.meta.session_id
+exe @tick(gate) = [
+  let @grant = { session: @gate.session, cache: @cache, role: "owner" }
+  let @binding = { recipient: @grant, session: @gate.session, instance: @gate.instance }
+  let @params = { filePath: `SESSIONS/${@gate.session}/reader.mld`, script: READER_SCRIPT,
+                  payload: @binding, tape: false }
+  let @request = { method: "process", id: 1, params: @params } | @pretty
+  let @wire = @request.replaceAll(/\n/g, "")
+  let @ignored = try @reader(OWNER_BIN, @wire)
+  => null
+]
+export { @tick }

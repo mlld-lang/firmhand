@@ -144,6 +144,19 @@ reveal protected content. Do not include raw prompts or results by default. Visi
 for each event and skip absent handlers. Keep the order of durable events independent of observer completion time.
 A passive callback's return value cannot change the outcome, authorize work or count as a policy verdict.
 
+The [Phase 4 acceptance test](../tests/agent/test_consumers.py) binds a [synthetic observer](../tests/agent/passive.mld)
+without a plugin loader. At the private owners' command gates and close, a separate mlld reader pulls the current
+instance's permitted events from the same source as the terminal, minimal Fray and headless JSON. It invokes the
+observer once per event, not once per batch. These are observations of committed evidence, not synchronous hooks
+before execution. The fixture advances its own cursor before calling the observer and ignores the return value.
+It makes no promise about delivery latency, retries or catching up after a missed notification.
+
+Compare durable references **within** one session. A narrower observer sees only its allowlisted, non-withheld
+attempts and statuses, not the owner's cursor, submission IDs or neighboring slots. Acceptance does not prove
+provider delivery; an attempt does not prove an effect. After a lost reply, an attempt can remain unknown while
+the next slot was never started. Neither an offline read (even one denied access) nor reopening a session sends
+old events to the observer. This test does not specify registration names, native operation hooks or plugin policy.
+
 ## Runtime hooks and guards
 
 One `onToolCall` can cover a file read, an append and a command. To govern the append, the runtime must report
