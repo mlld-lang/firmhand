@@ -678,9 +678,9 @@ model arguments.
 allow starts the child. The owner closes the project tape during execution but retains the conversation writer
 lock. A successful project marker pairs the check with the already classified run; it does not copy the child’s
 output or the parent’s restrictions. Missing history or a missing receipt stops the batch. The hosted adapter
-(`GovernedProject`) and disposable Fray binding exercise the same private path. Both require the fix for
+(`GovernedProject`) and standalone project owner exercise the same private path. Both require the fix for
 [diagnostic influence](https://github.com/mlld-lang/mlld/issues/749). Production retains its hosted checks;
-`direct.sh` still refuses any project, including one found in an ancestor.
+`direct.sh` refuses projects, including those found in an ancestor, without a fresh grant from a trusted owner.
 
 The owner selects one view before launch. Standalone uses ordered effects, including output committed before
 failure or timeout. Concatenate the entries once, not the success document, which may add blank lines. Effects
@@ -752,5 +752,7 @@ that provider key to the workspace interpreter, not to child commands. It checks
 redeclare a parent credential source ([mlld #723](https://github.com/mlld-lang/mlld/issues/723)) before the first
 provider request. Older builds without that protection refuse keyed execution. Use a current build or `firmhand -p`.
 
-If the working directory or an ancestor contains `mlld-config.json`, use `firmhand -p` instead. The standalone
-launcher stops rather than skip the hosted write preflight and model-authored policy session.
+For ordinary use in a directory with `mlld-config.json` or below one, run `firmhand -p`. Only a trusted parent
+using the [private owner contract](../docs/native-application.md#executable-contract-private) can start a standalone
+project session. That route also requires Node, the box enabled and a new root grant on every launch. Neither
+provider configuration nor saved context authorizes a project. Harbor does not supply a grant.

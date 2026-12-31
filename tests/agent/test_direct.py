@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def standalone(launch, agent_mlld, tmp_path):
     server, _ = launch
 
     def invoke(*responses, prompts=None, reject=None, shell=False, api=server, keys=None, resume=None,
-               transfer=False, environment=None, **options):
+               transfer=False, environment=None, grant=None, **options):
         api.script = api.script[:len(api.requests)] + list(responses)
         count = len(api.requests)
         config = tmp_path / "direct.json"
@@ -45,6 +46,12 @@ def standalone(launch, agent_mlld, tmp_path):
         env = dict(HOME=str(tmp_path), FIRMHAND_MLLD_BIN=agent_mlld, TMPDIR=os.environ.get("TMPDIR", "/tmp"))
         env.update(keys if keys is not None else dict(OPENAI_API_KEY="marker", ANTHROPIC_API_KEY="marker"))
         env.update(environment or {})
+        if grant is not None:
+            path = tmp_path / "grant"
+            path.write_text(f"{grant}\n")
+            env["FIRMHAND_PROJECT_FD"] = "3"
+            env.setdefault("PATH", str(Path(shutil.which("node")).parent) + os.pathsep + os.defpath)
+            command = ["/bin/sh", "-c", 'exec 3< "$1"; shift; exec "$@"', "owner", path, *command]
         if shell:
             # Do not nest a second kernel box inside the test runner for these fixed local commands.
             env["MLLD_BOX"] = "off"
@@ -188,6 +195,50 @@ def test_direct_workspace_guards(standalone, tmp_path):
     invoke(reject="policy session")
 
 
+def test_direct_project_grant(standalone, tmp_path):
+    _, invoke = standalone
+    root = Path.cwd()
+    config = root / "mlld-config.json"
+    spoof = dict(MLLD_FIRMHAND_ROOT=str(root))
+    invoke(grant=root, reject="authorized project root")
+    config.symlink_to(tmp_path / "direct.json")
+    invoke(grant=root, reject="authorized project root")
+    config.unlink()
+    config.write_text("{}")
+    invoke(environment=spoof, workspaceRun=dict(workspace=str(root)), reject="policy session")
+    invoke(grant=root, shell=True, reject="authorized project root")
+    (tmp_path / "dirname").symlink_to(shutil.which("dirname"))
+    invoke(grant=root, environment=dict(PATH=str(tmp_path)), reject="authorized project root")
+    assert not (tmp_path / ".firmhand/sessions").exists() and not (root / ".llm/tapes").exists()
+
+
+def test_direct_keyed_project(standalone, tmp_path):
+    from .handoff_project import snapshot
+
+    server, invoke = standalone
+    pin_test_provider(server)
+    root = Path.cwd()
+    (root / "mlld-config.json").write_text("{}")
+    keys = {name: secrets.token_urlsafe() for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")}
+    options = dict(grant=root, auth="api_key", keys=keys)
+    source = '''const @leak = @input.env.OPENAI_API_KEY || @input.env.MLLD_FIRMHAND_ROOT || @input.sdk.binding
+const @visible = @leak ? "present" : "absent"
+show @visible'''
+    alias = '''secret @alias = { from: "env:OPENAI_API_KEY", as: "CHECK" }
+run cmd { true } using secret:alias'''
+    calls = [fakes.call("mlld", i, source=text) for i, text in enumerate([source, alias], 1)]
+    session = invoke(calls, [fakes.say("Done")], **options)["session"]
+    assert outputs(server)[0].startswith("absent\n") and outputs(server)[1] == "[withheld: secret]"
+    assert invoke([fakes.say("Resumed")], resume=session, **options)["answer"] == "Resumed"
+    assert len(server.requests) == 3
+    home = tmp_path / ".firmhand/sessions"
+    before = snapshot(home), snapshot(root)
+    assert not any(key in str((server.requests, before)) for key in keys.values())
+    invoke(resume=session, grant=root, auth="api_key", keys=dict(OPENAI_API_KEY=secrets.token_urlsafe()),
+           reject="--allow-account-change")
+    assert before == (snapshot(home), snapshot(root))
+
+
 def test_direct_timeout(standalone):
     server, invoke = standalone
     invoke([fakes.call("mlld", 1, source="run cmd { sleep 3 }")], [fakes.say("Done")], shell=True, bash_timeout_s=1)
@@ -303,7 +354,7 @@ def test_direct_requires_reserved_source_denial(standalone):
     server, invoke = standalone
     pin_test_provider(server)
     # A missing environment variable alone is not proof that this interpreter has the #723 fix.
-    script = run.AGENT_DIR / "workspace.mld"
+    script = run.AGENT_DIR / "workspace-start.mld"
     script.write_text(script.read_text().replace("env:FIRMHAND_NEXT_ACCESS", "env:UNRESERVED_TEST_SOURCE"))
     invoke(auth="api_key", reject="workspace credential isolation")
 

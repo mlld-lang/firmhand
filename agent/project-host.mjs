@@ -1,4 +1,4 @@
-// Test transport for one locked conversation. Only the parent sees this adapter or the grant file.
+// Private transport for one locked conversation. Only the parent sees the project capabilities.
 import {execFileSync} from 'node:child_process';
 import {lstatSync, readFileSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
@@ -12,7 +12,7 @@ const statePath = join(env.MLLD_FIRMHAND_TMP, 'owner.json');
 const tool = 'harness:firmhand/mlld';
 const input = readFileSync(0, 'utf8');
 const frame = JSON.parse(input);
-const [operation, sid, history, mode] = process.argv.slice(2);
+const [operation, sid, history, mode, credential] = process.argv.slice(2);
 
 function requireGrant(ok, error = 'Unexpected owner callback') {
     if (!ok) throw new Error(error);
@@ -35,20 +35,19 @@ function verifyScope(binding) {
     requireGrant(lstatSync(join(root, 'mlld-config.json')).isFile());
 }
 
-function start() {
+function start(configure) {
     const {payload, workspaceRun, hostModules} = frame.params;
     const {binding, meta} = payload;
     verifyScope(binding);
-    requireGrant(payload.credential === 'none' && payload.id === sid && binding.id === sid &&
+    requireGrant(payload.credential === credential && payload.id === sid && binding.id === sid &&
         binding.history === history && payload.directory === env.MLLD_FIRMHAND_SESSION &&
         binding.session === meta.mlld_session && binding.cache === meta.session_id &&
-        workspaceRun.workspace === root && workspaceRun.invocationDirectory === process.cwd() &&
+        workspaceRun.author === 'model' && workspaceRun.workspace === root &&
+        workspaceRun.invocationDirectory === process.cwd() &&
         equal(workspaceRun.host_session, {name: 'firmhand', host: 'firmhand', session: binding.session}));
     const phase = mode === 'new' ? 'initialize' : 'verify';
-    const watch = env.TEST_WATCH === 'yes';
-    if (watch) hostModules['@firmhand/observer'] = {notify: ['instance']};
-    payload.commands = env.TEST_COMMANDS === 'yes';
-    payload.view = env.TEST_VIEW || 'redacted';
+    if (configure) configure(frame.params);
+    const watch = Boolean(hostModules['@firmhand/observer']);
     writeFileSync(statePath, JSON.stringify({binding, phase, watch, calls: [], tools: []}));
     console.log(JSON.stringify(frame));
 }
@@ -141,19 +140,7 @@ function session(state, event) {
     return mlld(['--no-checkpoint', join(agent, 'session-store.mld')], input);
 }
 
-function observe(state, args) {
-    requireGrant(state.watch && state.phase === 'ready' &&
-        equal(Object.keys(args), ['instance']) && typeof args.instance === 'string');
-    const {id, cache} = state.binding;
-    const payload = {recipient: {session: id, cache, role: 'owner'}, session: id, instance: args.instance};
-    const script = `import { @notify } from ${JSON.stringify(join(agent, 'passive.mld'))}
-=> @notify(@input.sdk.session, @input.sdk.instance)`;
-    const params = {filePath: join(env.MLLD_FIRMHAND_SESSION, 'reader.mld'), script, payload, tape: false};
-    mlld(['serve', 'live', '--stdio'], JSON.stringify({method: 'process', id: 1, params}) + '\n');
-    return true;
-}
-
-function callback(event) {
+function callback(event, observe) {
     const state = JSON.parse(readFileSync(statePath));
     const {requestId, callId, module, function: name, args} = event;
     requireGrant(event.type === 'host:call' && requestId === 1 && typeof callId === 'string' && callId &&
@@ -166,7 +153,10 @@ function callback(event) {
     } else {
         const watcher = module === '@firmhand/observer' && name === 'notify';
         requireGrant(watcher || module === '@firmhand/project');
-        const value = watcher ? observe(state, args) : project(state, name, args);
+        if (watcher) requireGrant(observe && state.watch && state.phase === 'ready' &&
+            equal(Object.keys(args), ['instance']) && typeof args.instance === 'string');
+        const value = watcher ? observe(state, args, mlld) : project(state, name, args);
+
         const params = {requestId, callId, value, labels: ['.untrusted']};
         output = 'reply\n' + JSON.stringify({method: 'host:result', id: 2, params});
     }
@@ -174,6 +164,10 @@ function callback(event) {
     process.stdout.write(output);
 }
 
-if (operation === 'start') start();
-else if (frame.event?.type === 'host:call') callback(frame.event);
-else process.stdout.write(mlld(['--no-checkpoint', join(agent, 'session-store.mld')], input));
+export function owner(configure, observe) {
+    if (operation === 'start') start(configure);
+    else if (operation === 'callback' && frame.event?.type === 'host:call') callback(frame.event, observe);
+    else process.stdout.write(mlld(['--no-checkpoint', join(agent, 'session-store.mld')], input));
+}
+
+if (fileURLToPath(import.meta.url) === process.argv[1]) owner();

@@ -78,7 +78,7 @@ jobs:
           from firmhand.host import AGENT_DIR
 
           root = Path("agent")
-          for path in [root / "mlld-config.json", *root.rglob("*.mld")]:
+          for path in [root / "mlld-config.json", *root.rglob("*.mld"), *root.glob("*.sh"), *root.glob("*.mjs")]:
               installed = AGENT_DIR / path.relative_to(root)
               assert installed.read_bytes() == path.read_bytes(), path
           PY

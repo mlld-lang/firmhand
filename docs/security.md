@@ -17,8 +17,9 @@ and configuration, before running anything on your host.
   API keys. `shell_environment_policy` can filter variables, but unboxed commands can still use files, network
   access and credentials available to your OS account.
 - **[Standalone launcher](../agent/README.md#standalone-workspace-execution):** `agent/direct.sh` defaults to
-  `MLLD_BOX=on`. It refuses workspaces with `mlld-config.json` in the current directory or an ancestor. Use
-  `firmhand -p` there instead.
+  `MLLD_BOX=on`. For `mlld-config.json` in the current directory or an ancestor, use `firmhand -p`. Standalone
+  refuses those projects unless a [private owner](native-application.md#executable-contract-private) independently
+  grants the matching root and the box is enabled.
 
 The workspace box does not isolate Firmhand itself. Use a trusted installation and mlld executable. Local shell
 shortcuts (`!` and `!!`) run with your own permissions. `!` shares the command and output with the model;

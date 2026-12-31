@@ -140,7 +140,7 @@ class FirmhandAgent(BaseAgent):
         hostname, authority, _ = endpoint(secure)
         stage = self._stage + "/agent"
         with provider_project(AGENT_DIR, hostname, authority, cfg["auth"] == "none") as src:
-            for script in AGENT_DIR.glob("*.sh"):
+            for script in [*AGENT_DIR.glob("*.sh"), *AGENT_DIR.glob("*.mjs")]:
                 shutil.copyfile(script, src / script.name)
             (src / "direct.json").write_text(json.dumps(cfg), encoding="utf-8")
             task = ENV_NOTE.format(user=self._user, workdir=cfg["workdir"]) + instruction.strip()

@@ -33,7 +33,7 @@ if @data.restored [
   @sessionBinding(@launch.id, @files.key, null, @launch.workspace, @files.info, @files.meta, @data.restored)
 ]
 
->> direct.sh refuses projects, so here the authorized root is the invocation directory itself.
+>> For a non-project request the authorized root is the invocation directory itself.
 const @binding = @workspaceOptions(@launch.workspace, @launch.workspace)
 const @modules = { "@firmhand/session": @sessionModule }
 const @params = { filepath: `${@root}/workspace.mld`, payload: @data, ...@binding,

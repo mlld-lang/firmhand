@@ -69,6 +69,9 @@ def test_uploaded_native_agent(adapter, agent_mlld, tmp_path):
     assert ctx.cost_usd == pytest.approx(.00881)
     harness = logs / "harness"
     assert not list(harness.rglob("*.py"))
+    for name in ("direct.sh", "project-host.mjs", "project-request.mld", "project-workspace.mld"):
+        assert (harness / "agent" / name).is_file()
+
     sid = json.loads((harness / "result.json").read_text())["session"]
     assert (harness / "sessions" / sid / "transcript.json").is_file()
 
