@@ -25,6 +25,29 @@ behavior before freezing an API.
 - **A client** renders permitted views and submits user intent. Following a session does not grant permission to
   answer questions, take over the writer or execute work.
 
+### Replaceable host contract
+
+A running instance needs a host. It may rely on capabilities mlld does not provide, but not on a particular
+host implementation. The Python TUI, a web service or Fray can supply them. Specify the contract by the facts
+and effects exchanged, not by copying the current Python driver methods:
+
+- **Ownership.** The host grants the account, workspace, invocation directory and storage under an exclusive
+  lock. It enforces the scope of each operation. The application compares verified bindings, selects the resume
+  or fork transition and decides what to repair. A historical binding never authorizes a new grant.
+- **Execution.** The application orders the attempt, policy check, child, outcome and receipt. The host supplies
+  access to the policy session, a bound child and durable storage. It can implement a capability through the
+  mlld CLI or a live connection. Keep the parent callbacks out of model-authored children. A host that cannot
+  enforce the requested grant must refuse before execution, not silently downgrade it.
+- **Transport.** The host can provide a credentialed connection, SDK, timers, cancellation and private response
+  storage. The application owns request construction, retry decisions, accounting and what enters the conversation.
+- **Client interaction.** Exchange commands, permitted events, questions and answers. Keep editor state, rendering
+  and device I/O local. Only the storage owner can acknowledge a durable write; a UI event is not a receipt.
+
+The [second-host experiment](https://github.com/mlld-lang/firmhand/issues/108#issuecomment-8260830784) moved
+project tape operations and policy checks from commands inside the agent to a shell host. With the workspace box
+on and Python absent from the launcher's search path, the private owners passed the handoff and lost-reply cases.
+The test harness and opposite terminal still used Python. This establishes feasibility, not a shipped protocol.
+
 ## Instance and session lifetime
 
 A session is durable history. An application instance is its live owner. Run one instance per active session;

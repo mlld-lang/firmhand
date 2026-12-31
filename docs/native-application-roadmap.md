@@ -8,8 +8,8 @@ ordinary lifecycle hooks require child operation guards or source attribution.
 ## One application, replaceable hosts
 
 The Firmhand application must run in mlld without a Python installation. Keep the Python TUI and host.
-Another host must be able to supply the
-[same capabilities](native-application.md#who-owns-what) without importing Python or reimplementing agent decisions.
+Require a [host](native-application.md#replaceable-host-contract) to supply capabilities missing from mlld,
+not a specific implementation. Another host must not need to import Python or reimplement agent decisions.
 
 **Migration includes removal.** Private fixtures prove behavior, not adoption. For each replacement, name the
 production callers, verify them through their shipped entry points and delete the superseded implementation.
@@ -83,6 +83,16 @@ to split and estimate the work:
 - Resume existing sessions where current readers and verification suffice. Document unsupported histories and
   refuse them without modifying the originals. Do not build a one-time migration, reset policy or keep an old
   executor for compatibility. New sessions must still pass the phase 3 recovery tests.
+
+Before switching callers, compare what users see **during** a tool call as well as the final result. The hosted
+runner streams permitted output to a log the web client follows. The native child returns effects at completion.
+Its redacted view can release mixed output but withhold the cause of failure, including a timeout. Decide whether
+to require runtime support for these behaviors or explicitly change the client contract. Never replay a call,
+expose withheld metadata or infer a timeout from elapsed time.
+
+Preserve structured policy denials and released command diagnostics in journals, not just provider text. Verify
+snapshot and hook ordering, cancellation, clipping and cache charges through the final adapters. Bind conversation
+storage independently of any enclosing project for streaming clients as well as terminal and standalone.
 
 **Exit:** Exercise terminal, chat, headless, web, ACP and standalone (including Harbor staging) through shipped
 entry points. Run the handoff and lost-reply cases without swapping executor classes or rewriting launcher files.
