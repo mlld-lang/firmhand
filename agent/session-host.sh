@@ -80,6 +80,25 @@ transcript_sha() {
     else sum=$(shasum -a 256 < "$dir/transcript.json"); fi
     printf '%s\n' "${sum%% *}"
 }
+# Same private file as the hosted owner. Never follow a link or replace a non-private trace.
+save_report() (
+    trace=${sessions%/*}/trace
+    path=$trace/$sid/rejections.json
+    [ ! -L "$trace" ] && [ ! -L "$trace/$sid" ] && [ ! -L "$path" ] || return 1
+    mkdir -p "$trace/$sid" || return 1
+    previous=''
+    if [ -e "$path" ]; then
+        [ -f "$path" ] || return 1
+        info=$(stat -c '%u:%a:%h' "$path" 2>/dev/null || stat -f '%u:%Lp:%l' "$path") || return 1
+        [ "$info" = "$(id -u):600:1" ] && [ "$(wc -c < "$path")" -le 65536 ] || return 1
+        previous=$path
+    fi
+    file=$(mktemp "$trace/$sid/.report.XXXXXX") || return 1
+    trap 'rm -f "$file"' EXIT
+    printf '%s\n' "$frame" | MLLD_FIRMHAND_REPORT="$previous" \
+        "$bin" --no-checkpoint "$agent/session-store.mld" --diagnostic > "$file" || return 1
+    [ "$(wc -c < "$file")" -le 65536 ] && mv "$file" "$path"
+)
 expected=$(transcript_sha)
 request=$(prepare)
 # Raw skill excerpts must be gone before the first model-authored script can run.
@@ -117,6 +136,7 @@ while IFS= read -r frame <&5; do
         case $op in
             skip) continue 2 ;;
             read) expected=$MLLD_FIRMHAND_CURRENT ;;
+            diagnostic) save_report 2>/dev/null || : ;;
             check)
                 current=$(transcript_sha)
                 if [ "$current" != "$expected" ]; then

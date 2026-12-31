@@ -515,8 +515,8 @@ def test_recovery_ignores_quoted_request_fields(client, status, echo):
     error = {"message": "Unsupported service tier", "request": {"input": echo}}
     body = json.dumps({"error": error})
     client.script = [providers.HTTPStatusError(status, body), "unexpected"]
-    status, message = client.run_turn()
-    assert status == "error" and "Unsupported service tier" in message
+    result, message = client.run_turn()
+    assert result == "error" and "Unsupported service tier" not in message and f"HTTP {status}" in message
     assert len(client.sends) == 1 and recovery(client)[0]["repairs"] == []
 
 
@@ -561,7 +561,7 @@ def test_repairs_keep_provider_echoes_in_diagnostics_only(client, status, kind, 
         assert note in context and f"HTTP {status}" in context
         assert "echoed-private-content" not in context
     journal = [json.loads(line) for line in (client.log_dir / "journal.jsonl").read_text().splitlines()]
-    assert [e["error"] for e in journal if e["kind"] == kind] == [body]
+    assert [e["error"] for e in journal if e["kind"] == kind] == ["Provider rejected the request."]
 
 
 @pytest.mark.parametrize("outcome", ["success", "error", "cancel"])

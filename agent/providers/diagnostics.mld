@@ -130,12 +130,15 @@ exe @recordRejection(report, body, stage, http, headers) = [
   let @request = @valid && !@lower.includes(@id.toLowerCase()) ? @id : (@id == null ? null : "withheld")
   let @code = @protocolCode(@fields.code ?? @shortCode)
   let @type = @fields.type == "error" && @stage == "error" ? null : @protocolCode(@fields.type)
-  let @sent = @wireType(@report.body, @path)
+  let @sent = @report.body == null ? null : @wireType(@report.body, @path)
   let @rootName = @stage == "sdk" ? "events" : (@report.body.messages.isArray() ? "messages" : "input")
-  let @origin = @location(@report, @rootName, @path)
+  let @origin = @report.body == null ? null : @location(@report, @rootName, @path)
+  >> A keyed standalone launch has no credential-aware storage callback to check free text for echoes.
+  let @blind = @report.cfg.directKey || @report.body == null
   let @record = { provider: @report.provider, stage: @stage, http: @http, code: @code, type: @type,
-                  message: @message, param: @path, wire_type: @sent, input_count: @report.body[@rootName].length,
-                  input: @origin, request_id: @request } | @pretty
+                  message: @blind && @message ? "withheld" : @message, param: @path, wire_type: @sent,
+                  input_count: @report.body[@rootName].length, input: @origin,
+                  request_id: @blind && @request ? "withheld" : @request, "turn"?: @report.cfg.reportTurn } | @pretty
   => @report.save(@record)
 ]
 

@@ -9,6 +9,7 @@ import pytest
 import fake_ws
 from fake_ws import FakeResponsesWS
 from fakes import call, load_runtime, make_session, meta, say, transcript
+from firmhand.host import diagnostics
 from firmhand.host.stream import StreamingClient
 from firmhand.runtime.agent import Cancelled
 
@@ -263,6 +264,23 @@ def test_only_one_unacknowledged_steer_and_late_failure_by_id():
     assert live.created({"id": "next", "previous_response_id": "parent"}) == [second]
 
 
+def test_socket_error_stays_out_of_live_events(tmp_path, monkeypatch):
+    error = dict(code="invalid_request_error", request_id="req_socket", param="input[0].content")
+    monkeypatch.setattr(fake_ws, "stream_events", lambda response: [{"type": "error", "error": error}])
+    srv = FakeResponsesWS([[say("unreachable")]])
+    try:
+        root, client = streaming_client(tmp_path, srv)
+        seen = []
+        client.observer = lambda kind, data: seen.append(data)
+        assert client.submit("start")[0] == "error"
+        row, = diagnostics.read(root)
+        assert row["stage"] == "error" and row["request_id"] == "req_socket"
+        assert row["input"]["transcript_index"] == 0 and row["wire_type"] == "array"
+        assert "req_socket" not in str(seen) and len(srv.creates) == 1 and not srv.http
+    finally:
+        srv.close()
+
+
 def test_steered_service_error_retries_only_the_continuation(tmp_path, monkeypatch):
 
     events = fake_ws.stream_events
@@ -270,7 +288,8 @@ def test_steered_service_error_retries_only_the_continuation(tmp_path, monkeypat
     def fail_second(response):
         for event in events(response):
             if response["id"] == "resp2" and event["type"] == "response.completed":
-                yield {"type": "response.failed", "response": {"error": {"code": "server_error"}}}
+                error = dict(code="server_error", request_id="req_continuation", param="input[0].content")
+                yield {"type": "response.failed", "response": {"error": error}}
             else:
                 yield event
 
@@ -283,6 +302,9 @@ def test_steered_service_error_retries_only_the_continuation(tmp_path, monkeypat
     finally:
         srv.close()
     assert len(srv.creates) == 2 and not srv.http
+    row, = diagnostics.read(root)
+    assert row["stage"] == "response.failed" and row["turn"] == 2
+    assert row["input"] is None and row["wire_type"] is None
     second = str(srv.creates[1]["input"])
     assert second.count("change course") == second.count("First") == 1 and "function_call" not in second
     assert meta(root)["turn"] == meta(root)["model_calls"] == 2 and meta(root)["tool_calls"] == 0

@@ -158,8 +158,12 @@ exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
     => @received(@cfg, @receipt, @prior)
   ]
   let @display = @cfg.interactive ? { turn: @turn } : null
-  let @report = !@cfg.auxiliary && !@cfg.diagnostic && !@start.standalone ? @services.report : null
-  let @options = { ...@cfg, no_options: @prior.no_options, display: @display, report: @report }
+  let @report = match [
+    @cfg.auxiliary || @cfg.diagnostic => null
+    @start.standalone => @start.report
+    * => @services.report
+  ]
+  let @options = { ...@cfg, no_options: @prior.no_options, display: @display, report: @report, reportTurn: @turn }
   let @reply = match [
     @cfg.provider == "copilot" => @copilot(@options, @items, @services)
     @harness != null => @apiComplete(@options, @images(@items, @start.image, true, null))

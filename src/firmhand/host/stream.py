@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, progress, providers
 
-from . import AGENT_DIR, pinned_project, project
+from . import AGENT_DIR, diagnostics, pinned_project, project
 from .connection import Stop, endpoint, provider_project
 from .exchange import DISPLAY, HOSTED, Exchange, HostedBatch, display_event, retry_event
 from .history import History, HistoryError, interpreter, redact_results
@@ -224,6 +224,12 @@ class StreamingClient(agent.StreamHost):
         super().sending(body, key, cache_points)
         if self.inputs:
             self.inputs.sending()
+
+    def _outcome(self, ok, **fields):
+        if not ok:
+            fields.pop("error", None)
+            fields.pop("code", None)
+        super()._outcome(ok, **fields)
 
     def redact(self, items):
         return redact_results(items, self.withheld)
@@ -522,7 +528,25 @@ class StreamingClient(agent.StreamHost):
         if self.provider.name == providers.ANTHROPIC:
             points, body = body["points"], body["body"]
         self.check_request(body)
+        self.request_start = start
         return body, points
+
+    def report_rejection(self, body, stage, error, *, status=None, headers=None, access=None):
+        # The application interpreter can be waiting on this call; the transport owns these private inputs.
+        try:
+            if isinstance(error, str):
+                with contextlib.suppress(ValueError):
+                    error = json.loads(error)
+            if access and access in str(error):
+                error = {}
+            start = self.request_start
+            with self.private_planner() as planner:
+                wire = planner.pure("providers/completion.mld", "transportReport", provider=self.provider.name,
+                                    items=self.items[start:], body=body, error=error, stage=stage, http=status,
+                                    headers=headers or {}, start=start)
+            diagnostics.save(self.h, self.pending_turn, wire, access)
+        except (HistoryError, OSError, ValueError, TypeError, RecursionError):
+            pass  # A projection failure must not replace the original provider error.
 
     def check_request(self, body):
         model = self.cfg["model"]
@@ -807,8 +831,11 @@ class StreamTurn(WorkspaceTools):
         payload = dict(provider=provider, cfg=cfg, items=items, cache=cache, prefix=prefix)
         sent = None
 
-        def sending(_, wire):
+        def sending(name, wire):
             nonlocal sent
+            if name == "rejection_report":
+                return sent is not None and diagnostics.save(host.h, host.pending_turn, wire, key)
+
             record = json.loads(wire)
             body = record["body"]
             host.check_request(body)
@@ -927,8 +954,7 @@ class StreamTurn(WorkspaceTools):
             self.status = status
             self.error = agent.ModelError(status, exc.body)
             code = self.error.code if http else exc.code or self.error.code
-            self.reason = f"HTTP {status}" if http else f"the stream failed ({code})"
-            self.detail = agent.error_detail(exc.body)
+            self.reason = f"HTTP {status}" if http else "the provider stream failed"
             codes = providers.CATALOG["provider_codes"]
             known = isinstance(code, str) and any(code in group for group in codes.values())
             facts.update(kind="http" if http else "provider", http=status, after=exc.retry_after,
@@ -965,6 +991,10 @@ class StreamTurn(WorkspaceTools):
             if isinstance(repair, dict):
                 # Native SSE discards the original error after classifying it in the provider interpreter.
                 facts["repair"] = {k: repair.get(k) is True for k in ("edit", "images")}
+        if isinstance(exc, (providers.HTTPStatusError, providers.StreamFailure)):
+            # Recovery notes, retry events and final messages may all cross the client boundary.
+            self.error = agent.ModelError(status, "Provider rejected the request.")
+            self.error.code = facts["code"]
         facts["websocket"] = getattr(host, "_last_transport", None) == "websocket" and not host._ws_off
         self.facts = facts
         return {"failure": facts, "serial": self.serial}

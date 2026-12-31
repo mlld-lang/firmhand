@@ -170,4 +170,4 @@ exe @decode(result, chat) = [
 exe @sdkReply(result) = @decode(@result, false)
 exe @sdkStreamReply(result) = @decode(@result, true)
 
-export { @sdkBody, @sdkReply, @sdkRejection, @sdkStreamReply, @sdkWindow, @streamWindow }
+export { @sdkBody, @sdkReply, @sdkSource, @sdkRejection, @sdkStreamReply, @sdkWindow, @streamWindow }

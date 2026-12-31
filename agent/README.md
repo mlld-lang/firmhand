@@ -522,9 +522,10 @@ HTTP status and recognized protocol codes, never arbitrary error bodies.
 
 ### Inspect a rejected provider request
 
-For terminal, line chat and headless sessions, run `firmhand sessions diagnostics SESSION_ID`. This covers
-ChatGPT, OpenAI Responses, Chat Completions (including compatible gateways and local servers), Anthropic and
-Copilot SDK service errors. Web, ACP and standalone sessions do not yet produce these reports.
+On the machine that owns the session, run `firmhand sessions diagnostics SESSION_ID` as the local owner.
+This works for terminal, line chat, headless, web, ACP and `direct.sh` sessions. Use the same `FIRMHAND_HOME`
+as the process that ran the turn. A browser login, ACP connection or permission to see progress does not grant
+access to the file. There is no diagnostics endpoint or reconnect event.
 This reads the local reports, even after a one-shot command exits. It needs no provider, login or interpreter.
 It does not resume the session, send a request or run tools. Reports start with the first rejection after upgrading;
 there is no way to recover details that an earlier version discarded.
@@ -546,6 +547,20 @@ there is no way to recover details that an earlier version discarded.
   block can identify its source within a merged message. A message alone identifies the first contributing
   item. A synthetic system prompt or unknown source has a null transcript index. Neither the rejected value
   nor the prompt is included in the report.
+
+Transport limits:
+
+- ChatGPT, Responses, Chat Completions and Anthropic HTTP reports use the serialized request. A gateway can
+  reject `stream_options` before accepting the fallback request. The first failure is still recorded.
+- Web and ACP use the same offline store, not the live display channel. WebSocket errors refer to the actual
+  `response.create` input, including a tool-result delta. A refused upgrade (`handshake`) or a server-created
+  steering continuation has no client request to map. No HTTP status is inferred for socket events.
+- Copilot can report service errors exposed by the SDK. For Anthropic on Vertex, HTTP status errors refer to
+  arguments passed to the SDK. Neither transport can inspect SDK-internal requests or recover discarded errors.
+- Standalone needs neither Python nor an installed `firmhand` command to save the file. Read the JSON file below
+  directly if the CLI is unavailable. Plain `mlld agent.mld` has no session owner and saves no reports.
+  With standalone API keys, or without a request to check for echoes, messages and request IDs are withheld.
+  A missing or unsafe trace location can prevent storage without changing retry or repair behavior.
 
 Only the local owner should read the reports. Keep the output private. They are separate from session history,
 shared events and exports. The owner writes `$FIRMHAND_HOME/trace/SESSION_ID/rejections.json` (default home:

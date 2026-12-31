@@ -69,7 +69,8 @@ exe @partialCalls(output, completed) = [
 
 exe @responseSource(report, index, parts) = [
   let @sources = for @it in @report.items if @replayable(@it) => @it.mx.index
-  => @sources[@index]
+  if @sources[@index] == null [ => null ]
+  => @sources[@index] + (@report.cfg.start ?? 0)
 ]
 
 exe @reporter(cfg, items, body, source = null) = [

@@ -14,6 +14,7 @@ from firmhand.host import driver
 from . import test_handoff as hosts
 from .handoff_project import checkpoint, writer_command
 from .support import application_view, history_events, read_view
+from .test_recovery import reject_request
 
 handoff = hosts.handoff
 host_env = hosts.host_env
@@ -480,6 +481,46 @@ def test_dead_stream_owner_before_parent_checkpoint(commands, handoff, host_env,
         assert ws.http[0]["input"][-1] == hosts.message("Fresh.")
         for key in (first, steer, draft, withdrawn):
             assert key not in str(ws.creates + ws.steers + ws.http)
+
+
+@pytest.mark.parametrize("client", ["web", "acp"])
+@pytest.mark.parametrize("stage", [400, "response.failed"])
+def test_owner_rejection_is_offline_only(handoff, client, stage, monkeypatch, capsys):
+    from firmhand import session
+    from firmhand.control import Controller, history
+
+    server, _ = handoff
+    marker = "req_owner_only"
+    error = dict(code="invalid_request_error", param="input[0].content[0].text", request_id=marker,
+                 message="Missing required parameter.", request={"private": "echoed-item"})
+    reject_request(server, monkeypatch, 1, stage, error)
+    server.script = [[fakes.call("mlld", 1, source='output "ran" to "unexpected.txt"')]]
+    folder = session.create(Path.cwd(), interactive=True, web=client == "web")
+    owner = Controller(folder, Path.cwd(), client=client)
+    with closing(owner.agent):
+        assert owner.send("Only once") == "started"
+        owner.worker.join(30)
+        assert not owner.busy and owner.outcome["reason"] == "failed"
+        snapshot = owner.application_snapshot()
+        observed = str([owner.buffer, snapshot, history(folder), application_view(folder)])
+        assert application_view(folder, role="progress")["events"] == []
+        assert application_view(folder, role=None) == {"status": "denied"}
+    reconnect = Controller(folder, Path.cwd(), client=client)
+    with closing(reconnect.agent):
+        assert reconnect.application_snapshot() == snapshot
+    assert driver.sessions_command(["export", folder.name]) == 0
+    observed += capsys.readouterr().out
+    for value in (marker, "echoed-item", error["message"], "input_count"):
+        assert value not in observed
+        assert all(value.encode() not in p.read_bytes() for p in folder.rglob("*") if p.is_file())
+    monkeypatch.setenv("FIRMHAND_MLLD_BIN", "not-installed")
+    assert driver.sessions_command(["diagnostics", folder.name]) == 0
+    output = capsys.readouterr().out
+    row, = json.loads(output)
+    assert row["request_id"] == marker and "echoed-item" not in output
+    assert row["turn"] == 1 and row["stage"] == ("http" if stage == 400 else stage)
+    assert row["wire_type"] == "string" and row["input"]["transcript_index"] == 0
+    assert len(server.requests) == 1 and not Path("unexpected.txt").exists()
 
 
 @pytest.mark.parametrize("client", ["web", "acp"])

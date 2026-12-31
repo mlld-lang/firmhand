@@ -1,9 +1,9 @@
-import { @sending } from @firmhand/provider
+import { @sending, @rejection_report } from @firmhand/provider
 import { @streamDigest } from "./response.mld"
 import { @apiComplete } from "./providers/completion.mld"
 
 const @request = @input.sdk
-const @cfg = { ...@request.cfg, display: { wire: true, summaries: true } }
+const @cfg = { ...@request.cfg, report: @rejection_report, display: { wire: true, summaries: true } }
 const @first = @apiComplete(@cfg, @request.items, @sending)
 const @result = match [
   @first.status == "unsupported_options" => @apiComplete({ ...@cfg, no_options: true }, @request.items, @sending)

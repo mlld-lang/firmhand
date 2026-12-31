@@ -11,6 +11,7 @@ import pytest
 
 from fake_providers import FakeChat, _Server
 from fakes import FakeResponses, make_session, meta, say, send_json
+from firmhand.host import diagnostics
 from firmhand.host.stream import StreamingClient
 from firmhand import __version__, cli
 from firmhand.runtime import auth
@@ -68,7 +69,9 @@ def test_post_user_agent_does_not_hide_unrelated_forbidden_errors(tmp_path):
         assert StreamingClient(root).run() == 1
     finally:
         srv.close()
-    assert "permission denied" in meta(root)["finish_summary"]
+    assert "HTTP 403" in meta(root)["finish_summary"] and "permission denied" not in meta(root)["finish_summary"]
+    row, = diagnostics.read(root)
+    assert row["message"] == "permission denied"
     assert len(srv.requests) == 1
     assert srv.headers[0]["user-agent"] == f"firmhand/{__version__}"
 

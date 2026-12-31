@@ -13,7 +13,9 @@ import pytest
 
 import fake_providers as fake
 import fakes
-from firmhand.host import driver as run
+from firmhand.host import diagnostics, driver as run
+
+from .test_recovery import reject_request
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -1029,6 +1031,26 @@ def test_direct_refresh_cost_limit(standalone, tmp_path):
     assert meta["turn"] == meta["model_calls"] == 1 and meta["cost_usd"] == 0.001839
 
 
+@pytest.mark.parametrize("project", [False, True])
+def test_standalone_private_rejection(standalone, tmp_path, monkeypatch, project):
+    server, invoke = standalone
+    if project:
+        Path("mlld-config.json").write_text("{}")
+    error = dict(code="invalid_request_error", param="input[0].content[0].text", request_id="req_private",
+                 message="Missing required parameter.", request={"input": "never save this"})
+    reject_request(server, monkeypatch, 1, "response.failed", error)
+    reply = invoke([fakes.call("mlld", 1, source='output "ran" to "unexpected.txt"')],
+                   grant=Path.cwd() if project else None)
+    folder = tmp_path / ".firmhand/sessions" / reply["session"]
+    row, = diagnostics.read(folder)
+    assert row["stage"] == "response.failed" and row["request_id"] == "req_private"
+    assert row["input"]["transcript_index"] == 0 and row["wire_type"] == "string"
+    assert row["turn"] == 1 and row["timestamp"] > 0 and "never save this" not in str(row)
+    assert "req_private" not in str(reply)
+    assert all(b"req_private" not in p.read_bytes() for p in folder.rglob("*") if p.is_file())
+    assert len(server.requests) == 1 and not Path("unexpected.txt").exists()
+
+
 def test_standalone_reasoning_rejection(standalone, tmp_path, monkeypatch):
     server, invoke = standalone
     original = fakes.send_sse
@@ -1040,9 +1062,16 @@ def test_standalone_reasoning_rejection(standalone, tmp_path, monkeypatch):
 
     monkeypatch.setattr(fakes, "send_sse", reject)
     sid = invoke([fakes.say("First")])["session"]
+    folder = tmp_path / ".firmhand/sessions" / sid
+    # Share the retention window even after a hosted session fills it with retries.
+    for n in range(diagnostics.LIMIT):
+        assert diagnostics.save(folder, 1, json.dumps({"request_id": f"req_{n}"}), None)
     result = invoke([], [fakes.say("Recovered")], resume=sid, max_turns=1)
     assert result["answer"] == "Recovered"
     assert "enc0" in str(server.requests[1]["input"])
+    rows = diagnostics.read(folder)
+    assert len(rows) == 16 and [row["request_id"] for row in rows[:2]] == ["req_0", "req_2"]
+    assert rows[-1]["http"] == 400 and rows[-1]["turn"] == 2
     invoke([fakes.say("Next")], resume=sid)
     for request in server.requests[2:]:
         assert "enc0" not in str(request["input"]) and "First" in str(request["input"])

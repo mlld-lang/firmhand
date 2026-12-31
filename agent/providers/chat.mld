@@ -73,6 +73,14 @@ exe @chatSource(report, index, parts) = [
   let @sdk = @report.provider == "copilot"
   let @target = @sdk ? @index : @index - 1
   let @opt = @sdk ? { send: true } : @chatOptions(@report.cfg, @report.items)
+  if @report.cfg.provider_history [
+    if @sdk [ => @index ]
+    if @target < 0 [ => null ]
+    >> Only this private copy has source tags. Synthetic gap messages never receive one.
+    let @tagged = for @it in @report.items => { ...@it, _source: @it.mx.index }
+    let @rows = @nativeMessages(@tagged, @opt)
+    => @rows[@target]._source ?? null
+  ]
   => @messageSource(@report.items, @target, @parts, "tool_calls", @add, @opt, {})
 ]
 

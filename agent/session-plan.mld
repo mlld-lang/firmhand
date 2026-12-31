@@ -51,5 +51,6 @@ exe @sessionData(launch, files, env) = [
        meta: @meta, plan: @plan, directory: @directory, transfer: @transfer }
 ]
 
-const @sessionModule = { save: ["packet"], read: ["draft"], image: ["mode", "source", "limit"] }
+const @sessionModule = { save: ["packet"], read: ["draft"], image: ["mode", "source", "limit"],
+                         rejection_report: ["wire"] }
 export { @sessionFiles, @sessionData, @sessionModule }
