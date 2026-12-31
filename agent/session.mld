@@ -13,9 +13,9 @@ exe @persist(save, packet, binding = null) = [
   => true
 ]
 
-exe @message(text) = [
-  let @entry = { text: @text, images: [], before: [] }
-  => @submission([@entry], "", false, false, {}, true)
+exe @messages(texts) = [
+  let @entries = for @text in @texts => { text: @text, images: [], before: [] }
+  => @submission(@entries, "", false, false, {}, true)
 ]
 
 exe @openSession(start, input, save, read, image) = [
@@ -45,7 +45,7 @@ exe @openSession(start, input, save, read, image) = [
     let @repair = @checkpoint(@saved.recovery, null, [], @saved.items, @saved.account_tag, false, null)
     @persist(@save, { records: @repair })
   ]
-  let @first = @saved ? @message(@start.questions[0]) : @start.first
+  let @first = @saved ? @messages([@start.questions[0]]) : @start.first
   let @items = [...@old, ...@first.items]
   let @info = { id: @input.id, cwd: @input.workspace, project: @input.workspace, created: @now,
                 interactive: false, title: @first.title }
@@ -71,10 +71,10 @@ exe @openSession(start, input, save, read, image) = [
   }
 ]
 
-exe @batchMeta(prior, batch) = [
+exe @batchMeta(prior, batch, attempted = null) = [
   let @meta = @prior.meta
   => { ...@meta, ...@batch.usage.totals, ...@batch.balance, turn: @batch.turn, draft_prefix: null,
-       tool_calls: @meta.tool_calls + @batch.calls.length }
+       tool_calls: @meta.tool_calls + (@attempted ?? @batch.calls.length) }
 ]
 
 exe @beginBatch(start, batch, items, meta, replace) = [
@@ -83,7 +83,7 @@ exe @beginBatch(start, batch, items, meta, replace) = [
   => @persist(@start.save, { records: @pending, meta: @meta })
 ]
 
-exe @endBatch(start, batch, items, results, meta, prior, hidden, next) = [
+exe @endBatch(start, batch, items, results, meta, prior, hidden, follow) = [
   let @totals = @batch.usage.totals
   let @stats = { turn: @batch.turn, used: @totals.last_context_tokens, window: @start.options.context_window,
                  input: @totals.input_tokens, cached: @totals.cached_tokens, output: @totals.output_tokens,
@@ -107,7 +107,7 @@ exe @endBatch(start, batch, items, results, meta, prior, hidden, next) = [
                                                false, @rollback)
     * => @plan.records
   ]
-  let @done = @batch.disposition == "final" && @next == null
+  let @done = @batch.disposition == "final" && !@follow.length
   let @status = @done ? "done" : "running"
   let @end = { ...@meta, status: @status, finish_summary: @done ? @batch.entry.text : null,
                transcript_edits: @meta.transcript_edits + (@edit.changed ? 1 : 0) }
@@ -115,8 +115,8 @@ exe @endBatch(start, batch, items, results, meta, prior, hidden, next) = [
   let @written = @evidence ? [...@records.slice(0, -1), @evidence, @records.at(-1)] : @records
   @persist(@start.save, { records: @written, items: @context, meta: @end })
   let @saved = { items: @context, meta: @end, rollback: @rollback }
-  if @next == null [ => @saved ]
-  let @user = @message(@next)
+  if !@follow.length [ => @saved ]
+  let @user = @messages(@follow)
   let @history = [...@context, ...@user.items]
   @persist(@start.save, { records: @user.records, items: @history })
   => { ...@saved, items: @history, pending: @edit.changed,

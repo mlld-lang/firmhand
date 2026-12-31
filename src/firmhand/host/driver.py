@@ -468,7 +468,7 @@ class Driver(WorkspaceTools):
             ack["replace"] = self.transcript()[:]
         if plan["steer"] and not self.interrupted:
             # Also catch input during the last tool. All calls must be paired before the new user messages.
-            steering = self.redirects + self.steering()
+            steering = plan.get("steering") or self.redirects + self.steering()
             if steering:
                 self.check_login()
                 messages = [as_message(value) for value in steering]
@@ -663,6 +663,10 @@ class Driver(WorkspaceTools):
         if callbacks.active is not None or pending is not None:
             raise Stop("Incomplete turn exchange from agent.mld")
         result = json.loads(frame["result"]["output"])
+        if result.get("outcome", {}).get("reason") == "interrupted":
+            self.host.meta["status"] = "interrupted"
+            self.host.save_meta()
+            raise KeyboardInterrupt
         if self.auxiliary_usage is not None and result.get("usage"):
             self.auxiliary_usage.update(result["usage"])
         return result

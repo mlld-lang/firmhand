@@ -1,3 +1,4 @@
+import { @poll } from "./app/interaction.mld"
 import { @scriptEvent } from "./events.mld"
 import { @executeCall } from "./direct.mld"
 import { @toolOutcome } from "./results.mld"
@@ -34,8 +35,8 @@ exe @runTool(direct, request, hidden, services, cache) = [
   => { facts: @jobs[2].value, cache: @result.cache ?? @disabled, charge: @result.charge }
 ]
 
-exe @dispatch(turn, calls, cfg, services, direct, warming = null) = [
-  let @initial = { items: [], cache: @warming, withheld: @direct.withheld ?? [] }
+exe @dispatch(turn, calls, cfg, services, direct, warming = null, control = null, owner = null) = [
+  let @initial = { owner: @owner, attempted: 0, items: [], cache: @warming, withheld: @direct.withheld ?? [] }
   >> Plain file invocation validates scripts but has neither a workspace harness nor a host runner.
   if !@calls.length || (@direct == null && @services == null) [ => @initial ]
   >> Steering can arrive while the model is responding, before the first tool starts.
@@ -45,11 +46,12 @@ exe @dispatch(turn, calls, cfg, services, direct, warming = null) = [
     let @gate = @previous.receipt
     let @index = @previous.items.length
     if @gate.turn != @turn || @gate.number != @index => bail "Unexpected workspace receipt"
-    if @index == @calls.length => done @previous
+    let @live = @poll(@control, @previous.owner, "batch", @turn, @index)
+    if @index == @calls.length => done { ...@previous, owner: @live }
     let @call = @calls[@index]
     let @skip = match [
-      @gate.interrupted => "interrupted"
-      @gate.redirected => "redirected"
+      @gate.interrupted || @live.phase == "stopping" => "interrupted"
+      @gate.redirected || @live.steering.length => "redirected"
       * => null
     ]
     let @action = @skip != null ? { skip: @skip } : @prepareTool(@call, @cfg.timeout)
@@ -86,7 +88,7 @@ exe @dispatch(turn, calls, cfg, services, direct, warming = null) = [
     ]
     let @protect = @direct && @facts.withheld && !@hidden
     let @ids = @protect ? [...@previous.withheld, @call.call_id] : @previous.withheld
-    continue { receipt: @next, cache: @observed.cache,
+    continue { receipt: @next, owner: @live, cache: @observed.cache, attempted: @previous.attempted + (@skip ? 0 : 1),
                items: [...@previous.items, @plan.item], withheld: @ids }
   ]
   => @results
