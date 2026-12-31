@@ -16,7 +16,8 @@ if !@event [
   let @answer = @frame.result.output | @parse.strict
   if @answer.status != "done" [
     let @current = <@metaPath>
-    let @stopped = { ...@current, status: "error", finish_summary: @answer.status }
+    let @status = @answer.outcome.reason == "interrupted" ? "interrupted" : "error"
+    let @stopped = { ...@current, status: @status, finish_summary: @answer.status }
     output @stopped to `${@tmp}/meta.json`
   ]
   let @finish = ["wait", @opened ? "close" : null, @answer.status != "done" ? "meta" : null, "done"]

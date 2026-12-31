@@ -2,6 +2,7 @@ import { @persist } from "./session.mld"
 import { @govern } from "./governed.mld"
 
 exe @executeCall(direct, action, hidden) = [
+  if @action.skip [ => { withheld: @hidden } ]
   @persist(@direct.save, { records: @action.records }, @action.binding)
   if @action.error [ => { status: "error", withheld: @hidden } ]
   let @before = @now.parseTime()

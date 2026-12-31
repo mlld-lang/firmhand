@@ -176,6 +176,49 @@ the host omits `asks: "host"` and mlld refuses the question. A timeout expires t
 the refusal. Cancellation or instance close invalidates pending replies. Close the owner before switching; resuming
 creates a new instance with no waits. Never retry a lost answer or replay a request. Only the asker can ask again.
 
+### Bounded commands (private owners)
+
+[Interaction state](../agent/app/interaction.mld) belongs to the lock holder, not the editor or provider.
+The [owner tests](../tests/agent/test_interaction.py) bind a scripted transport to the same
+[loop](../agent/loop.mld) on both hosts. This is not a public launch path. The hosts still own account checks,
+workspace grants, I/O and writer exclusion. The launcher closes the old owner before switching sessions.
+
+- `session` is the exact directory ID, not the history key, policy key or prompt cache key. Bind the verified
+  cache ID and last committed `turn` privately. Create a fresh `instance` UUID on every open, including resume.
+- Each command carries `op`, `session`, `instance` and a positive integer `id` greater than the last accepted
+  command ID for this instance. During an interaction it also targets the current `interaction` UUID. Pass only the
+  latest state to `@command`; replace it with the returned `state`. Send `receipt` only to the authorized owner.
+- A submit starts one interaction, not one provider turn. A retry does not advance `turn`. An accepted response
+  advances the session-wide turn and can open an ordered tool batch. Slots are one-based. Only dispatched slots
+  have attempt IDs. A receipt for an input is neither evidence of provider delivery nor a tool receipt.
+
+| Command | Legal state and input | Receipt and transition |
+| --- | --- | --- |
+| `resume` | Opening the exact verified session under lock | `resumed` with checkpoint turn; idle, no request |
+| `submit` | Idle, fresh nonblank `text` | `accepted` with new interaction and `input_id`; running |
+| `steer` | Running at a tool gate, nonblank `text` | `accepted` with a distinct `input_id`; still running |
+| `interrupt` | Running at a request or tool gate | `requested`; stopping, not yet stopped |
+
+A fresh session starts idle. Rejections leave the state unchanged and return `rejected` with `wrong_owner`,
+`wrong_interaction`, `stale_command`, `closed`, `unknown_command`, `not_opening`, `not_idle`, `not_running`,
+`not_steerable` or `empty_input`. The host supplies the accepted submission to its normal transcript writer.
+Only then pass `{state, receive, report}` to the private drive. The callbacks exchange commands and receipts,
+not editor events. Do not also run a chat prompt loop or a series of canned follow-ups inside that drive.
+
+`receive` drains a finite list before each request and at batch slot zero and after each acknowledged result.
+The gate names the target, proposed or opened turn, point (`request` or `batch`), completed slot and last command
+ID. `report` receives each decision in order. This is cooperative: a running script can finish before the next
+gate. Steering skips remaining slots, pairs their outcomes, then appends the new messages in order. It does not
+reset the turn budget. An interrupt stops further dispatch; a pending batch must still commit its skipped slots.
+
+On return `outcome` names the instance, session, interaction, submission input ID and last turn. `status` is
+`completed` (`done`), `stopped` (`interrupted`, `stopped_max_turns`, `stopped_max_cost` or a usage limit), or
+`failed` with the loop's failure reason (for example `failed`, `empty`, `refused` or `stream_interrupted`).
+Only `stopped` with `interrupted` confirms the requested stop; it says nothing about external effects. The returned
+owner is idle. Close it with `@closeOwner` and release the lock, or wait for a fresh submit. A lost acknowledgement
+or dead owner may leave **no** final outcome. Verify and repair on resume, never repeat an uncertain operation
+or automatically continue. [Input delivery](#input-delivery) requires separate evidence across restarts.
+
 ### Activity within a tool call
 
 When the runtime reports nested work, link each activity to its parent call and show its last reported milestone
