@@ -94,6 +94,53 @@ Check access for that reader on each lookup. After a restart, verify that a read
 objection and its later correction offline. If the original body was pruned, report it unavailable rather than
 presenting the summary as a quotation. Local recall should not require a graph service.
 
+### Offline history
+
+Import `@readHistory` from the installed `agent/offline.mld` in a **trusted** application script. Use a fresh
+`serve live` `process` with `tape: false`, a virtual `filePath` in the authorized session directory and an absolute
+module import pinned to the installation. No provider, workspace runner or callback is needed. See
+[`read_history`](../tests/agent/support.py) for a working example with disposable sessions.
+
+The application checks access first and supplies `payload.recipient` out of band. Bind `session` to the selected
+session ID, `cache` to its verified owner ID (the 32 hex digits used in attempt bindings), and `role` to `owner`
+or `progress`. The history key defaults to `session`; only the host can bind a separate `history` key. Use on
+attempt-aware histories with one owner binding. Never take a grant, root or import path from a client, the model
+or a tape. The SDK payload is private to the application, **not** a sandbox for untrusted scripts with filesystem
+access. Send consumers only the returned view. Import, a reference, and a query alone confer no access.
+
+```mlld
+import { @readHistory } from "/installed/agent/offline.mld"
+const @session = @input.sdk.session
+const @list = @readHistory(@session, { op: "calls" })
+const @usage = @readHistory(@session, { op: "usage", turn: 1 })
+if @list.calls.length [
+  let @detail = @readHistory(@session, { op: "exchange", ref: @list.calls[0].ref })
+  => { detail: @detail, usage: @usage }
+]
+=> @list
+```
+
+- `calls` lists outcomes in batch order. An owner's `ref` identifies the session, the batch by its `run/event`
+  tape address, and the unique `call_id` **within that batch**. A repeated ID on another turn is a different
+  exchange. `not_started` has no attempt. `unknown` has an attempt but no conversation receipt, even after a
+  repair. Neither the project policy marker nor a context edit confirms a result.
+- `completed` and `failed` describe the outer tool outcome. `command_failures` lists exit codes **reported by
+  released mlld stderr diagnostics** on the governed path, before clipping. A completed script may have `[1]`
+  here. These are diagnostics, not authenticated process events: script stderr can imitate them, and caught
+  failures, older records and other runners may provide none. `null` means no evidence, not zero failures.
+- `exchange` returns the original requested `source`, recorded conversation `result`, and `delivery` when an
+  explicit shown record identifies that dispatch. The two handoff writers record prepared results, not proof
+  of provider receipt. Missing, pruned or uncheckable bodies are `null` (unavailable); withheld exchanges
+  return no bodies. Stored bodies are resolved by mlld. Spilled source uses the verified assistant request.
+- `context` returns only tool outputs in the last committed working checkpoint. These can be edited or removed;
+  they are never used as evidence of execution or delivery. Unsaved edits and pending repairs are not included.
+- `usage` returns per-request tokens and cost, once per assistant turn. Omit `turn` for all turns.
+- A `progress` grant must name an `attempts` allowlist. Only `calls` is permitted, with just `attempt` and
+  `status` for visible attempts. No withheld entries, provider IDs, global counts, positions or tape cursors.
+
+A missing or mismatched grant returns `denied`. An unknown exchange or unreadable tape returns `unavailable`.
+Conflicting bindings stop the read. Treat host errors as unavailable; never forward raw errors or storage records.
+
 ## Runtime baseline
 
 [mlld #758](https://github.com/mlld-lang/mlld/pull/758) merged as `9a16f295b0`. This is the minimum build for
@@ -176,52 +223,48 @@ the host omits `asks: "host"` and mlld refuses the question. A timeout expires t
 the refusal. Cancellation or instance close invalidates pending replies. Close the owner before switching; resuming
 creates a new instance with no waits. Never retry a lost answer or replay a request. Only the asker can ask again.
 
-### Offline history
+### Bounded commands (private owners)
 
-Import `@readHistory` from the installed `agent/offline.mld` in a **trusted** application script. Use a fresh
-`serve live` `process` with `tape: false`, a virtual `filePath` in the authorized session directory and an absolute
-module import pinned to the installation. No provider, workspace runner or callback is needed. See
-[`read_history`](../tests/agent/support.py) for a working example with disposable sessions.
+[Interaction state](../agent/app/interaction.mld) belongs to the lock holder, not the editor or provider.
+The [owner tests](../tests/agent/test_interaction.py) bind a scripted transport to the same
+[loop](../agent/loop.mld) on both hosts. This is not a public launch path. The hosts still own account checks,
+workspace grants, I/O and writer exclusion. The launcher closes the old owner before switching sessions.
 
-The application checks access first and supplies `payload.recipient` out of band. Bind `session` to the selected
-session ID, `cache` to its verified owner ID (the 32 hex digits used in attempt bindings), and `role` to `owner`
-or `progress`. The history key defaults to `session`; only the host can bind a separate `history` key. Use on
-attempt-aware histories with one owner binding. Never take a grant, root or import path from a client, the model
-or a tape. The SDK payload is private to the application, **not** a sandbox for untrusted scripts with filesystem
-access. Send consumers only the returned view. Import, a reference, and a query alone confer no access.
+- `session` is the exact directory ID, not the history key, policy key or prompt cache key. Bind the verified
+  cache ID and last committed `turn` privately. Create a fresh `instance` UUID on every open, including resume.
+- Each command carries `op`, `session`, `instance` and a positive integer `id` greater than the last accepted
+  command ID for this instance. During an interaction it also targets the current `interaction` UUID. Pass only the
+  latest state to `@command`; replace it with the returned `state`. Send `receipt` only to the authorized owner.
+- A submit starts one interaction, not one provider turn. A retry does not advance `turn`. An accepted response
+  advances the session-wide turn and can open an ordered tool batch. Slots are one-based. Only dispatched slots
+  have attempt IDs. A receipt for an input is neither evidence of provider delivery nor a tool receipt.
 
-```mlld
-import { @readHistory } from "/installed/agent/offline.mld"
-const @session = @input.sdk.session
-const @list = @readHistory(@session, { op: "calls" })
-const @usage = @readHistory(@session, { op: "usage", turn: 1 })
-if @list.calls.length [
-  let @detail = @readHistory(@session, { op: "exchange", ref: @list.calls[0].ref })
-  => { detail: @detail, usage: @usage }
-]
-=> @list
-```
+| Command | Legal state and input | Receipt and transition |
+| --- | --- | --- |
+| `resume` | Opening the exact verified session under lock | `resumed` with checkpoint turn; idle, no request |
+| `submit` | Idle, fresh nonblank `text` | `accepted` with new interaction and `input_id`; running |
+| `steer` | Running at a tool gate, nonblank `text` | `accepted` with a distinct `input_id`; still running |
+| `interrupt` | Running at a request or tool gate | `requested`; stopping, not yet stopped |
 
-- `calls` lists outcomes in batch order. An owner's `ref` identifies the session, the batch by its `run/event`
-  tape address, and the unique `call_id` **within that batch**. A repeated ID on another turn is a different
-  exchange. `not_started` has no attempt. `unknown` has an attempt but no conversation receipt, even after a
-  repair. Neither the project policy marker nor a context edit confirms a result.
-- `completed` and `failed` describe the outer tool outcome. `command_failures` lists exit codes **reported by
-  released mlld stderr diagnostics** on the governed path, before clipping. A completed script may have `[1]`
-  here. These are diagnostics, not authenticated process events: script stderr can imitate them, and caught
-  failures, older records and other runners may provide none. `null` means no evidence, not zero failures.
-- `exchange` returns the original requested `source`, recorded conversation `result`, and `delivery` when an
-  explicit shown record identifies that dispatch. The two handoff writers record prepared results, not proof
-  of provider receipt. Missing, pruned or uncheckable bodies are `null` (unavailable); withheld exchanges
-  return no bodies. Stored bodies are resolved by mlld. Spilled source uses the verified assistant request.
-- `context` returns only tool outputs in the last committed working checkpoint. These can be edited or removed;
-  they are never used as evidence of execution or delivery. Unsaved edits and pending repairs are not included.
-- `usage` returns per-request tokens and cost, once per assistant turn. Omit `turn` for all turns.
-- A `progress` grant must name an `attempts` allowlist. Only `calls` is permitted, with just `attempt` and
-  `status` for visible attempts. No withheld entries, provider IDs, global counts, positions or tape cursors.
+A fresh session starts idle. Rejections leave the state unchanged and return `rejected` with `wrong_owner`,
+`wrong_interaction`, `stale_command`, `closed`, `unknown_command`, `not_opening`, `not_idle`, `not_running`,
+`not_steerable` or `empty_input`. The host supplies the accepted submission to its normal transcript writer.
+Only then pass `{state, receive, report}` to the private drive. The callbacks exchange commands and receipts,
+not editor events. Do not also run a chat prompt loop or a series of canned follow-ups inside that drive.
 
-A missing or mismatched grant returns `denied`. An unknown exchange or unreadable tape returns `unavailable`.
-Conflicting bindings stop the read. Treat host errors as unavailable; never forward raw errors or storage records.
+`receive` drains a finite list before each request and at batch slot zero and after each acknowledged result.
+The gate names the target, proposed or opened turn, point (`request` or `batch`), completed slot and last command
+ID. `report` receives each decision in order. This is cooperative: a running script can finish before the next
+gate. Steering skips remaining slots, pairs their outcomes, then appends the new messages in order. It does not
+reset the turn budget. An interrupt stops further dispatch; a pending batch must still commit its skipped slots.
+
+On return `outcome` names the instance, session, interaction, submission input ID and last turn. `status` is
+`completed` (`done`), `stopped` (`interrupted`, `stopped_max_turns`, `stopped_max_cost` or a usage limit), or
+`failed` with the loop's failure reason (for example `failed`, `empty`, `refused` or `stream_interrupted`).
+Only `stopped` with `interrupted` confirms the requested stop; it says nothing about external effects. The returned
+owner is idle. Close it with `@closeOwner` and release the lock, or wait for a fresh submit. A lost acknowledgement
+or dead owner may leave **no** final outcome. Verify and repair on resume, never repeat an uncertain operation
+or automatically continue. [Input delivery](#input-delivery) requires separate evidence across restarts.
 
 ### Activity within a tool call
 

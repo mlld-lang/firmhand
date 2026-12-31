@@ -1,0 +1,229 @@
+"""Bounded application commands on the same private project owners as the handoff tests."""
+import json
+import subprocess
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+import fakes
+from firmhand.host import driver
+
+from . import test_handoff as hosts
+from .handoff_project import checkpoint, writer_command
+from .support import history_events
+
+handoff = hosts.handoff
+host_env = hosts.host_env
+project = hosts.project
+fray = hosts.fray
+
+
+@pytest.fixture(params=["terminal", "fray"])
+def commands(request, project, handoff, host_env, tmp_path, monkeypatch):
+    root = driver.AGENT_DIR
+    log = tmp_path / "commands.jsonl"
+    module = "command-owner.mld"
+    fixture = Path(__file__).with_name(module).read_text().replace("LOG_PATH", json.dumps(str(log)))
+    start = 'import { @enter, @transport, @leave } from "./command-owner.mld"\n'
+    # Both submit gates run under the writer lock, after account and project verification.
+    if request.param == "fray":
+        entry = root / "workspace.mld"
+        source = entry.read_text().replace("const @start = @openSession", '''
+const @accepted = @enter(@data.id, @data.meta.session_id, @data.restored.turn ?? 0,
+                         @data.args.session, @initial.questions[0])
+const @control = @transport(@accepted)
+const @start = @openSession''')
+        source = source.replace("@harness, null)", "@harness, null, @control)")
+        source = source.replace("=> { ...@result, session:", "@leave(@result)\n=> { ...@result, session:")
+    else:
+        class Owner(driver.Driver):
+            def submit(self, messages, **kwargs):
+                if not hasattr(self, "entry"):
+                    session = self.host.h.name
+                    self.entry = self.history.pure(
+                        module, "enter", session=session, turn=self.host.meta["turn"],
+                        cache=self.host.meta["session_id"], requested=session if self.followup else None,
+                        text=messages[0].text,
+                    )
+                return super().submit(messages, **kwargs)
+
+            def settings_inputs(self):
+                return dict(super().settings_inputs(), accepted=self.entry)
+
+        monkeypatch.setattr(driver, "Driver", Owner)
+        entry = root / "hosted-agent.mld"
+        source = entry.read_text().replace("@drive(@input.sdk, null, @services)",
+                                           "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted))")
+        source = source.replace("const @discard =", "@leave(@result)\nconst @discard =")
+    entry.write_text(start + source)
+
+    def run(script, *, session=None, task="Begin.", status="completed", code=0):
+        log.unlink(missing_ok=True)
+        (root / module).write_text(fixture.replace("SCRIPT", json.dumps(script)))
+        _, sessions = handoff
+        if request.param == "fray":
+            command = writer_command("fray", sessions, task)
+            if session:
+                command.extend(["--resume", session.name])
+            result = subprocess.run(command, env=host_env, capture_output=True, text=True, timeout=45)
+            assert result.returncode == 0, result.stderr
+            assert (json.loads(result.stdout)["status"] == "done") == (code == 0)
+        else:
+            args = ["-p", task] + (["--resume", session.name] if session else [])
+            assert driver.main(args) == code
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        submitted = next(row for row in records if row.get("op") == "submit")
+        final = records[-1]
+        assert submitted["status"] == "accepted" and submitted["input_id"] == final["submission"]
+        for key in ("session", "instance", "interaction"):
+            assert final[key] and submitted[key] == final[key]
+            if key != "session":
+                assert final[key] not in str(handoff[0].requests)
+        directory = sessions / final["session"]
+        assert directory.is_dir() and (not session or directory == session)
+        assert final["status"] == status
+        return directory, records
+
+    run.host = request.param
+    return run
+
+
+def test_steer_between_slots(commands, handoff, agent_mlld):
+    server, _ = handoff
+    first = fakes.call("mlld", 1, source='append "first" to "effects"')
+    skip = fakes.call("mlld", 2, source='append "wrong" to "effects"')
+    second = fakes.call("mlld", 1, source='append "second" to "effects"')
+    server.script = [[first, skip], [second], [fakes.say("Finished.")]]
+    script = {
+        "request:1:0": [dict(op="steer", text="Not yet.")],
+        "batch:1:1": [dict(op="steer", text=""), dict(op="steer", interaction="old", text="Wrong."),
+                      dict(op="steer", text="Redirect."), dict(op="steer", text="Redirect.")],
+    }
+    session, records = commands(script)
+    submit, early, bad, stale, one, two, outcome = records
+    assert early["reason"] == "not_steerable" and "Not yet." not in str(server.requests)
+    assert bad["reason"] == "empty_input" and stale["reason"] == "wrong_interaction"
+    assert one["status"] == two["status"] == "accepted" and one["input_id"] != two["input_id"]
+    assert submit["interaction"] == one["interaction"] == two["interaction"]
+    assert outcome["reason"] == "done" and outcome["turn"] == 3
+    assert Path("effects").read_text() == "first\nsecond\n"
+    initial, redirected, final = server.requests
+    assert "Redirect." not in str(initial) and "Wrong." not in str(server.requests)
+    assert "Not started: the user redirected" in str(redirected["input"])
+    assert str(redirected["input"]).count("Redirect.") == str(final["input"]).count("Redirect.") == 2
+    assert hosts.attempt_trace(session, history_events(session)) == (2, 2)
+    assert checkpoint(agent_mlld, session)["turn"] == 3
+
+
+@pytest.mark.parametrize("gate,requests,started", [("request:1:0", 0, 0), ("batch:1:0", 1, 0), ("batch:1:1", 1, 1)])
+def test_interrupt_boundaries(commands, handoff, agent_mlld, gate, requests, started):
+    server, _ = handoff
+    calls = [fakes.call("mlld", i, source='append "once" to "effect"') for i in (1, 2)]
+    server.script = [calls, [fakes.say("Unexpected.")]]
+    script = {gate: [dict(op="interrupt"), dict(op="steer", text="Too late.")]}
+    session, records = commands(script, status="stopped", code=130)
+    assert fakes.meta(session)["status"] == "interrupted"
+    assert fakes.meta(session)["tool_calls"] == started
+    submit, interrupt, late, final = records
+    assert interrupt["status"] == "requested" and late["reason"] == "not_running"
+    assert submit["interaction"] == interrupt["interaction"] == final["interaction"]
+    assert final["reason"] == "interrupted" and final["turn"] == requests
+    assert len(server.requests) == requests
+    if started:
+        assert Path("effect").read_text() == "once\n"
+    else:
+        assert not Path("effect").exists()
+    events = history_events(session)
+    assert hosts.attempt_trace(session, events) == (started, started)
+    assert "Too late." not in str(events)
+    if requests:
+        saved = checkpoint(agent_mlld, session)
+        assert saved["turn"] == 1 and not saved.get("recovery")
+        assert str(saved["items"]).count("Not started: the user interrupted") == 2 - started
+
+
+def test_failure_stops_before_another_request(commands, handoff, monkeypatch):
+    server, _ = handoff
+
+    def reject(handler, events):
+        fakes.send_json(handler, 400, {"error": {"message": "invalid"}})
+
+    monkeypatch.setattr(fakes, "send_sse", reject)
+    _, records = commands({}, status="failed", code=1)
+    assert len(server.requests) == 1
+    assert records[-1]["turn"] == 0 and records[-1]["reason"] == "failed"
+
+
+def test_steer_does_not_reset_budget(commands, handoff, monkeypatch):
+    monkeypatch.setitem(driver.agent.DEFAULT_CONFIG, "max_turns", 1)
+    server, sessions = handoff
+    config = sessions.parent / "config.json"
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), max_turns=1)))
+    server.script = [[fakes.call("mlld", 1, source="show 1")], [fakes.say("Not authorized.")]]
+    _, records = commands({"batch:1:1": [dict(op="steer", text="More.")]}, status="stopped", code=1)
+    assert len(server.requests) == 1 and records[1]["status"] == "accepted"
+    assert records[-1]["turn"] == 1 and records[-1]["reason"] == "stopped_max_turns"
+
+
+def test_resume_after_lost_reply(commands, project, handoff, host_env, tmp_path, agent_mlld):
+    server, sessions = handoff
+    writer = "fray" if commands.host == "terminal" else "terminal"
+    Path("ledger.txt").write_text("initial\n")
+    Path("private").write_text("hidden fixture")
+    Path("reply").write_text("lost reply")
+    server.script = [hosts.PROJECT_BATCH, [fakes.say("Recovered.")], [fakes.say("Next.")]]
+    session = hosts.stop_project_writer(project, handoff, host_env, writer, commands.host, tmp_path)
+    config = sessions.parent / "config.json"
+    current = config.read_bytes()
+    config.write_text(json.dumps(dict(json.loads(current), api_base=server.url + "/other")))
+    project(commands.host, "Do not send.", session, reject="--allow-account-change")
+    assert len(server.requests) == 1 and not (tmp_path / "commands.jsonl").exists()
+    config.write_bytes(current)
+    assert checkpoint(agent_mlld, session)["recovery"]["turn"] == 1
+
+    _, (opened, accepted, final) = commands({}, session=session, task="Fresh input.")
+    assert opened["status"] == "resumed" and opened["turn"] == 1
+    assert opened["instance"] == accepted["instance"] and final["turn"] == 2
+    assert final["reason"] == "done"
+    first, resumed = server.requests
+    assert first["prompt_cache_key"] == resumed["prompt_cache_key"]
+    assert resumed["input"][-1] == hosts.message("Fresh input.")
+    assert "Outcome unknown" in str(resumed["input"]) and "Not started:" in str(resumed["input"])
+    assert "hidden fixture" not in str(resumed) and "lost reply" not in str(resumed)
+
+    stale = dict(op="interrupt", instance=opened["instance"])
+    _, (again, submit, rejected, end) = commands({"request:3:0": [stale]}, session=session, task="Another.")
+    assert again["instance"] != opened["instance"] and submit["interaction"] != accepted["interaction"]
+    assert rejected["reason"] == "wrong_owner" and end["turn"] == 3
+    assert len(server.requests) == 3 and server.requests[-1]["input"][-1] == hosts.message("Another.")
+    assert Path("ledger.txt").read_text() == "initial\nentry\n" and not Path("third.txt").exists()
+    assert hosts.attempt_trace(session, history_events(session)) == (2, 1)
+
+
+def test_resume_is_idle_and_close_invalidates_commands(launch, agent_mlld):
+    server, _ = launch
+    with driver.pinned_project(driver.AGENT_DIR), closing(driver.History(agent_mlld, driver.AGENT_DIR)) as history:
+        def call(name, **args):
+            return history.pure("app/interaction.mld", name, **args)
+
+        def issue(state, op, **fields):
+            cmd = dict(instance=state["instance"], session=state["session"], id=state["last"] + 1, op=op)
+            return call("command", state=state, cmd={**cmd, **fields})
+
+        fresh = call("owner", session="original", cache="cache", turn=4, resuming=True)
+        assert issue(fresh, "submit", text="Wrong.")["receipt"]["reason"] == "not_idle"
+        assert issue(fresh, "resume", session="decoy")["receipt"]["reason"] == "wrong_owner"
+        opened = issue(fresh, "resume")
+        idle = opened["state"]
+        assert idle["phase"] == "idle" and opened["receipt"]["turn"] == 4
+        assert issue(idle, "resume")["receipt"]["reason"] == "not_opening"
+        assert issue(idle, "interrupt")["receipt"]["reason"] == "not_running"
+        assert issue(idle, "submit", text="   ")["receipt"]["reason"] == "empty_input"
+        assert issue(idle, "submit", id=1, text="Duplicate.")["receipt"]["reason"] == "stale_command"
+        closed = call("closeOwner", state=idle)
+        assert issue(closed, "submit", text="Stale.")["receipt"]["reason"] == "closed"
+        switched = call("owner", session="other", cache="new", turn=0, resuming=False)
+        late = issue(switched, "submit", instance=closed["instance"], text="Late.")
+        assert late["state"] == switched and late["receipt"]["reason"] == "wrong_owner"
+    assert not server.requests

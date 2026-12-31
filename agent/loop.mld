@@ -1,3 +1,4 @@
+import { @poll, @finishInteraction } from "./app/interaction.mld"
 import { @warming, @settled } from "./warm.mld"
 import { @turnLimit, @price } from "./usage.mld"
 import { @privateInput } from "./side.mld"
@@ -233,13 +234,16 @@ exe @openBatch(start, cfg, prior, response, durable, services) = [
   => @ack
 ]
 
-exe @hostCommit(batch, cfg, services) = [
+exe @hostCommit(batch, cfg, services, owner) = [
   let @turn = @batch.turn
   >> Read edit flags only after every tool result is durable. The host retains the rollback buffer.
   let @facts = @services.turn_facts(@turn)
   if @facts.status.turn != @turn => bail "Unexpected checkpoint facts"
-  let @checkpointPlan = @commitPlan(@batch, @cfg.model, null, @facts.state, @facts.notices, @facts.status,
-                                    @cfg.chat, @facts.interrupted, null)
+  let @stopping = @owner.phase == "stopping" || @facts.interrupted
+  let @plan = @commitPlan(@batch, @cfg.model, null, @facts.state, @facts.notices, @facts.status,
+                          @cfg.chat, @stopping, null)
+  let @redirect = !@stopping && @owner.steering.length
+  let @checkpointPlan = @redirect ? { ...@plan, steer: true, steering: @owner.steering } : @plan
   let @saved = @services.commit(@checkpointPlan)
   let @route = @checkpointPlan.route
   let @receipt = @checkpointPlan.update ? @saved : null
@@ -269,17 +273,19 @@ exe @directCommit(start, prior, batch, response, tools, durable) = [
   let @accepted = @final ? [...@answers, @batch.entry.text] : @answers
   let @empty = @batch.disposition == "empty"
   let @more = @batch.more && (@durable || @empty)
-  let @route = @turnRoute(@more, @final, @empty, false)
+  let @stopping = @tools.owner.phase == "stopping"
+  let @route = @turnRoute(@more, @final, @empty, @stopping)
   let @next = @route == "prompt" ? @start.questions[@accepted.length] : null
   let @items = @response.items
-  let @updated = @durable ? @batchMeta(@prior, @batch) : null
+  let @updated = @durable ? @batchMeta(@prior, @batch, @tools.attempted) : null
   let @results = @tools.items
-  let @follow = @next != null ? [@next] : []
+  let @follow = @next != null ? [@next] : (@stopping ? [] : (@tools.owner.steering ?? []))
   let @protected = @tools.withheld ?? @prior.withheld
   let @history = match [
-    @durable => @endBatch(@start, @batch, @items, @results, @updated, @prior, @protected, @next)
+    @durable => @endBatch(@start, @batch, @items, @results, @updated, @prior, @protected, @follow)
     * => { items: @advance(@items, @batch.reply.output ?? [], @results, { append: [] }, @follow) }
   ]
+  if @stopping [ => { turn: @history.meta.turn, stop: { status: "interrupted" } } ]
   if @route == "continue" || @next != null [
     let @working = { ...@history, withheld: @protected, answers: @accepted }
     => { turn: @history.meta.turn ?? @batch.turn, state: @working, newPrompt: @final, route: "continue" }
@@ -305,57 +311,70 @@ exe @directCommit(start, prior, batch, response, tools, durable) = [
 exe @commitBatch(start, cfg, prior, batch, response, results, durable, services) = [
   let @saved = match [
     @start.standalone => @directCommit(@start, @prior, @batch, @response, @results, @durable)
-    * => @hostCommit(@batch, @cfg, @services)
+    * => @hostCommit(@batch, @cfg, @services, @results.owner)
   ]
   if @saved.turn != @batch.turn => bail "Unexpected checkpoint acknowledgement"
   if @saved.receipt != null && @saved.route != "stop" [ => @followUp(@saved, @response, @results) ]
   => @saved
 ]
 
-exe @turns(start, cfg, harness, services) = [
+exe @turns(start, cfg, harness, services, control) = [
   let @result = loop(endless) [
     >> Turn and usage are session-wide. The turn limit and login retry belong to one user prompt.
     let @prior = @input ?? @start.checkpoint ?? @start.previous
     let @spent = @prior.turns ?? 0
     let @balance = @prior.balance ?? @start.balance
     let @limit = @turnLimit(@cfg, @spent, @balance.cost_usd)
-    if @limit => done { status: @limit }
+    let @owner = @control ? (@prior.owner ?? @control.state) : null
+    let @last = @prior.turn ?? 0
+    if @limit => done @finishInteraction(@owner, @last, { status: @limit })
+    let @live = @poll(@control, @owner, "request", @last + 1)
+    if @live.phase == "stopping" => done @finishInteraction(@live, @last, { status: "interrupted" })
     let @response = @request(@start, @cfg, @harness, @services, @prior, @balance)
-    if @response.stop => done @response.stop
-    if @response.retry => continue @response.retry
+    if @response.stop => done @finishInteraction(@live, @last, @response.stop)
+    if @response.retry => continue { ...@response.retry, owner: @live }
     let @batch = @response.batch
     let @turn = @batch.turn
     let @empty = @batch.disposition == "empty"
     let @opened = @openBatch(@start, @cfg, @prior, @response, @harness != null, @services)
-    if @opened.stop => done @opened.stop
+    if @opened.stop => done @finishInteraction(@live, @turn, @opened.stop)
     let @direct = @harness == null ? null : {
       harness: @harness, project: @start.projectPolicy, save: @start.save,
       withheld: @prior.withheld, limit: @start.options.tool_output_max_chars
     }
-    let @results = @dispatch(@turn, @response.calls, @cfg, @services, @direct, @response.cache)
+    let @results = @dispatch(@turn, @response.calls, @cfg, @services, @direct, @response.cache, @control, @live)
     let @paid = @settled(@batch, @results.cache)
     let @saved = @commitBatch(@start, @cfg, @prior, @paid, @response, @results, @harness != null, @services)
-    if @saved.stop => done @saved.stop
-    let @route = @saved.route
-    if @route == "stop" && @empty => done { status: "empty" }
-    if @route == "stop" => done { status: "done", answer: @paid.entry.text }
+    let @active = @results.owner
+    if @active.phase == "stopping" => done @finishInteraction(@active, @turn, { status: "interrupted" })
+    if @saved.stop => done @finishInteraction(@active, @turn, @saved.stop)
+    if @saved.route == "stop" && @empty => done @finishInteraction(@active, @turn, { status: "empty" })
+    if @saved.route == "stop" [
+      let @answer = { status: "done", answer: @paid.entry.text }
+      done @finishInteraction(@active, @turn, @answer)
+    ]
     let @pause = @empty && !@saved.newPrompt
     let @delay = @pause ? @waitForRetry(0.2, @services) : true
-    if !@delay => done { status: "empty", usage: @paid.usage, balance: @paid.balance }
+    if !@delay [
+      let @stop = { status: "empty", usage: @paid.usage, balance: @paid.balance }
+      done @finishInteraction(@active, @turn, @stop)
+    ]
     >> A committed response consumes a turn and clears request retries. Only a new prompt resets the limit.
     let @next = @saved.cost != null ? { ...@paid.balance, cost_usd: @saved.cost } : @paid.balance
-    let @refreshed = !@saved.newPrompt && @prior.refreshed
+    let @reset = !@control && @saved.newPrompt
+    let @refreshed = !@reset && @prior.refreshed
     continue {
-      ...@saved.state, turn: @turn, totals: @paid.usage.totals, balance: @next,
+      ...@saved.state, owner: @active ? { ...@active, steering: [] } : null,
+      turn: @turn, totals: @paid.usage.totals, balance: @next,
       keepalive_off: @prior.keepalive_off || @results.cache.off,
       no_options: @prior.no_options, blanks: @saved.newPrompt ? 0 : @response.blanks,
-      turns: @saved.newPrompt ? 0 : @spent + 1, refreshed: @refreshed
+      turns: @reset ? 0 : @spent + 1, refreshed: @refreshed
     }
   ]
   => @result
 ]
 
-exe @drive(start, harness, services) = [
+exe @drive(start, harness, services, control = null) = [
   let @cfg = match [
     @start.connection != null => @start.connection
     * => [
@@ -364,7 +383,14 @@ exe @drive(start, harness, services) = [
       => { ...@configured, timeout: @timeout }
     ]
   ]
-  => @turns(@start, @cfg, @harness, @services)
+  if @control [
+    let @accepted = @control.state
+    let @same = @accepted.cache == @cfg.session && @accepted.turn == (@start.previous.turn ?? 0)
+    if !@same || @accepted.phase != "running" || @cfg.chat || @start.series [
+      bail "Expected one accepted interaction at the current checkpoint"
+    ]
+  ]
+  => @turns(@start, @cfg, @harness, @services, @control)
 ]
 
 export { @drive }

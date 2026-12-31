@@ -1,0 +1,37 @@
+>> A private transport for the two disposable launchers. Neither owner gets commands from a tool or provider.
+import { @owner, @command, @closeOwner } from "./app/interaction.mld"
+
+exe @enter(session, cache, turn, requested, text) = [
+  let @fresh = @owner(@session, @cache, @turn, @requested != null)
+  let @resume = { instance: @fresh.instance, session: @requested, op: "resume", id: 1 }
+  let @opened = @requested == null ? { state: @fresh } : @command(@fresh, @resume)
+  if @opened.state.phase != "idle" [ bail "Expected verified owner" ]
+  let @send = { instance: @fresh.instance, session: @session, op: "submit", id: @opened.state.last + 1, text: @text }
+  let @accepted = @command(@opened.state, @send)
+  if @accepted.receipt.status != "accepted" [ bail "Expected accepted submission" ]
+  => { ...@accepted, resume: @opened.receipt }
+]
+
+exe @report(receipt) = [
+  let @json = @receipt | @pretty
+  let @line = @json.replaceAll(/\n/g, "")
+  append @line to LOG_PATH
+  => true
+]
+exe @receive(gate) = [
+  let @key = `${@gate.point}:${@gate.turn}:${@gate.slot ?? 0}`
+  let @schedule = SCRIPT
+  let @commands = @schedule[@key] ?? []
+  => for @cmd in @commands => { ...@gate, id: @gate.last + @mx.for.index + 1, ...@cmd }
+]
+exe @transport(entry) = [
+  if @entry.resume [ @report(@entry.resume) ]
+  @report(@entry.receipt)
+  => { state: @entry.state, receive: @receive, report: @report }
+]
+exe @leave(result) = [
+  let @closed = @closeOwner(@result.owner)
+  @report(@result.outcome)
+  => @closed
+]
+export { @enter, @transport, @leave }

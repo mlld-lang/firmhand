@@ -1,0 +1,91 @@
+>> Only the lock holder constructs this state, after checking the exact session, account and workspace.
+>> A new instance never inherits commands from an earlier owner, even at the same checkpoint.
+exe @owner(session, cache, turn, resuming) = [
+  let @phase = @resuming ? "opening" : "idle"
+  => { session: @session, cache: @cache, instance: @uuid(), turn: @turn, last: 0, phase: @phase }
+]
+
+exe @target(state) = [
+  => { instance: @state.instance, session: @state.session, interaction: @state.interaction }
+]
+
+exe @reject(state, cmd, point) = match [
+  @state.phase == "closed" => "closed"
+  @cmd.instance != @state.instance || @cmd.session != @state.session => "wrong_owner"
+  @cmd.interaction != @state.interaction => "wrong_interaction"
+  !@cmd.id.isNumber() || @cmd.id % 1 != 0 || @cmd.id <= @state.last => "stale_command"
+  !["resume", "submit", "interrupt", "steer"].includes(@cmd.op) => "unknown_command"
+  @cmd.op == "resume" && @state.phase != "opening" => "not_opening"
+  @cmd.op == "submit" && @state.phase != "idle" => "not_idle"
+  ["interrupt", "steer"].includes(@cmd.op) && @state.phase != "running" => "not_running"
+  @cmd.op == "steer" && @point != "batch" => "not_steerable"
+  ["submit", "steer"].includes(@cmd.op) && (!@cmd.text.isString() || !@cmd.text.trim()) => "empty_input"
+  * => null
+]
+
+>> The owner serializes transitions. A rejected command cannot consume a slot or change the next request.
+exe @command(state, cmd, point = null) = [
+  let @reason = @reject(@state, @cmd, @point)
+  let @ids = @target(@state)
+  let @base = { ...@ids, id: @cmd.id, op: @cmd.op }
+  if @reason [ => { state: @state, receipt: { ...@base, status: "rejected", reason: @reason } } ]
+  let @updated = { ...@state, last: @cmd.id }
+  if @cmd.op == "resume" [
+    => { state: { ...@updated, phase: "idle" }, receipt: { ...@base, status: "resumed", turn: @state.turn } }
+  ]
+  if @cmd.op == "interrupt" [
+    => { state: { ...@updated, phase: "stopping" }, receipt: { ...@base, status: "requested" } }
+  ]
+  let @id = @uuid()
+  let @next = match [
+    @cmd.op == "submit" => { ...@updated, interaction: @uuid(), phase: "running", submission: @id, steering: [] }
+    * => { ...@updated, steering: [...@state.steering, @cmd.text] }
+  ]
+  let @accepted = { ...@base, interaction: @next.interaction, status: "accepted", input_id: @id }
+  => { state: @next, receipt: @accepted }
+]
+
+>> Poll only the trusted owner's transport. Never send it prompts, tool arguments or provider material.
+exe @poll(control, state, point, turn, slot = null) = [
+  if !@control || @state.phase == "stopping" [ => @state ]
+  let @ids = @target(@state)
+  let @gate = { ...@ids, point: @point, turn: @turn, slot: @slot, last: @state.last }
+  let @commands = @control.receive(@gate)
+  if !@commands.isArray() [ bail "Expected owner commands" ]
+  if !@commands.length [ => @state ]
+  let @result = loop(endless) [
+    let @prior = @input ?? { state: @state, index: 0 }
+    if @prior.index == @commands.length => done @prior.state
+    let @step = @command(@prior.state, @commands[@prior.index], @point)
+    @control.report(@step.receipt)
+    continue { state: @step.state, index: @prior.index + 1 }
+  ]
+  => @result
+]
+
+>> A lost commit acknowledgement must never reach this transition. This stops dispatch, not external effects.
+exe @finishInteraction(state, turn, result) = [
+  if !@state [ => @result ]
+  let @reason = match [
+    @state.phase == "stopping" => "interrupted"
+    @result.status == "interrupted" => "stream_interrupted"
+    * => @result.status
+  ]
+  let @status = match [
+    @reason == "done" => "completed"
+    @reason == "interrupted" || @reason.startsWith("stopped_") => "stopped"
+    * => "failed"
+  ]
+  let @ids = @target(@state)
+  let @outcome = { ...@ids, submission: @state.submission, turn: @turn, status: @status, reason: @reason }
+  let @idle = { instance: @state.instance, session: @state.session, cache: @state.cache,
+                turn: @turn, last: @state.last, phase: "idle" }
+  => { ...@result, owner: @idle, outcome: @outcome }
+]
+
+exe @closeOwner(state) = [
+  if ["running", "stopping"].includes(@state.phase) [ bail "Interaction still active" ]
+  => { ...@state, phase: "closed" }
+]
+
+export { @owner, @command, @poll, @finishInteraction, @closeOwner }
