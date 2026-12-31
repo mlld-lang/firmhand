@@ -21,7 +21,7 @@ fray = clients.fray
 
 
 @pytest.fixture
-def observer(commands, handoff, agent_mlld, tmp_path):
+def observer(commands, tmp_path):
     root = driver.AGENT_DIR
     trace = tmp_path / "callback.jsonl"
     passive = Path(__file__).with_name("passive.mld").read_text()
@@ -29,11 +29,6 @@ def observer(commands, handoff, agent_mlld, tmp_path):
     passive = passive.replace("CURSOR_ROOT", str(tmp_path))
     (root / "passive.mld").write_text(passive.replace("TRACE_PATH", json.dumps(str(trace))))
     (root / "limited.mld").write_text(passive.replace("TRACE_PATH", json.dumps(str(limited))))
-    script = (f'import {{ @notify }} from {json.dumps(str(root / "passive.mld"))}\n'
-              '=> @notify(@input.sdk.session, @input.sdk.instance)')
-    watch = Path(__file__).with_name("watch.mld").read_text().replace("READER_SCRIPT", json.dumps(script))
-    watch = watch.replace("OWNER_BIN", json.dumps(agent_mlld)).replace("SESSIONS", str(handoff[1]))
-    (root / "watch.mld").write_text(watch)
 
     def read(narrow=False):
         path = limited if narrow else trace

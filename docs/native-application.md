@@ -39,10 +39,61 @@ and effects exchanged, not by copying the current Python driver methods:
 - **Client interaction.** Exchange commands, permitted events, questions and answers. Keep editor state, rendering
   and device I/O local. Only the storage owner can acknowledge a durable write; a UI event is not a receipt.
 
-The [second-host experiment](https://github.com/mlld-lang/firmhand/issues/108#issuecomment-8260830784) moved
-project tape operations and policy checks from commands inside the agent to a shell host. With the workspace box
-on and Python absent from the launcher's search path, the private owners passed the handoff and lost-reply cases.
-The test harness and opposite terminal still used Python. This establishes feasibility, not a shipped protocol.
+#### Executable contract (private)
+
+The [second-host experiment](https://github.com/mlld-lang/firmhand/issues/108#issuecomment-8260830784) is now a
+[boxed launcher](../tests/agent/project.sh) with a [test adapter](../tests/agent/project-host.mjs). The adapter
+uses the mlld CLI for fixed policy operations. Another host can supply those facts and effects itself, including
+capabilities missing from mlld. Neither Node nor a shell is a new product requirement. These names describe the
+proof, not a frozen API.
+
+**Required for a live submission:** an authorized destination and private transport, canonical workspace and
+invocation grants, exclusive conversation storage with verified replay and durable acknowledgments, a bounded
+model-authored child, cancellation and a way to return the permitted result. For a project, also require policy
+session verification, check, outcome recording and a child bound to that session. Never fall back to an
+unbound child. Images, question responders, steering, live progress and observers are separate grants. An
+unavailable responder cannot approve an action. An offline reader needs only authorized storage and a view;
+it cannot start a provider, dispatch a child, repair history or notify an observer.
+
+**Scope and lifetime:** the host acquires the writer before replay and retains it through publication or abort.
+[Planning](../agent/session-plan.mld) verifies the exact conversation, account and checkpoint. The private
+[project request](../tests/agent/project-request.mld) compares the owner's grant to the recorded binding before
+project I/O. The host pins that binding to one live request. Each callback needs the expected module, operation,
+request ID and a fresh call ID; the reply echoes both IDs with untrusted data. Neither the model's arguments nor
+restored configuration can select a tape, operation or credential. Only the parent gets the callbacks. Closing
+or losing the request ends the grant; resume establishes a new one.
+
+[Project callbacks](../agent/project-owner.mld) take the pinned binding. The application orders them as follows:
+
+1. Before opening the conversation for submission, `initialize` a new policy session (matching open and close
+   run IDs), or `verify` existing history and ancestry. Never initialize over missing resume evidence.
+2. After the writer acknowledges `firmhand.attempt`, `check` receives the saved arguments and a fresh project
+   tool-use ID, **not** the provider call ID. The verdict identifies that ID and the verified run counts. Only
+   `allow` permits one child. The project tape is closed while the child runs.
+3. `record` requires that allowance, the same ID and checked runs, and one of `ok`, `error`, `timeout` or
+   `withheld`. Verify the earlier runs are intact before writing. A project acknowledgment confirms a policy
+   marker, not a conversation result. Denied and unanswered calls never enter this phase.
+4. The writer acknowledges the result with `firmhand.receipt` matching the attempt UUID, cache session, turn,
+   slot and provider call ID. Only then can dispatch advance. `witness` supplies verified project history for
+   the tool-turn checkpoint. Input delivery has its own `firmhand.input` acknowledgment, not a tool receipt.
+
+Reject wrong grants, unexpected phases, reused IDs and malformed or missing receipts. On cancellation stop new
+work, cancel the active operation and retain ownership until it stops. A killed owner cannot attest completion.
+Recovery in mlld preserves committed results, marks outstanding attempts unknown and leaves unattempted slots
+not started. Neither a policy marker nor a visible event authorizes replay. Compare event references only within
+the same session, and only after projecting for the recipient.
+
+Run the proof with the pinned interpreter, Node and local fake endpoints:
+
+```sh
+uv run pytest -q --real-mlld tests/agent/test_project_handoff.py tests/agent/test_handoff.py \
+  tests/agent/test_interaction.py tests/agent/test_consumers.py
+```
+
+The independent launcher uses an allowlisted `PATH` without Python or Firmhand. Python drives the tests, fake
+server and opposite terminal. The handoff and consumer tests keep the workspace box on; a separate fixed
+`false` command diagnostic runs without a nested box on macOS. The [shared writer](../agent/session-host.sh)
+handles conversation I/O, not policy decisions. The shipped [launcher](../agent/direct.sh) still refuses projects.
 
 ## Instance and session lifetime
 
@@ -60,9 +111,9 @@ a host can run several independent sessions concurrently. Only one writer may ad
 
 ### Completed project handoff (private fixtures)
 
-The [two-owner tests](../tests/agent/test_project_handoff.py) use the terminal and a disposable copy of the
-standalone launcher. Neither enables projects in the shipped standalone launcher. Both owners acquire the
-conversation lock before replay, hold it through child execution and publication, and release it on exit.
+The [two-owner tests](../tests/agent/test_project_handoff.py) use the terminal and the independent launcher.
+Both owners lock the conversation before replay, hold the lock through child execution and publication,
+and release it on exit.
 The next owner supplies its own connection, callbacks, authorized policy root and invocation directory.
 It verifies the requested conversation and account before any repair, submission or provider call. A changed
 account still requires explicit transfer; transfer does not authorize another workspace or policy session.

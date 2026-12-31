@@ -161,12 +161,11 @@ def host_env(tmp_path, agent_mlld):
 
 @pytest.fixture
 def fray(host_env, handoff, tmp_path):
-    """Minimal Fray-side consumer: only the standalone launcher runs the agent."""
-    launcher = driver.AGENT_DIR / "direct.sh"
+    """Minimal Fray-side consumer: only the non-Python launcher runs the agent."""
     config = tmp_path / ".firmhand/config.json"
 
     def submit(task, resume=None, *, reject=None):
-        command = ["/bin/sh", launcher, "--config", config, "--task", task]
+        command = ["/bin/sh", handoff_project.launcher(), "--config", config, "--task", task]
         if resume:
             command.extend(["--resume", resume])
         result = subprocess.run(command, env=host_env, capture_output=True, text=True, timeout=45)
@@ -444,14 +443,13 @@ def governed(request, handoff, fray, monkeypatch, host_env):
         monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
     else:
         bind_fray_project(Path.cwd())
-        host_env["MLLD_BOX"] = "off"
+        host_env["MLLD_BOX"] = "on"
 
     def run(*scripts, fail=False, view="redacted", timeout=20):
         if request.param == "terminal":
             monkeypatch.setattr(workspace.GovernedProject, "view", view)
         else:
-            entry = driver.AGENT_DIR / "workspace.mld"
-            entry.write_text(entry.read_text().replace("projectPolicy: {", f'projectPolicy: {{ view: "{view}",'))
+            host_env["TEST_VIEW"] = view
         server, sessions = handoff
         calls = [fakes.call("mlld", i, source=source, timeout_s=timeout) for i, source in enumerate(scripts, 1)]
         server.script = [calls, [fakes.say("Checked.")]]
@@ -596,10 +594,11 @@ def test_missing_project_record(governed, monkeypatch, fault):
 
             monkeypatch.setattr(GovernedProject, "record", stale)
     else:
-        owner = driver.AGENT_DIR / "project-owner.mld"
-        target = "!@saved.event" if fault == "record" else "checked: @runs(@key)"
-        change = "true" if fault == "record" else 'checked: ["missing:1"]'
+        owner = driver.AGENT_DIR / "project-host.mjs"
+        target = "requireGrant(saved.event," if fault == "record" else "state.checked = runs(state);"
+        change = "requireGrant(false," if fault == "record" else 'state.checked = ["missing:1"];'
         owner.write_text(owner.read_text().replace(target, change))
+
     governed('append "one" to "start"', 'append "two" to "next"', fail=True)
     assert Path("start").read_text() == "one\n" and not Path("next").exists()
 
@@ -695,7 +694,8 @@ show "after"''')
     compare_projection(handoff, prepared, "tool_result")
 
 
-def test_offline_command_diagnostics(governed, handoff, monkeypatch):
+def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env):
+    host_env["MLLD_BOX"] = "off"
     # Match the Fray fixture for the fixed `false` command; a nested workspace box cannot start it on macOS.
     overrides = driver.Connection.overrides
     monkeypatch.setattr(driver.Connection, "overrides", lambda *a: dict(overrides(*a), mlld_box="off"))

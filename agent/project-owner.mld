@@ -1,0 +1,16 @@
+>> Trusted parent only. The workspace child receives the runtime session key, not these modules.
+import { @initialize, @verify, @check, @record, @witness } from @firmhand/project
+import { @projectRecord, @verifyProject } from "./project-session.mld"
+
+const @binding = @input.sdk.binding
+const @prior = @input.sdk.restored.project
+exe @openProject() = [
+  if @prior [ => @verifyProject(@prior, @verify(@binding)) ]
+  let @receipt = @initialize(@binding)
+  if !@receipt.closed.tape || @receipt.closed.tape != @receipt.opened.tape [ bail "Cannot initialize project" ]
+  => @projectRecord(@binding, @receipt.opened)
+]
+exe @checkProject(packet) = @check(@binding, @packet)
+exe @recordProject(packet) = @record(@binding, @packet)
+exe @proof(evidence) = @verifyProject(@evidence, @witness(@binding))
+export { @openProject, @checkProject, @recordProject, @proof }

@@ -32,80 +32,70 @@ def commands(request, project, handoff, host_env, tmp_path, monkeypatch):
     (root / "command-entry.mld").write_text(idle + fixture.replace("SCRIPT", "{}"))
     start = 'import { @enter, @transport, @leave } from "./command-owner.mld"\n'
 
-    # Both submit gates run under the writer lock, after account and project verification.
-    def install(owner):
+    def install_terminal():
         imports = start
-        if owner == "fray":
-            entry = root / "workspace.mld"
-            source = entry.read_text().replace("const @start = @openSession", '''
-const @accepted = @enter(@data.id, @data.meta.session_id, @data.restored.turn ?? 0,
-                         @data.args.session, @initial.questions[0])
-const @control = @transport(@accepted, @save)
-const @start = @openSession''')
-            source = source.replace("@harness, null)", "@harness, null, @control)")
-            source = source.replace("=> { ...@result, session:", "@leave(@result, @save)\n=> { ...@result, session:")
-        else:
-            # Bind the private control's save capability only on this disposable host.
-            monkeypatch.setitem(driver.HOSTED.functions, "lifecycle", ["wire"])
+        # Bind the private control's save capability only on this disposable host.
+        monkeypatch.setitem(driver.HOSTED.functions, "lifecycle", ["wire"])
 
-            class Batch(driver.HostedBatch):
-                def __call__(self, name, arg):
-                    if name in ("lifecycle", "observe") and not self.closing and not self.awaiting:
-                        return self.service(name, arg)
-                    return super().__call__(name, arg)
+        class Batch(driver.HostedBatch):
+            def __call__(self, name, arg):
+                if name in ("lifecycle", "observe") and not self.closing and not self.awaiting:
+                    return self.service(name, arg)
+                return super().__call__(name, arg)
 
-            monkeypatch.setattr(driver, "HostedBatch", Batch)
-            imports += 'import { @lifecycle } from @firmhand/driver\n'
+        monkeypatch.setattr(driver, "HostedBatch", Batch)
+        imports += 'import { @lifecycle } from @firmhand/driver\n'
 
-            class Owner(driver.Driver):
-                def host_service(self, name, value, deadline):
-                    if name == "observe":
-                        return read_view(self.host.h, "notify", "@input.sdk.session, @input.sdk.query.instance",
-                                         dict(instance=value), source="passive.mld")
-                    if name == "lifecycle":
-                        records = json.loads(value)["records"]
-                        assert all(row["type"] == "firmhand.lifecycle" for row in records)
-                        self.history.record(records)
-                        return True
-                    return super().host_service(name, value, deadline)
+        class Owner(driver.Driver):
+            def host_service(self, name, value, deadline):
+                if name == "observe":
+                    return read_view(self.host.h, "notify", "@input.sdk.session, @input.sdk.query.instance",
+                                     dict(instance=value), source="passive.mld")
+                if name == "lifecycle":
+                    records = json.loads(value)["records"]
+                    assert all(row["type"] == "firmhand.lifecycle" for row in records)
+                    self.history.record(records)
+                    return True
+                return super().host_service(name, value, deadline)
 
-                def submit(self, messages, **kwargs):
-                    if not hasattr(self, "entry"):
-                        session = self.host.h.name
-                        self.entry = self.history.pure(
-                            "command-entry.mld", "enter", session=session, turn=self.host.meta["turn"],
-                            cache=self.host.meta["session_id"], requested=session if self.followup else None,
-                            text=messages[0].text.removesuffix("\n"),
-                        )
-                    return super().submit(messages, **kwargs)
+            def submit(self, messages, **kwargs):
+                if not hasattr(self, "entry"):
+                    session = self.host.h.name
+                    self.entry = self.history.pure(
+                        "command-entry.mld", "enter", session=session, turn=self.host.meta["turn"],
+                        cache=self.host.meta["session_id"], requested=session if self.followup else None,
+                        text=messages[0].text.removesuffix("\n"),
+                    )
+                return super().submit(messages, **kwargs)
 
-                def settings_inputs(self):
-                    entry = dict(self.entry, account=self.bound_tag, recovery=self.input_recovery)
-                    return dict(super().settings_inputs(), accepted=entry)
+            def settings_inputs(self):
+                entry = dict(self.entry, account=self.bound_tag, recovery=self.input_recovery)
+                return dict(super().settings_inputs(), accepted=entry)
 
-            monkeypatch.setattr(driver, "Driver", Owner)
-            entry = root / "hosted-agent.mld"
-            source = entry.read_text().replace(
-                "@drive(@input.sdk, null, @services)",
-                "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted, @lifecycle))",
-            )
-            source = source.replace("const @discard =", "@leave(@result, @lifecycle)\nconst @discard =")
+        monkeypatch.setattr(driver, "Driver", Owner)
+        entry = root / "hosted-agent.mld"
+        source = entry.read_text().replace(
+            "@drive(@input.sdk, null, @services)",
+            "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted, @lifecycle))",
+        )
+        source = source.replace("const @discard =", "@leave(@result, @lifecycle)\nconst @discard =")
         entry.write_text(imports + source)
 
-    installed = set()
+    installed = False
 
     def run(script, *, session=None, task="Begin.", status="completed", code=0, opposite=False, watch=False):
         owner = request.param
         if opposite:
             owner = "fray" if owner == "terminal" else "terminal"
-        if owner not in installed:
-            install(owner)
-            installed.add(owner)
+        nonlocal installed
+        if owner == "terminal" and not installed:
+            install_terminal()
+            installed = True
 
         log.unlink(missing_ok=True)
         tick = idle
         if watch and owner == "fray":
-            tick = 'import { @tick } from "./watch.mld"\n'
+            tick = 'import { @notify } from @firmhand/observer\nexe @tick(gate) = [ => try @notify(@gate.instance) ]\n'
         elif watch:
             monkeypatch.setitem(driver.HOSTED.functions, "observe", ["instance"])
             tick = ('import { @observe } from @firmhand/driver\n'
@@ -116,7 +106,8 @@ const @start = @openSession''')
             command = writer_command("fray", sessions, task)
             if session:
                 command.extend(["--resume", session.name])
-            result = subprocess.run(command, env=host_env, capture_output=True, text=True, timeout=45)
+            env = dict(host_env, TEST_COMMANDS="yes", TEST_WATCH="yes" if watch else "no")
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=45)
             assert result.returncode == 0, result.stderr
             assert (json.loads(result.stdout)["status"] == "done") == (code == 0)
         else:

@@ -1,0 +1,27 @@
+import { @save, @read, @image } from @firmhand/session
+import { @workspaceStart } from "./workspace-start.mld"
+import { @openSession } from "./session.mld"
+import { @openProject, @checkProject, @recordProject, @proof } from "./project-owner.mld"
+import { @drive } from "./loop.mld"
+import { @script } from "./workspace-run.mld"
+import { @enter, @transport, @leave } from "./command-owner.mld"
+
+tools @scripts = { mlld: { call: @script, description: "Run an mlld script" } }
+
+const @data = @input.sdk
+const @initial = @workspaceStart(@data)
+const @record = @openProject()
+exe @witness() = @proof(@record.data)
+const @policy = { check: @checkProject, record: @recordProject, witness: @witness, view: @data.view }
+const @accepted = @data.commands ? @enter(@data.id, @data.meta.session_id, @data.restored.turn ?? 0,
+                                         @data.args.session, @initial.questions[0]) : null
+const @control = @accepted ? @transport(@accepted, @save) : null
+const @start = @openSession(@initial, { ...@data, projectRecord: @record }, @save, @read, @image)
+
+llm @firmhand(prompt, config) = [
+  let @harness = @mx.llm.harness
+  => @drive({ ...@start, projectPolicy: @policy }, @harness, null, @control)
+]
+const @result = @firmhand(@start.questions[0], { tools: [@scripts] })
+if @control [ @leave(@result, @save) ]
+=> { ...@result, session: @data.id }

@@ -1,22 +1,15 @@
 import { @save, @read, @image } from @firmhand/session
 import { @openSession } from "./session.mld"
 import { @process } from @mlld/run
-import { @direct, @keyName } from "./bootstrap.mld"
-import { @gatewayKey } from "./gateway.mld"
+import { @workspaceStart } from "./workspace-start.mld"
 import { @drive } from "./loop.mld"
 import { @script } from "./workspace-run.mld"
 
 tools @scripts = { mlld: { call: @script, description: "Run an mlld script" } }
 
 const @data = @input.sdk
-const @args = { ...@data.args, model: @data.plan.model, effort: @data.plan.effort }
-const @initial = @direct(@args, @data.workspace, @data.prompts, @data.facts)
+const @initial = @workspaceStart(@data)
 const @connection = @initial.host.connection
-if @connection.provider != @data.provider || @connection.base != @data.base [ bail "Standalone connection changed" ]
-const @route = @gatewayKey(@initial.options.model, @initial.options.accounts)
-if @route != @data.plan.route [ bail "Standalone gateway account changed" ]
-const @expected = @connection.directKey ? @keyName(@connection.provider) : "none"
-if @input.sdk.credential != @expected [ bail "Standalone credential selection changed during launch" ]
 
 >> Pre-merge #719 builds also support workspaceRun. Require #723's specific denial on an unset,
 >> parent-reserved source from the imported transport before sending a keyed request.
