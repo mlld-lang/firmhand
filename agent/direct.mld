@@ -6,10 +6,14 @@ exe @executeCall(direct, action, hidden) = [
   @persist(@direct.save, { records: @action.records }, @action.binding)
   if @action.error [ => { status: "error", withheld: @hidden } ]
   let @before = @now.parseTime()
-  let @run = @govern(@action.args, @action.timeout, @direct.project, @direct.harness)
+  let @run = @govern(@action.args, @action.timeout, @direct.project, @direct.harness, @hidden)
   let @after = @now.parseTime()
-  if @hidden || @run.withheld [ => { ...@run, text: null, withheld: true } ]
-  if @run.error [ => { ...@run, withheld: false } ]
+  let @journal = {
+    kind: "tool_result", tool: "mlld", turn: @action.turn, exit_code: @run.exit_code, killed: @run.killed,
+    denials: @run.denials, command_failures: @run.command_failures
+  }
+  if @run.withheld [ => { ...@run, journal: @journal } ]
+  if @run.error [ => { ...@run, withheld: false, journal: @journal } ]
   let @elapsed = (@after.seconds - @before.seconds) * 10 + (@after.nanos - @before.nanos) / 100000000 + 0.5
   let @tenths = @elapsed - (@elapsed % 1)
   let @duration = `${(@tenths - (@tenths % 10)) / 10}.${@tenths % 10}`
@@ -18,9 +22,10 @@ exe @executeCall(direct, action, hidden) = [
   let @chars = @text.match(/[\u{10000}-\u{10ffff}]/u) ? @text.match(/[\s\S]/gu).length : @text.length
   let @output = {
     text: @text, last: @text, chars: @chars, limit: @direct.limit,
-    exit: @run.status == "ok" ? 0 : 1, duration: @duration, timeout: @timeout
+    exit: @run.exit_code, duration: @duration, timeout: @timeout
   }
-  => { status: @run.status, output: @output, security: @run.security, withheld: false }
+  => { status: @run.status, output: @output, security: @run.security, withheld: false, journal: @journal,
+       command_failures: @run.command_failures, denials: @run.denials }
 ]
 
 export { @executeCall }

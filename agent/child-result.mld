@@ -5,13 +5,13 @@ exe @protected(security) = [
 
 >> Preserve only exit diagnostics from released stderr effects, before joining stdout or clipping.
 >> Script output can look like a warning. Absence of a diagnostic never proves command success.
-exe @diagnostics(entries, security) = [
+exe @diagnostics(entries) = [
   let @warnings = for @entry in @entries if @entry.type == "stderr" [
     let @match = @entry.content.match(/^mlld: command failed \(exit ([1-9][0-9]{0,9})\): /)
     => @entry.content.endsWith(" continues; the failing output is captured as the value)\n") ? @match[1] : null
   ]
   let @codes = for @code in @warnings if @code => @code | @parse.strict
-  => @codes.length ? { ...@security, command_failures: @codes } : @security
+  => @codes
 ]
 
 exe @projectChild(run, view) = [
@@ -28,7 +28,8 @@ exe @projectChild(run, view) = [
     if @protected(@security) [ => { status: @status, security: @security, withheld: true } ]
     let @body = @run.effects.map(@item.content).join("")
     let @suffix = @status == "error" ? `mlld: ${@run.error.code}` : ""
-    => { status: @status, security: @diagnostics(@run.effects, @security), text: `${@body}${@suffix}` }
+    => { status: @status, security: @security, command_failures: @diagnostics(@run.effects),
+         text: `${@body}${@suffix}` }
   ]
   let @entries = @run.redacted
   if !@entries.isArray() || !@entries.every(@item.redacted.isBoolean()) [ bail "Missing workspace projection" ]
@@ -37,7 +38,7 @@ exe @projectChild(run, view) = [
   let @status = @run.ok ? "ok" : "error"
   let @public = @entries.filter(!@item.redacted)
   if @public.length == @entries.length && !@protected(@security) [
-    => { status: @status, security: @diagnostics(@public, @security),
+    => { status: @status, security: @security, command_failures: @diagnostics(@public),
          text: @public.map(@item.content).join("") }
   ]
   if !@public.length [
@@ -50,7 +51,8 @@ exe @projectChild(run, view) = [
   let @labels = @all.unique()
   let @safe = { released: true, labels: @labels, untrusted: true, influenced: @labels.includes(".influenced") }
   if @protected(@safe) [ => { status: "withheld", security: @security, withheld: true } ]
-  => { status: @status, security: @diagnostics(@public, @safe), text: @public.map(@item.content).join("") }
+  => { status: @status, security: @safe, command_failures: @diagnostics(@public),
+       text: @public.map(@item.content).join("") }
 ]
 
 export { @projectChild }

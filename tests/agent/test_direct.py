@@ -947,7 +947,8 @@ def test_direct_refresh(standalone, tmp_path):
     assert api.keepalives == [dict(api.requests[0], stream=False, max_tokens=0)]
     assert "ready" in json.dumps(original["messages"][-2])
     journal = tmp_path / ".firmhand/sessions" / reply["session"] / "log/journal.jsonl"
-    entry = json.loads(journal.read_text())
+    entry, result = map(json.loads, journal.read_text().splitlines())
+    assert result["kind"] == "tool_result" and result["turn"] == 1 and result["exit_code"] == 0
     assert entry["turn"] == 1 and entry["hit"] and entry["kind"] == "cache_keepalive"
     assert "messages" not in entry and "tools" not in entry
     meta = fakes.meta(tmp_path / ".firmhand/sessions" / reply["session"])

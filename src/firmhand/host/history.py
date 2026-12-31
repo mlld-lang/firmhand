@@ -170,9 +170,9 @@ class History:
             self.withheld.add(key)
         hidden = key in self.withheld
         marks = {k: security[k] for k in ("labels", "influenced", "untrusted", "released") if k in security}
-        if not hidden and security.get("command_failures"):
-            marks["command_failures"] = security["command_failures"]
-        return dict(call_id=key, status=status, output=None if hidden else output, security=marks, withheld=hidden)
+        fields = {} if hidden else {k: security[k] for k in ("command_failures", "denials") if security.get(k)}
+        return dict(call_id=key, status=status, output=None if hidden else output, security=marks, withheld=hidden,
+                    **fields)
 
     def result(self, key, plan):
         item = plan.get("item") if isinstance(plan, dict) else None
@@ -333,7 +333,7 @@ class History:
         # Pin imports to the installation, not a namesake file beside the tape.
         script = (project() / "history.mld").read_text(encoding="utf-8")
         for module in ("transcript.mld", "titles.mld", "usage.mld", "events.mld", "batch-evidence.mld",
-                       "app/delivery.mld"):
+                       "event-view.mld", "app/delivery.mld"):
             script = script.replace(f'"./{module}"', json.dumps(str(project() / module)))
         result = self.request("process", timeout_s=REPLAY_TIMEOUT_S, script=script,
                               filePath=str(self.directory / "history.mld"),

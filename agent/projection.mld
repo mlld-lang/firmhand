@@ -13,7 +13,8 @@ exe @projectSlot(grant, view, step, number) = [
   >> A recorded skip has an event but no receipt. Recovery text is not a recorded result.
   let @proof = @step.receipt ?? @step.result
   let @ref = @proof ? @eventRef(@grant.session, @proof) : null
-  let @end = @proof ? { ...@key, kind: "tool_result", status: @view.status, ref: @ref } : null
+  let @end = @proof ? { ...@key, kind: "tool_result", status: @view.status, ref: @ref,
+                         "command_failures"?: @view.command_failures, "denials"?: @view.denials } : null
   let @pair = [@start, @end]
   => { call: { ...@view, slot: @number }, events: @pair.filter(@item != null) }
 ]

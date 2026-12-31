@@ -31,7 +31,8 @@ class PrintOutput:
                 print(" ├─ $ " + clean(data["source"]).split("\n")[0], file=sys.stderr)
         elif self.json:
             if kind == "outcome":
-                self.emit("tool_end", name="mlld", result=data["output"], command_failures=[], failed=data["failed"])
+                self.emit("tool_end", name="mlld", result=data["output"], failed=data["failed"],
+                          command_failures=data.get("command_failures", []), denials=data.get("denials", []))
             elif kind == "stream":
                 name = {"response.output_text.delta": "text",
                         "response.reasoning_summary_text.delta": "reasoning"}.get(data["event"])

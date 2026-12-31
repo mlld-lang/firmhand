@@ -2,17 +2,18 @@ import { @projectChild } from "./child-result.mld"
 import { @script } from "./workspace-run.mld"
 
 >> Only the owner can bind a project capability. A provider ID is never a project tool-use ID.
-exe @govern(args, timeout, project, harness = null) = [
+exe @admit(args, timeout, project, harness, view) = [
   let @id = @uuid()
   let @check = @project == null ? null : @project.check({ id: @id, args: @args })
   if @project != null [
     if @check.id != @id || !["allow", "deny", "ask"].includes(@check.verdict) [ bail "Unexpected project check" ]
     if @check.verdict != "allow" [
       let @reason = @check.verdict == "ask" ? "requires approval" : "denied"
-      => { status: "denied", text: `mlld: project policy ${@reason}; the script was not run\n` }
+      >> The check reference is public to the owner; the reason, arguments and review body are not.
+      let @denial = { verdict: @check.verdict, check: @check.check }
+      => { status: "denied", denials: [@denial], text: `mlld: project policy ${@reason}; the script was not run\n` }
     ]
   ]
-  let @view = @project == null ? "effects" : (@project.view ?? "redacted")
   let @call = { source: @args.source, timeout_s: @timeout, description: @args.description ?? "", view: @view }
   let @reply = match [
     @harness != null => @harness.dispatch("mlld", @call, { toolUseId: @id })
@@ -30,6 +31,19 @@ exe @govern(args, timeout, project, harness = null) = [
     if @saved.id != @id || @saved.saved != true [ bail "Missing project receipt" ]
   ]
   => @result
+]
+
+>> An owner may already have withheld this provider ID. Never send even the diagnostic fields to its log.
+exe @govern(args, timeout, project, harness = null, hidden = false, view = "effects") = [
+  let @mode = @project == null ? @view : (@project.view ?? "redacted")
+  if !["effects", "redacted"].includes(@mode) [ bail "Invalid workspace projection" ]
+  let @run = @admit(@args, @timeout, @project, @harness, @mode)
+  if @hidden || @run.withheld [
+    => { status: @run.status, withheld: true, security: { secret: true, labels: [".secret"] },
+         command_failures: [], denials: [], exit_code: null, killed: null }
+  ]
+  => { ...@run, denials: @run.denials ?? [], command_failures: @run.command_failures ?? [],
+       exit_code: @run.status == "ok" ? 0 : 1, killed: @run.status == "timeout" }
 ]
 
 export { @govern }

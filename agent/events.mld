@@ -24,9 +24,10 @@ exe @scriptEvent(id, args, withheld, live) = [
   => { kind: "script", id: @id, title: @name ?? "Run mlld script", source: @source }
 ]
 
-exe @resultEvent(id, failed, text, skip) = [
+exe @resultEvent(id, failed, text, skip, fields = null) = [
   if @skip != null [ => { kind: "skipped", reason: @skip } ]
-  => { kind: "outcome", id: @id, failed: @failed, output: @text ?? "[result unavailable]" }
+  => { kind: "outcome", id: @id, failed: @failed, output: @text ?? "[result unavailable]",
+       "command_failures"?: @fields.command_failures, "denials"?: @fields.denials }
 ]
 
 exe @usageEvent(totals, balance) = [
