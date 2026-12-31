@@ -1,0 +1,56 @@
+import { @applicationView } from "../offline.mld"
+import { @recipient, @transientProgress } from "../event-view.mld"
+
+>> Render only permitted facts. A progress reader need not know which turn or slot it is watching.
+exe @terminal(event) = match [
+  @event.kind == "progress" => @event.phase
+  @event.kind == "session_started" => "Session started"
+  @event.kind == "session_resumed" => "Session resumed"
+  @event.kind == "session_ended" => "Session ended"
+  @event.kind == "input_accepted" => @event.op == "steer" ? "Steering accepted" : "Submission accepted"
+  @event.kind == "turn_accepted" => `Turn ${@event.turn} accepted`
+  @event.kind == "usage" => `Usage recorded for turn ${@event.turn}`
+  @event.kind == "tool_attempt" => "Tool attempted"
+  @event.kind == "tool_result" => `Tool: ${@event.status}`
+  @event.kind == "interrupt_requested" => "Interrupt requested"
+  @event.kind == "final" => `Interaction ${@event.status}: ${@event.reason}`
+  * => bail "Unknown application event"
+]
+
+>> Keep the reference on the actual client update, not a separately reconstructed display timeline.
+exe @render(client, event) = [
+  if @client == "terminal" [ => { text: @terminal(@event), event: @event } ]
+  if @client == "fray" [ => { topic: `firmhand.${@event.kind}`, event: @event } ]
+  if @client == "json" [ => @event ]
+  bail "Unknown application client"
+]
+
+>> Transport readiness is not a storage acknowledgement. Hints never move the durable cursor.
+exe @clientProgress(client, owner, turn, phase, ready) = [
+  let @hint = @transientProgress(@owner, @turn, @phase, @ready)
+  => @hint ? @render(@client, @hint) : null
+]
+
+exe @clientSnapshot(session) = [
+  let @view = @applicationView(@session)
+  if @view.status != "ok" [ => @view ]
+  => { status: "ok", snapshot: @view.snapshot }
+]
+
+>> Pull from a separate reader. Select one-shot output by the bound instance, never by latest final:
+>> a resumed writer can disappear before recording anything about its own outcome.
+exe @clientUpdates(session, client, options = {}) = [
+  let @grant = @recipient(@session)
+  let @instance = @options.instance
+  let @after = @options.after
+  if (@instance != null || @after != null) && @grant.role != "owner" [ => { status: "denied" } ]
+  let @view = @applicationView(@session)
+  if @view.status != "ok" [ => @view ]
+  let @rows = @instance == null ? @view.events : @view.events.filter(@item.instance == @instance)
+  let @index = @after == null ? -1 : @rows.map(@item.ref.event).indexOf(@after.event)
+  if @after != null && (@after.session != @session || @index < 0) [ => { status: "unavailable" } ]
+  let @frames = for @event in @rows.slice(@index + 1) => @render(@client, @event)
+  => { status: "ok", client: @client, frames: @frames }
+]
+
+export { @clientUpdates, @clientSnapshot, @clientProgress }

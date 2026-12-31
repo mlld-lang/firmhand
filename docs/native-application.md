@@ -382,9 +382,35 @@ failure or handoff, report what the owner can establish:
 
 ### Headless output
 
-Headless JSON is a client projection of the same application events, not a separate event producer. Preserve
-ordering, durable identities and the explicit interaction outcome. Apply recipient restrictions before encoding.
-Printing a question or event does not answer it or acknowledge a write.
+The **private Phase 4 binding** uses the [ordered application views](#ordered-application-views) directly.
+The shipped `firmhand -p TASK --json` still emits its existing `type`-based display stream and uses its existing
+exit codes. Do not mix the two schemas. Switching shipped clients belongs to
+[production convergence](native-application-roadmap.md#production-convergence-and-retirement).
+
+Run [clients.mld](../agent/app/clients.mld) in a separate read-only mlld process with the session as the tape
+root, a trusted module path, `tape: false` and the recipient bound by the host. Call
+`@clientUpdates(session, client, options)` once per recipient and cut. Only the filtered view reaches a renderer.
+The [private host tests](../tests/agent/test_clients.py) pass the resulting live RPC reply to
+[client-output.mld](../agent/client-output.mld) with `--no-checkpoint`, not the writer's stdout or provider frames.
+
+| Client | Frame | Output |
+| --- | --- | --- |
+| `terminal` | `{text, event}` | Status text; retain the event for correlation, never parse the display. |
+| `fray` | `{topic, event}` | One JSON object per line with topic `firmhand.<kind>`. No Fray installation required. |
+| `json` | Permitted event | One JSON object per line, with the same `kind`, fields and durable references. |
+
+For one-shot owner output, set `options.instance` to the **new owner's instance**, including on resume.
+A successful example has `session_started`, `input_accepted`, `turn_accepted`, `usage`, `final`, `session_ended`.
+Use the `final` for the matching interaction and submission, not the last line, a tool status or the reader exit code.
+A missing final means no confirmed outcome. A denied or unavailable read fails on stderr without event output.
+Printing cannot answer a question or acknowledge a write. An unavailable answer can leave a withheld tool result
+without preventing the interaction itself from completing.
+
+For reconnect, replace local state from `@clientSnapshot(session)` and pull with `options.after` set to the owner
+snapshot's `checkpoint`. Only later events are returned. A checkpoint outside the selected history is unavailable;
+never silently replay from the start. Progress recipients replace their permitted calls instead: neither instance
+selection nor a global checkpoint is available to them. Render live hints with
+`@clientProgress(client, owner, turn, phase, ready)` and discard null. Hints never advance a checkpoint.
 
 ## First acceptance test: hand off a session after a lost reply
 
