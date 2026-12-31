@@ -1,0 +1,167 @@
+import { @recipient, @eventRef, @permittedCall } from "./event-view.mld"
+import { @paired, @slot, @toolItem } from "./batch-evidence.mld"
+
+tape @history = { name: "history" }
+
+>> Only assistant openings count. A closing context, repair or later edit cannot charge the turn again.
+exe @findTurns(events) = [
+  let @openings = for @event in @events if @event.type == "assistant_turn" [
+    let @at = @mx.for.index + 1
+    let @mark = @events[@at]
+    if !@paired(@event, @mark) || !["firmhand.batch", "firmhand.context"].includes(@mark.type) [
+      bail "Unpaired assistant"
+    ]
+    let @data = @mark.payload.data
+    let @ids = @data.ids ?? []
+    if !@data.turn.isNumber() || @ids != (@event.payload.tool_use_ids ?? []) || @ids.unique() != @ids ||
+       @ids.some(!@item.isString() || !@item) || (@mark.type == "firmhand.batch") != (@ids.length > 0) [
+      bail "Invalid opening"
+    ]
+    => { at: @at, turn: @data.turn, ids: @ids }
+  ]
+  let @batches = @events.filter(@item.type == "firmhand.batch")
+  if @batches.length != @openings.filter(@item.ids.length).length [ bail "Unpaired batch" ]
+  let @numbers = @openings.map(@item.turn)
+  if @numbers.unique() != @numbers [ bail "Duplicate turn" ]
+  => @openings
+]
+
+exe @usageView(session, mark) = [
+  let @data = @mark.payload.data
+  let @usage = @data.usage
+  let @names = ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens"]
+  let @counts = @names.filter(@usage.tokens[@item].isNumber())
+  let @tokens = @counts.reduce({ ...@acc, [@item]: @usage.tokens[@item] }, {})
+  => { ref: @eventRef(@session, @mark), turn: @data.turn, tokens: @counts.length ? @tokens : null,
+       cost_usd: @usage.cost.isNumber() ? @usage.cost : null }
+]
+
+exe @decode(text) = [ => @text | @parse.strict ]
+
+>> A prepared result is not a delivery receipt. Only an explicit shown record can attest to delivery.
+exe @exchange(events, call, step, hidden) = [
+  if @hidden [ => { source: null, result: null, delivery: null } ]
+  let @intent = @step.intent.payload
+  let @result = @step.result.payload
+  >> For a spilled source, read the verified assistant request, not an argument's payload_hash.
+  >> A pruned call body is not a spill: never fall back to a request or an editable copy for it.
+  let @requested = !@step.intent || (@intent.args_spilled ?? []).includes("source")
+  let @args = @requested && @call.name == "mlld" ? @decode(@call.arguments) : @intent.args
+  let @shown = for @event in @events if @event.type == "tool_result_shown" &&
+      @event.session_id == @step.intent.session_id && @event.payload.tool_call_id == @step.intent.id [
+    => @event.payload.shown
+  ]
+  let @source = @args.source.isString() && !@intent.args_withheld ? @args.source : null
+  let @text = @step.result && !@result.summary_of && @step.item.output.isString() ? @step.item.output : null
+  => { source: @source, result: @text, delivery: @shown.length ? @shown : null }
+]
+
+exe @batch(grant, log, query, events, turn, end, hidden) = [
+  let @session = @grant.session
+  let @mark = @events[@turn.at]
+  let @ref = @eventRef(@session, @mark)
+  let @opening = @events.at(@turn.at - 1)
+  let @reply = @log.find(@item.session_id == @opening.session_id && @item.id == @opening.id)
+  let @output = @reply ? @decode(@reply.payload.message) : []
+  let @calls = @output.filter(@item.type == "function_call")
+  if @reply && (@calls.map(@item.call_id) != @turn.ids || @output.length != @mark.payload.data.output_count) [
+    bail "Conflicting assistant evidence"
+  ]
+  let @tail = @events.slice(@turn.at + 1, @end)
+  let @kinds = ["tool_call", "firmhand.attempt", "tool_result", "tool_failed", "firmhand.receipt"]
+  let @records = @tail.filter(@kinds.includes(@item.type))
+  let @rows = loop(endless) [
+    let @prior = @input ?? { next: 0, index: 0, calls: [] }
+    let @index = @prior.index
+    if @index == @turn.ids.length => done @prior
+    let @id = @turn.ids[@index]
+    let @key = { session: @grant.cache, turn: @turn.turn, number: @index + 1, call_id: @id }
+    let @call = @calls.find(@item.call_id == @id) ?? { call_id: @id }
+    let @step = @slot(@records, @prior.next, @key, true, @hidden, @call, true)
+    let @view = @permittedCall(@grant, @ref, @key, @step)
+    let @selected = @view && (@query.op == "calls" || @query.ref == @view.ref)
+    let @next = { ...@prior, next: @step.next, index: @index + 1 }
+    if !@selected => continue @next
+    let @detail = @query.op == "exchange" ? @exchange(@log, @call, @step, @view.withheld) : {}
+    continue { ...@next, calls: [...@prior.calls, { ...@view, ...@detail }] }
+  ]
+  if @rows.next != @records.length [ bail "Unexpected trailing evidence" ]
+  => @rows.calls
+]
+
+>> Current tool outputs belong to a checkpoint, not to historical attempts. An edit may remove, duplicate or
+>> replace any of them. Never join these rows back onto an exchange by provider ID.
+exe @working(session, events, hidden) = [
+  let @marks = for @event in @events if @event.type == "firmhand.context" => @mx.for.index
+  if !@marks.length [ => { status: "unavailable" } ]
+  if @marks.some(!@events[@item].payload.data) [ => { status: "unavailable" } ]
+  let @end = @marks.at(-1)
+  let @edits = @marks.filter(@events[@item].payload.data.replace != null)
+  let @start = @edits.length ? @edits.at(-1) : 0
+  let @parts = for @event in @events.slice(@start, @end + 1) => match [
+    @event.type == "firmhand.context" => @event.payload.data.replace ?? @event.payload.data.notes
+    @event.type == "tool_result" || @event.type == "tool_failed" => ([@toolItem(@event)])
+    * => ([])
+  ]
+  let @outputs = for @row in @parts.flat() if @row.type == "function_call_output" [
+    let @visible = @row.call_id.isString() && !@hidden.includes(@row.call_id) && @row.output.isString()
+    => { call_id: @row.call_id.isString() ? @row.call_id : null, output: @visible ? @row.output : null }
+  ]
+  => { status: "ok", checkpoint: @eventRef(@session, @events[@end]), outputs: @outputs }
+]
+
+exe @conversation(scope) = [
+  let @log = try @history.conversation({ ...@scope, conversation: "main" })
+  => @log.value.events ?? []
+]
+
+exe @read(grant, query) = [
+  let @session = @grant.session
+  let @scope = { host: "firmhand", session: @grant.history ?? @session }
+  let @events = @history.select({ ...@scope, producer: "host" })
+  if !@events.length [ => { status: "unavailable" } ]
+  let @turns = @findTurns(@events)
+  if @query.op == "usage" [
+    let @rows = for @turn in @turns if @query.turn == null || @turn.turn == @query.turn [
+      => @usageView(@session, @events[@turn.at])
+    ]
+    => { status: "ok", usage: @rows }
+  ]
+  >> An ID may be reused on another turn. A later restriction applies to the working view and subsequent
+  >> results, but cannot invalidate an earlier, independently bound receipt.
+  let @private = for @event in @events if @event.payload.result_withheld == "secret" [
+    => { at: @mx.for.index, ids: [@event.payload.tool_use_id] }
+  ]
+  let @protected = for @event in @events if @event.type == "firmhand.batch" || @event.type == "firmhand.context" [
+    => { at: @mx.for.index, ids: @event.payload.data.withheld ?? [] }
+  ]
+  let @all = [...@private, ...@protected]
+  let @restrictions = @all.filter(@item.ids.length)
+  if @query.op == "context" [ => @working(@session, @events, @restrictions.map(@item.ids).flat()) ]
+  let @attempts = @events.filter(@item.type == "firmhand.attempt").map(@item.payload.data.id)
+  if @attempts.unique() != @attempts [ bail "Duplicate attempt" ]
+  >> A pruned body makes the complete native conversation unavailable. The verified host stream still
+  >> identifies the surviving calls and receipts. A progress query never needs the provider messages.
+  let @log = @grant.role == "owner" ? @conversation(@scope) : []
+  let @groups = for @turn in @turns if @turn.ids.length [
+    let @next = @mx.for.index + 1
+    let @end = @turns[@next].at ?? @events.length
+    let @hidden = @restrictions.filter(@item.at <= @turn.at).map(@item.ids).flat()
+    => @batch(@grant, @log, @query, @events, @turn, @end, @hidden)
+  ]
+  let @calls = @groups.flat()
+  if @query.op == "calls" [ => { status: "ok", calls: @calls } ]
+  if @calls.length != 1 [ => { status: "unavailable" } ]
+  => { status: "ok", exchange: @calls[0] }
+]
+
+exe @readHistory(session, query) = [
+  let @grant = @recipient(@session)
+  if !@grant || !["calls", "exchange", "usage", "context"].includes(@query.op) [ => { status: "denied" } ]
+  if @grant.role != "owner" && @query.op != "calls" [ => { status: "denied" } ]
+  >> A native tape error may name a file or an event. Never forward it to a recipient.
+  let @result = try @read(@grant, @query)
+  => @result.ok ? @result.value : { status: "unavailable" }
+]
+
+export { @readHistory }

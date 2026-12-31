@@ -1,0 +1,42 @@
+>> Only the application binds a recipient. Neither a query nor a stored session record carries authority.
+exe @recipient(session) = [
+  let @grant = @input.sdk.recipient
+  if !@session.isString() || !@session || @grant.session != @session [ => null ]
+  if !@grant.cache.isString() || !@grant.cache.match(/^[0-9a-f]{32}$/) [ => null ]
+  if @grant.role == "owner" [ => @grant ]
+  if @grant.role == "progress" && @grant.attempts.isArray() && @grant.attempts.every(@item.isString()) [
+    => @grant
+  ]
+  => null
+]
+
+exe @eventRef(session, event) = [
+  => { session: @session, event: `${@event.session_id}/${@event.id}` }
+]
+
+>> An allowlisted recipient gets no batch address, global count, neighbouring slot or provider ID.
+exe @permittedCall(grant, batch, key, step) = [
+  let @attempt = @step.attempt.payload.data.id
+  let @result = @step.result.payload
+  let @withheld = @result.result_withheld != null || @step.intent.payload.args_withheld != null
+  let @status = match [
+    !@attempt => "not_started"
+    !@step.receipt => "unknown"
+    @withheld => "withheld"
+    @step.result.type == "tool_failed" => "failed"
+    * => "completed"
+  ]
+  if @grant.role == "progress" [
+    if !@attempt || @withheld || !@grant.attempts.includes(@attempt) [ => null ]
+    => { attempt: @attempt, status: @status }
+  ]
+  if @grant.role != "owner" [ => null ]
+  let @ref = { ...@batch, call_id: @key.call_id }
+  let @codes = @result.host_fields.command_failures
+  let @known = !@withheld && @codes.isArray() && @codes.every(@item.isNumber())
+  => { ref: @ref, turn: @key.turn, status: @status, withheld: @withheld, "attempt"?: @attempt,
+       "receipt"?: @step.receipt ? @eventRef(@grant.session, @step.receipt) : null,
+       command_failures: @known ? @codes : null }
+]
+
+export { @recipient, @eventRef, @permittedCall }

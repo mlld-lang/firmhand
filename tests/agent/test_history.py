@@ -9,7 +9,7 @@ import pytest
 
 import fakes
 from firmhand.host import driver as run
-from .support import history_events, replay_screen
+from .support import history_events, read_history, replay_screen
 
 
 def test_history_replay_allows_long_reads_but_keeps_routine_timeout(tmp_path):
@@ -215,6 +215,13 @@ def pending_tape(directory, binary, *, fault=None, legacy=False, marked=False):
 def test_recover_ordered_pending_results(agent_mlld, pending_session, legacy, marked):
     pending_tape(pending_session, agent_mlld, legacy=legacy, marked=marked)
     tape = history_events(pending_session)
+    if not legacy:
+        calls = read_history(pending_session)["calls"]
+        assert [row["status"] for row in calls] == ["completed", "failed", "withheld", "not_started", "not_started"]
+        assert all("attempt" not in row and "receipt" not in row for row in calls[-2:])
+        assert read_history(pending_session, role="progress", attempts=["first", "second"]) == {
+            "status": "ok", "calls": [{"attempt": "first", "status": "failed"}],
+        }
     restored = replay_screen(pending_session)
     assert restored["withheld"] == ["hidden"]
     results = [row for row in restored["items"] if row.get("type") == "function_call_output"]
@@ -239,6 +246,8 @@ def test_reused_id_pending_intent_does_not_borrow_earlier_result(agent_mlld, pen
 ])
 def test_recovery_rejects_conflicting_evidence(agent_mlld, pending_session, fault):
     pending_tape(pending_session, agent_mlld, fault=fault, legacy=fault == "missing bindings", marked=True)
+    with pytest.raises(run.HistoryError):
+        read_history(pending_session)
     tape = history_events(pending_session)
     with pytest.raises(run.HistoryError):
         replay_screen(pending_session)

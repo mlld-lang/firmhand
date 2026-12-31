@@ -32,6 +32,20 @@ def configure_api(tmp_path, monkeypatch, provider, url, **options):
     monkeypatch.setenv("FIXTURE_KEY", secrets.token_urlsafe())
 
 
+def read_history(directory, query=None, *, role="owner", attempts=(), session=None):
+    # Fresh process, no provider, workspace runner, or host module to receive a callback.
+    module = json.dumps(str(run.AGENT_DIR / "offline.mld"))
+    script = (f'import {{ @readHistory }} from {module}\n'
+              '=> @readHistory(@input.sdk.session, @input.sdk.query)')
+    meta = json.loads((directory / ".state/meta.json").read_text())
+    grant = dict(session=directory.name, role=role, attempts=attempts, cache=meta["session_id"])
+    payload = dict(session=session or directory.name, query=query or {"op": "calls"}, recipient=grant if role else None)
+    with contextlib.closing(run.History(os.environ["FIRMHAND_MLLD_BIN"], directory)) as reader:
+        result = reader.request("process", script=script, filePath=str(directory / "offline.mld"),
+                                payload=payload, tape=False)
+        return json.loads(result["output"])
+
+
 def history_events(directory, conversation=False):
     with contextlib.closing(run.History(os.environ["FIRMHAND_MLLD_BIN"], directory)) as history:
         query = {"conversation": "main"} if conversation else {}

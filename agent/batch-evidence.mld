@@ -1,0 +1,79 @@
+exe @toolItem(event) = [
+  let @entry = @event.payload
+  let @text = match [
+    @entry.result_withheld == "secret" => "[withheld: secret]"
+    @event.type == "tool_failed" => @entry.error
+    * => @entry.raw_value.data
+  ]
+  => { type: "function_call_output", call_id: @entry.tool_use_id, output: @text }
+]
+
+>> Each binding is appended in the same owner write as the preceding record.
+exe @paired(left, right) = [
+  => @left.session_id == @right.session_id && @right.seq == @left.seq + 1
+]
+
+exe @checkIntent(record, call, offline) = [
+  if @record.tool_use_id != @call.call_id || @record.tool != "harness:firmhand/mlld" [
+    bail "Unexpected pending tool slot"
+  ]
+  >> Rejected calls have no prepared arguments. Never re-run validation or evaluate the recorded source.
+  if @record.args && (!@offline || @call.arguments != null) [
+    let @parsed = @call.arguments | @parse.strict
+    let @spilled = @offline ? (@record.args_spilled ?? []) : []
+    let @expected = @spilled.reduce({ ...@acc, [@item]: @record.args[@item] }, @parsed)
+    if @call.name != "mlld" || @record.args != @expected [ bail "Conflicting tool arguments" ]
+  ]
+  => true
+]
+
+>> Consume one slot at a time: intent and outcome each carry an adjacent binding on modern tapes.
+exe @slot(events, start, key, bound, hidden, call, offline = false) = [
+  let @first = @events[@start]
+  let @intent = @first.type == "tool_call"
+  if @intent [ @checkIntent(@first.payload, @call, @offline) ]
+  let @second = @start + 1
+  let @token = @events[@second]
+  let @attempt = @token.payload.data
+  if @intent && @bound [
+    if @token.type != "firmhand.attempt" || !@paired(@first, @token) || !@attempt.id.isString() || !@attempt.id [
+      bail "Missing tool attempt"
+    ]
+    if @attempt != { ...@key, id: @attempt.id } [ bail "Unexpected tool attempt" ]
+  ]
+  let @index = @start + (@intent ? (@bound ? 2 : 1) : 0)
+  let @result = @events[@index]
+  let @id = @key.call_id
+  let @evidence = @offline ? { intent: @intent ? @first : null, attempt: @intent && @bound ? @token : null } : {}
+  if !@result [
+    let @text = match [
+      @intent => "Agent stopped. Outcome unknown; the script may still be running or have changed files."
+      * => "Not started: the agent stopped before dispatch."
+    ]
+    => { ...@evidence, next: @index, item: { type: "function_call_output", call_id: @id, output: @text } }
+  ]
+  if !["tool_result", "tool_failed"].includes(@result.type) [ bail "Missing tool outcome" ]
+  if @result.type == "tool_result" && @result.payload.tool != "harness:firmhand/mlld" [ bail "Unexpected tool" ]
+  let @item = @toolItem(@result)
+  let @missing = @offline && @intent && ["pruned", "uncheckable"].includes(@result.payload.body.state)
+  if @item.call_id != @id || (!@missing && !@item.output.isString()) [ bail "Unexpected tool outcome" ]
+  if @hidden.includes(@id) && @result.payload.result_withheld != "secret" [ bail "Unmasked tool result" ]
+  if !@intent [
+    >> Steering and interruption record an explicit failure without dispatching. A reused protected ID
+    >> can only carry its withheld marker, even for a skipped slot.
+    let @skips = ["Not started: the user redirected this batch.", "Not started: the user interrupted this batch."]
+    let @masked = @hidden.includes(@id) && @result.payload.result_withheld == "secret"
+    if !@masked && (@result.type != "tool_failed" || !@skips.includes(@item.output)) [ bail "Orphan tool result" ]
+  ] else if @bound [
+    let @next = @index + 1
+    let @receipt = @events[@next]
+    if @receipt.type != "firmhand.receipt" || !@paired(@result, @receipt) || @receipt.payload.data != @attempt [
+      bail "Unexpected tool receipt"
+    ]
+  ]
+  let @matched = @intent && @bound
+  let @proof = @offline ? { ...@evidence, result: @result, receipt: @matched ? @events.at(@index + 1) : null } : {}
+  => { next: @index + (@matched ? 2 : 1), item: @item, ...@proof }
+]
+
+export { @paired, @toolItem, @slot }
