@@ -203,6 +203,52 @@ asker and support both waiting for an answer and continuing unrelated work. The 
 on resume. A model question never grants authority; policy reviews remain separate. If a headless host cannot
 answer a blocking question, return it unresolved or stop safely. Never assume consent or replay the operation.
 
+### Ordered application views
+
+Use `@applicationView(session)` from [offline.mld](../agent/offline.mld) with the same private SDK binding as
+[offline history](#offline-history). Read from a separate process, not on the writer's command or storage path.
+One read returns `{status: "ok", events, snapshot}` from verified host records. Check authorization again on
+reconnect. Treat a missing grant as denied and a read error as unavailable. Never forward raw records or errors.
+The [projection tests](../tests/agent/test_projection.py) exercise reads while the writer remains open.
+
+The **owner** sees notifications in tape order. Each `ref` is `{session, event}` where `event` is the original
+`run/event` tape address. A tool's `call` is instead the offline exchange reference: session, batch address and
+call ID within that batch. Neither the call nor the attempt identifies a notification. For example, a script
+with attempt `A` can produce `tool_attempt` at `run/e7` and `tool_result` at `run/e9`, even if its text and
+provider ID recur in the next batch.
+
+| Notification | Durable evidence and meaning |
+| --- | --- |
+| `session_started` or `session_resumed` | Instance and starting turn, saved at its first bounded submission. |
+| `input_accepted` | Interaction, input ID and `submit` or `steer`. Acceptance is not provider delivery. |
+| `turn_accepted` | Recorded assistant response. Request starts and retries do not advance the turn. |
+| `usage` | Adjacent batch or context opening; counted once, never again at repair or edit. |
+| `tool_attempt` | Bound intent, one-based batch slot and attempt. Not proof of an effect. |
+| `tool_result` | Matching receipt, or a recorded skip without attempt or receipt. No invented result after a crash. |
+| `interrupt_requested` | Accepted at the request or batch gate, not confirmation that work stopped. |
+| `final` | Recorded outcome and reason. Only `stopped` with `interrupted` confirms the requested stop. |
+| `session_ended` | Explicit close of this instance, not deletion of the session. |
+
+Steering and interruption appear at their actual gates, possibly between slots. The slot on a gate is the
+number already processed. Turns and tools inherit the accepted interaction only within its writer run. Older
+histories still expose recorded turns and tools; never infer an acceptance, final or close from a message,
+missing reply or session metadata. A notification cannot answer a question, grant permission or acknowledge a write.
+
+An owner reconnects by replacing its view with `snapshot`: last notification `checkpoint`, latest committed
+`context` reference if present, turn, call statuses and the latest submission and its final if recorded. An
+attempt without a conversation receipt stays `unknown`; an untouched slot stays `not_started`. Neither a repair
+nor reconnect runs work. The event list is the permitted durable history, not an instruction to redeliver it.
+
+A **progress** reader allowlisted for `A` gets only `{kind: "tool_attempt", attempt: "A"}` and, when recorded,
+for example `{kind: "tool_result", attempt: "A", status: "completed"}`. Its snapshot contains only `calls` with
+attempt and status. Use the pair (attempt, kind) within this grant, never a global cursor. Withheld and other
+attempts contribute no rows, placeholders, counters or gaps. A denied reader gets only `{status: "denied"}`.
+Filter separately for each recipient **before** encoding or dispatch, never by trimming the owner's output.
+
+For transient owner updates, pass the trusted running owner, proposed turn, observed `thinking` or `writing`
+phase and immediate reader readiness to `@transientProgress` in [event-view.mld](../agent/event-view.mld).
+Drop a null return. There is no queue, wait, durable reference, content, size counter or catch-up for these hints.
+
 ### Parent question routing (private binding)
 
 The [live question tests](../tests/agent/test_questions.py) run a parent `match ask` and an explicitly imported
@@ -267,8 +313,11 @@ workspace grants, I/O and writer exclusion. The launcher closes the old owner be
 A fresh session starts idle. Rejections leave the state unchanged and return `rejected` with `wrong_owner`,
 `wrong_interaction`, `stale_command`, `closed`, `unknown_command`, `not_opening`, `not_idle`, `not_running`,
 `not_steerable` or `empty_input`. The host supplies the accepted submission to its normal transcript writer.
-Only then pass `{state, receive, report}` to the private drive. The callbacks exchange commands and receipts,
-not editor events. Do not also run a chat prompt loop or a series of canned follow-ups inside that drive.
+Only then pass `{state, receipt, resume, receive, report, save}` to the private drive. `receipt` is the accepted
+submission and `resume` the optional resume receipt. The trusted `save` callback takes a JSON packet of lifecycle
+records and returns true only after the conversation writer acknowledges the batch. The drive saves identifiers
+before reporting acceptance, saves gate decisions before reporting them, and saves the final before returning.
+Do not run a chat prompt loop or a series of canned follow-ups inside that drive.
 
 `receive` drains a finite list before each request and at batch slot zero and after each acknowledged result.
 The gate names the target, proposed or opened turn, point (`request` or `batch`), completed slot and last command
@@ -280,7 +329,7 @@ On return `outcome` names the instance, session, interaction, submission input I
 `completed` (`done`), `stopped` (`interrupted`, `stopped_max_turns`, `stopped_max_cost` or a usage limit), or
 `failed` with the loop's failure reason (for example `failed`, `empty`, `refused` or `stream_interrupted`).
 Only `stopped` with `interrupted` confirms the requested stop; it says nothing about external effects. The returned
-owner is idle. Close it with `@closeOwner` and release the lock, or wait for a fresh submit. A lost acknowledgement
+owner is idle. Close with `@closeOwner(@owner, @save)` before unlocking or accept a new submit. A lost acknowledgement
 or dead owner may leave **no** final outcome. Verify and repair on resume, never repeat an uncertain operation
 or automatically continue. [Input delivery](#input-delivery) requires separate evidence across restarts.
 

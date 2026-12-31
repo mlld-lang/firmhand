@@ -1,0 +1,78 @@
+import { @eventRef } from "./event-view.mld"
+
+>> Only project a slot after the same receipt and visibility checks as the offline calls query.
+exe @projectSlot(grant, view, step, number) = [
+  if @grant.role == "progress" [
+    >> The grant already names the attempt. Never expose a global cursor, even hashed or as a gap.
+    let @start = { kind: "tool_attempt", attempt: @view.attempt }
+    let @end = { kind: "tool_result", ...@view }
+    => { call: @view, events: @step.receipt ? [@start, @end] : [@start] }
+  ]
+  let @key = { call: @view.ref, turn: @view.turn, slot: @number, "attempt"?: @view.attempt }
+  let @start = @step.attempt ? { ...@key, kind: "tool_attempt", ref: @eventRef(@grant.session, @step.attempt) } : null
+  >> A recorded skip has an event but no receipt. Recovery text is not a recorded result.
+  let @proof = @step.receipt ?? @step.result
+  let @ref = @proof ? @eventRef(@grant.session, @proof) : null
+  let @end = @proof ? { ...@key, kind: "tool_result", status: @view.status, ref: @ref } : null
+  let @pair = [@start, @end]
+  => { call: { ...@view, slot: @number }, events: @pair.filter(@item != null) }
+]
+
+>> Do not copy arbitrary host fields into a notification, even for the owner.
+exe @lifecycle(ref, data) = [
+  let @turn = @data.turn == null ? {} : { turn: @data.turn }
+  let @base = { ref: @ref, kind: @data.kind, instance: @data.instance, ...@turn }
+  if ["session_started", "session_resumed", "session_ended"].includes(@data.kind) [ => @base ]
+  let @slot = @data.slot == null ? {} : { slot: @data.slot }
+  let @key = { ...@base, interaction: @data.interaction, ...@slot }
+  if @data.kind == "input_accepted" [ => { ...@key, op: @data.op, input_id: @data.input_id } ]
+  if @data.kind == "interrupt_requested" [ => @key ]
+  if @data.kind == "final" [
+    => { ...@key, submission: @data.submission, status: @data.status, reason: @data.reason }
+  ]
+  bail "Unknown application boundary"
+]
+
+>> Join notifications to the tape in writer order, not by call ID, event timestamp or observer completion.
+exe @ordered(session, events, rows) = [
+  let @index = @rows.reduce({ ...@acc, [@item.ref.event]: @item }, {})
+  let @candidates = for @event in @events [
+    let @ref = @eventRef(@session, @event)
+    => @event.type == "firmhand.lifecycle" ? @lifecycle(@ref, @event.payload.data) : @index[@ref.event]
+  ]
+  >> Legacy and recovered turns without a matching owner run must not inherit a previous interaction.
+  let @selected = @candidates.filter(@item != null)
+  let @result = loop(endless) [
+    let @prior = @input ?? { rows: [] }
+    let @at = @prior.rows.length
+    if @at == @selected.length => done @prior.rows
+    let @row = @selected[@at]
+    let @run = @row.ref.event.split("/")[0]
+    let @start = @row.kind == "input_accepted" && @row.op == "submit"
+    let @end = @row.kind == "final" || @row.kind.startsWith("session_")
+    let @active = @run == @prior.run ? @prior.active : null
+    let @ids = { instance: @row.instance, interaction: @row.interaction }
+    let @next = @start ? @ids : (@end ? null : @active)
+    let @entry = @active && !@row.instance ? { ...@row, ...@active } : @row
+    continue { rows: [...@prior.rows, @entry], run: @run, active: @next }
+  ]
+  => @result
+]
+
+exe @projection(grant, events, turns, slots) = [
+  let @tools = @slots.map(@item.events).flat()
+  let @calls = @slots.map(@item.call)
+  if @grant.role == "progress" [ => { status: "ok", events: @tools, snapshot: { calls: @calls } } ]
+  let @rows = @ordered(@grant.session, @events, [...@turns, ...@tools])
+  let @marks = @events.filter(@item.type == "firmhand.context")
+  let @last = @rows.length ? @rows.at(-1) : null
+  let @accepted = @rows.filter(@item.kind == "input_accepted" && @item.op == "submit")
+  let @current = @accepted.length ? @accepted.at(-1) : null
+  let @final = @rows.find(@item.kind == "final" && @item.interaction == @current.interaction)
+  let @turn = @turns.length ? @turns.at(-1).turn : 0
+  let @snapshot = { checkpoint: @last.ref, calls: @calls, turn: @turn, "submission"?: @current, "final"?: @final,
+                    "context"?: @marks.length ? @eventRef(@grant.session, @marks.at(-1)) : null }
+  => { status: "ok", events: @rows, snapshot: @snapshot }
+]
+
+export { @projectSlot, @projection }

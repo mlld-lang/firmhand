@@ -32,11 +32,18 @@ def configure_api(tmp_path, monkeypatch, provider, url, **options):
     monkeypatch.setenv("FIXTURE_KEY", secrets.token_urlsafe())
 
 
-def read_history(directory, query=None, *, role="owner", attempts=(), session=None):
+def read_history(directory, query=None, **options):
+    return read_view(directory, "readHistory", "@input.sdk.session, @input.sdk.query", query, **options)
+
+
+def application_view(directory, **options):
+    return read_view(directory, "applicationView", "@input.sdk.session", None, **options)
+
+
+def read_view(directory, function, args, query, *, role="owner", attempts=(), session=None, source="offline.mld"):
     # Fresh process, no provider, workspace runner, or host module to receive a callback.
-    module = json.dumps(str(run.AGENT_DIR / "offline.mld"))
-    script = (f'import {{ @readHistory }} from {module}\n'
-              '=> @readHistory(@input.sdk.session, @input.sdk.query)')
+    module = json.dumps(str(run.AGENT_DIR / source))
+    script = f"import {{ @{function} }} from {module}\n=> @{function}({args})"
     meta = json.loads((directory / ".state/meta.json").read_text())
     grant = dict(session=directory.name, role=role, attempts=attempts, cache=meta["session_id"])
     payload = dict(session=session or directory.name, query=query or {"op": "calls"}, recipient=grant if role else None)

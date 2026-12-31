@@ -202,6 +202,10 @@ def pending_tape(directory, binary, *, fault=None, legacy=False, marked=False):
         failed = result(1, outcome="failed", error="rejected")
         proof = event("receipt", **(old if fault == "stale receipt" else current))
         history.record([failed] if legacy or fault == "missing receipt" else [failed, proof])
+        if fault == "interrupt before skip":
+            decision = dict(kind="interrupt_requested", instance="live", interaction="one", turn=2, slot=1)
+            history.record([dict(kind="event", type="firmhand.lifecycle", data=decision)])
+            return
         if fault == "duplicate result":
             history.record([earlier, proof])
         hidden = attempt(2, 2, "second")
