@@ -14,7 +14,10 @@ exe @persist(save, packet, binding = null) = [
 ]
 
 exe @messages(texts) = [
-  let @entries = for @text in @texts => { text: @text, images: [], before: [] }
+  let @entries = for @text in @texts [
+    let @message = @text.isString() ? { text: @text, images: [] } : @text
+    => { ...@message, before: [] }
+  ]
   => @submission(@entries, "", false, false, {}, true)
 ]
 
@@ -67,7 +70,8 @@ exe @openSession(start, input, save, read, image) = [
   }
   => {
     ...@start, host: { ...@start.host, id: @cache, prompt: @prompt }, items: @items, previous: @previous,
-    balance: @saved ? @balance : @start.balance, account: @input.account, save: @save, read: @read, image: @image
+    balance: @saved ? @balance : @start.balance, account: @input.account, save: @save, read: @read, image: @image,
+    "input_recovery"?: @saved.delivery
   }
 ]
 

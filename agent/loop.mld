@@ -1,3 +1,4 @@
+import { @sendInputs } from "./app/delivery.mld"
 import { @beginInteraction, @poll, @finishInteraction, @recordOutcome } from "./app/interaction.mld"
 import { @warming, @settled } from "./warm.mld"
 import { @turnLimit, @price } from "./usage.mld"
@@ -330,19 +331,22 @@ exe @turns(start, cfg, harness, services, control) = [
     if @limit => done @finishInteraction(@owner, @last, { status: @limit })
     let @live = @poll(@control, @owner, "request", @last + 1)
     if @live.phase == "stopping" => done @finishInteraction(@live, @last, { status: "interrupted" })
+    let @sending = @sendInputs(@control, @live, false)
     let @response = @request(@start, @cfg, @harness, @services, @prior, @balance)
-    if @response.stop => done @finishInteraction(@live, @last, @response.stop)
-    if @response.retry => continue { ...@response.retry, owner: @live }
+    if @response.stop => done @finishInteraction(@sending, @last, @response.stop)
+    if @response.retry => continue { ...@response.retry, owner: @sending }
+    let @witnessed = @sendInputs(@control, @sending, true)
+
     let @batch = @response.batch
     let @turn = @batch.turn
     let @empty = @batch.disposition == "empty"
     let @opened = @openBatch(@start, @cfg, @prior, @response, @harness != null, @services)
-    if @opened.stop => done @finishInteraction(@live, @turn, @opened.stop)
+    if @opened.stop => done @finishInteraction(@witnessed, @turn, @opened.stop)
     let @direct = @harness == null ? null : {
       harness: @harness, project: @start.projectPolicy, save: @start.save,
       withheld: @prior.withheld, limit: @start.options.tool_output_max_chars
     }
-    let @results = @dispatch(@turn, @response.calls, @cfg, @services, @direct, @response.cache, @control, @live)
+    let @results = @dispatch(@turn, @response.calls, @cfg, @services, @direct, @response.cache, @control, @witnessed)
     let @paid = @settled(@batch, @results.cache)
     let @saved = @commitBatch(@start, @cfg, @prior, @paid, @response, @results, @harness != null, @services)
     let @active = @results.owner
@@ -389,11 +393,16 @@ exe @drive(start, harness, services, control = null) = [
     if !@same || @accepted.phase != "running" || @cfg.chat || @start.series [
       bail "Expected one accepted interaction at the current checkpoint"
     ]
-    @beginInteraction(@control)
+    let @writer = @start.standalone ? @start.save : @services.input_evidence
+    let @private = { ...@control, write: @writer, account: @start.account ?? @control.account }
+    if !@private.account || @control.receipt.status != "accepted" || @control.receipt.op != "submit" ||
+       @control.receipt.input_id != @accepted.submission [ bail "Unbound submission" ]
+    let @saved = @beginInteraction(@private, @start.input_recovery ?? @control.recovery)
+    let @result = @turns(@start, @cfg, @harness, @services, { ...@private, state: @saved })
+    if @result.outcome [ @recordOutcome(@control.save, @result.outcome) ]
+    => @result
   ]
-  let @result = @turns(@start, @cfg, @harness, @services, @control)
-  if @control && @result.outcome [ @recordOutcome(@control.save, @result.outcome) ]
-  => @result
+  => @turns(@start, @cfg, @harness, @services, null)
 ]
 
 export { @drive }

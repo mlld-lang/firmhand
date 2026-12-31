@@ -26,65 +26,78 @@ def commands(request, project, handoff, host_env, tmp_path, monkeypatch):
     module = "command-owner.mld"
     fixture = Path(__file__).with_name(module).read_text().replace("LOG_PATH", json.dumps(str(log)))
     start = 'import { @enter, @transport, @leave } from "./command-owner.mld"\n'
+
     # Both submit gates run under the writer lock, after account and project verification.
-    if request.param == "fray":
-        entry = root / "workspace.mld"
-        source = entry.read_text().replace("const @start = @openSession", '''
+    def install(owner):
+        imports = start
+        if owner == "fray":
+            entry = root / "workspace.mld"
+            source = entry.read_text().replace("const @start = @openSession", '''
 const @accepted = @enter(@data.id, @data.meta.session_id, @data.restored.turn ?? 0,
                          @data.args.session, @initial.questions[0])
 const @control = @transport(@accepted, @save)
 const @start = @openSession''')
-        source = source.replace("@harness, null)", "@harness, null, @control)")
-        source = source.replace("=> { ...@result, session:", "@leave(@result, @save)\n=> { ...@result, session:")
-    else:
-        # Bind the private control's save capability only on this disposable host.
-        monkeypatch.setitem(driver.HOSTED.functions, "lifecycle", ["wire"])
+            source = source.replace("@harness, null)", "@harness, null, @control)")
+            source = source.replace("=> { ...@result, session:", "@leave(@result, @save)\n=> { ...@result, session:")
+        else:
+            # Bind the private control's save capability only on this disposable host.
+            monkeypatch.setitem(driver.HOSTED.functions, "lifecycle", ["wire"])
 
-        class Batch(driver.HostedBatch):
-            def __call__(self, name, arg):
-                if name == "lifecycle" and not self.closing and not self.awaiting:
-                    return self.service(name, arg)
-                return super().__call__(name, arg)
+            class Batch(driver.HostedBatch):
+                def __call__(self, name, arg):
+                    if name == "lifecycle" and not self.closing and not self.awaiting:
+                        return self.service(name, arg)
+                    return super().__call__(name, arg)
 
-        monkeypatch.setattr(driver, "HostedBatch", Batch)
-        start += 'import { @lifecycle } from @firmhand/driver\n'
+            monkeypatch.setattr(driver, "HostedBatch", Batch)
+            imports += 'import { @lifecycle } from @firmhand/driver\n'
 
-        class Owner(driver.Driver):
-            def host_service(self, name, value, deadline):
-                if name == "lifecycle":
-                    records = json.loads(value)["records"]
-                    assert all(row["type"] == "firmhand.lifecycle" for row in records)
-                    self.history.record(records)
-                    return True
-                return super().host_service(name, value, deadline)
+            class Owner(driver.Driver):
+                def host_service(self, name, value, deadline):
+                    if name == "lifecycle":
+                        records = json.loads(value)["records"]
+                        assert all(row["type"] == "firmhand.lifecycle" for row in records)
+                        self.history.record(records)
+                        return True
+                    return super().host_service(name, value, deadline)
 
-            def submit(self, messages, **kwargs):
-                if not hasattr(self, "entry"):
-                    session = self.host.h.name
-                    self.entry = self.history.pure(
-                        module, "enter", session=session, turn=self.host.meta["turn"],
-                        cache=self.host.meta["session_id"], requested=session if self.followup else None,
-                        text=messages[0].text,
-                    )
-                return super().submit(messages, **kwargs)
+                def submit(self, messages, **kwargs):
+                    if not hasattr(self, "entry"):
+                        session = self.host.h.name
+                        self.entry = self.history.pure(
+                            module, "enter", session=session, turn=self.host.meta["turn"],
+                            cache=self.host.meta["session_id"], requested=session if self.followup else None,
+                            text=messages[0].text.removesuffix("\n"),
+                        )
+                    return super().submit(messages, **kwargs)
 
-            def settings_inputs(self):
-                return dict(super().settings_inputs(), accepted=self.entry)
+                def settings_inputs(self):
+                    entry = dict(self.entry, account=self.bound_tag, recovery=self.input_recovery)
+                    return dict(super().settings_inputs(), accepted=entry)
 
-        monkeypatch.setattr(driver, "Driver", Owner)
-        entry = root / "hosted-agent.mld"
-        source = entry.read_text().replace(
-            "@drive(@input.sdk, null, @services)",
-            "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted, @lifecycle))",
-        )
-        source = source.replace("const @discard =", "@leave(@result, @lifecycle)\nconst @discard =")
-    entry.write_text(start + source)
+            monkeypatch.setattr(driver, "Driver", Owner)
+            entry = root / "hosted-agent.mld"
+            source = entry.read_text().replace(
+                "@drive(@input.sdk, null, @services)",
+                "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted, @lifecycle))",
+            )
+            source = source.replace("const @discard =", "@leave(@result, @lifecycle)\nconst @discard =")
+        entry.write_text(imports + source)
 
-    def run(script, *, session=None, task="Begin.", status="completed", code=0):
+    installed = set()
+
+    def run(script, *, session=None, task="Begin.", status="completed", code=0, opposite=False):
+        owner = request.param
+        if opposite:
+            owner = "fray" if owner == "terminal" else "terminal"
+        if owner not in installed:
+            install(owner)
+            installed.add(owner)
+
         log.unlink(missing_ok=True)
         (root / module).write_text(fixture.replace("SCRIPT", json.dumps(script)))
         _, sessions = handoff
-        if request.param == "fray":
+        if owner == "fray":
             command = writer_command("fray", sessions, task)
             if session:
                 command.extend(["--resume", session.name])
@@ -111,7 +124,110 @@ const @start = @openSession''')
     return run
 
 
+@pytest.mark.parametrize("sent", [False, True])
+def test_opposite_owner_recovers_first_input_without_replaying(commands, handoff, sent):
+    server, _ = handoff
+    server.script = [[fakes.say("Received")], [fakes.say("Fresh")]]
+    if sent:
+        session, (accepted, outcome) = commands({}, task="Original.")
+    else:
+        script = {"request:1:0": [dict(op="interrupt")]}
+        session, (accepted, _, outcome) = commands(script, task="Original.", status="stopped", code=130)
+    key = accepted["input_id"]
+    expected = dict(delivered=[key] if sent else [], uncertain=[],
+                    drafts=[] if sent else [dict(input_id=key, text="Original.", images=[])])
+    assert outcome["delivery"] == expected and len(server.requests) == int(sent)
+    _, (opened, fresh, final) = commands({}, session=session, task="New.", opposite=True)
+    assert opened["instance"] != accepted["instance"] and opened["delivery"] == expected
+    assert final["delivery"]["delivered"] == [fresh["input_id"]] and fresh["input_id"] != key
+    assert len(server.requests) == int(sent) + 1 and key not in str(server.requests)
+    assert str(server.requests[-1]["input"]).count("Original.") == int(sent)
+    assert server.requests[-1]["input"][-1] == hosts.message("New.")
+
+
+def test_recovery_is_scoped_to_host_session_and_cache(launch, agent_mlld):
+    def acceptance(key, session="original", cache="cache", producer="host"):
+        data = dict(input_id=key, session=session, cache=cache, phase="accepted", text="same", images=[],
+                    instance="private", account_tag="account", interaction="interaction")
+        return dict(producer=producer, payload=dict(data=data))
+
+    events = [acceptance("one"), acceptance("other", session="fork"), acceptance("decoy", cache="wrong"),
+              acceptance("untrusted", producer="tool"), acceptance("two")]
+    with driver.pinned_project(driver.AGENT_DIR), closing(driver.History(agent_mlld, driver.AGENT_DIR)) as history:
+        result = history.pure("app/delivery.mld", "restoreInputs", events=events, session="original", cache="cache")
+        assert [draft["input_id"] for draft in result["view"]["drafts"]] == ["one", "two"]
+        assert not history.pure("app/delivery.mld", "restoreInputs", events=events, session="fork", cache="other")
+        for phase, attempt in (("sending", "real"), ("delivered", "stale")):
+            event = acceptance("unused")
+            event["payload"]["data"].update(phase=phase, attempt=attempt, ids=["one", "two"])
+            events.append(event)
+        with pytest.raises(driver.HistoryError):
+            history.pure("app/delivery.mld", "restoreInputs", events=events, session="original", cache="cache")
+
+
+
+def test_steered_images_are_forwarded_once_in_order(commands, handoff):
+    server, _ = handoff
+    server.script = [[fakes.say("Ready")], [fakes.call("mlld", 1, source="show 1")], [fakes.say("Done")]]
+    session, _ = commands({})
+    snapshots = [driver.imagefiles.store(session, b"\x89PNG\r\n\x1a\n" + data) for data in (b"two", b"one")]
+    parts = [dict(type="input_image", image_url=url, detail="auto") for url in snapshots]
+    steer = dict(op="steer", text="Look.", images=parts)
+    _, (_, submitted, accepted, outcome) = commands({"batch:2:1": [steer]}, session=session, task="Inspect.")
+    ids = [submitted["input_id"], accepted["input_id"]]
+    assert outcome["delivery"] == dict(delivered=ids, drafts=[], uncertain=[])
+    assert len(server.requests) == 3 and not any(key in str(server.requests) for key in ids)
+    content = server.requests[-1]["input"][-1]["content"]
+    assert content[0]["text"] == "Look."
+    assert [p["image_url"] for p in content[1:]] == [driver.imagefiles.snapshot_url(session, s) for s in snapshots]
+
+
+def test_unsent_steers_return_in_order_with_images(commands, handoff):
+
+    server, _ = handoff
+    server.script = [[fakes.say("Ready")], [fakes.call("mlld", 1, source="show 1")], [fakes.say("Fresh")]]
+    session, _ = commands({})
+    parts = [dict(type="input_image", image_url=driver.imagefiles.store(session, b"\x89PNG\r\n\x1a\n" + data),
+                  detail="auto") for data in (b"one", b"two")]
+    messages = [dict(op="steer", text="Repeated.", images=images) for images in (parts, parts[::-1])]
+    script = {"batch:2:1": messages, "request:3:0": [dict(op="interrupt")]}
+    _, records = commands(script, task="Follow up.", session=session, status="stopped", code=130)
+    _, submitted, first, second, _, outcome = records
+    drafts = [dict(input_id=r["input_id"], text=m["text"], images=m["images"])
+              for r, m in zip((first, second), messages)]
+    assert outcome["delivery"] == dict(drafts=drafts, delivered=[submitted["input_id"]], uncertain=[])
+    _, (opened, _, _) = commands({}, session=session, task="Fresh.", opposite=True)
+    assert opened["delivery"] == outcome["delivery"]
+    assert len(server.requests) == 3
+    inputs = [request["input"] for request in server.requests]
+    assert "Repeated." not in str(inputs) and "input_image" not in str(inputs)
+
+
+def test_ambiguous_request_is_not_replayed_after_handoff(commands, handoff, monkeypatch):
+    server, _ = handoff
+    server.script = [[fakes.say("Lost")], [fakes.say("Fresh")]]
+
+    def lose_reply(handler, events):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fakes, "send_sse", lose_reply)
+        session, (accepted, outcome) = commands({}, task="Unconfirmed.", status="failed", code=1)
+    assert outcome["delivery"] == dict(drafts=[], delivered=[], uncertain=[accepted["input_id"]])
+    count = len(server.requests)
+    assert count == 1 and "Unconfirmed." in str(server.requests[0]["input"])
+    server.script = [[fakes.say("Fresh")]]
+    _, (opened, _, _) = commands({}, session=session, task="Fresh.", opposite=True)
+    assert opened["delivery"] == outcome["delivery"]
+    assert len(server.requests) == count + 1 and "Unconfirmed." not in str(server.requests[-1])
+
+
 def test_steer_between_slots(commands, handoff, agent_mlld):
+
+
     server, _ = handoff
     first = fakes.call("mlld", 1, source='append "first" to "effects"')
     skip = fakes.call("mlld", 2, source='append "wrong" to "effects"')
@@ -129,6 +245,9 @@ def test_steer_between_slots(commands, handoff, agent_mlld):
     assert one["status"] == two["status"] == "accepted" and one["input_id"] != two["input_id"]
     assert submit["interaction"] == one["interaction"] == two["interaction"]
     assert outcome["reason"] == "done" and outcome["turn"] == 3
+    ids = [row["input_id"] for row in (submit, one, two)]
+    assert outcome["delivery"] == dict(delivered=ids, drafts=[], uncertain=[])
+    assert not any(key in str(server.requests) for key in ids)
     assert Path("effects").read_text() == "first\nsecond\n"
     initial, redirected, final = server.requests
     assert "Redirect." not in str(initial) and "Wrong." not in str(server.requests)

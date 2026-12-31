@@ -325,7 +325,8 @@ class History:
         # Only the packaged script is executable. The virtual path resolves the tape within this session.
         # Pin imports to the installation, not a namesake file beside the tape.
         script = (project() / "history.mld").read_text(encoding="utf-8")
-        for module in ("transcript.mld", "titles.mld", "usage.mld", "events.mld", "batch-evidence.mld"):
+        for module in ("transcript.mld", "titles.mld", "usage.mld", "events.mld", "batch-evidence.mld",
+                       "app/delivery.mld"):
             script = script.replace(f'"./{module}"', json.dumps(str(project() / module)))
         result = self.request("process", timeout_s=REPLAY_TIMEOUT_S, script=script,
                               filePath=str(self.directory / "history.mld"),

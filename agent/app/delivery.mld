@@ -1,0 +1,81 @@
+>> Only the private lock holder writes these facts. A user message on tape is not a dispatch receipt.
+exe @inputView(rows) = [
+  let @drafts = for @row in @rows if @row.phase == "accepted" [
+    => { input_id: @row.input_id, text: @row.text, images: @row.images }
+  ]
+  let @uncertain = for @row in @rows if @row.phase == "sending" => @row.input_id
+  let @delivered = for @row in @rows if @row.phase == "delivered" => @row.input_id
+  => { drafts: @drafts, uncertain: @uncertain, delivered: @delivered }
+]
+
+>> Dispatch a group under one fresh attempt. A transport retry does not erase an earlier ambiguous send.
+exe @advanceInputs(rows, fact) = [
+  if @fact.phase == "accepted" [
+    if !@fact.input_id || @rows.some(@item.input_id == @fact.input_id) || !@fact.images.isArray() [
+      bail "Invalid input acceptance"
+    ]
+    => [...@rows, @fact]
+  ]
+  let @ids = @rows.filter(@item.phase != "delivered").map(@item.input_id)
+  if !@ids.length || @ids != @fact.ids || !@fact.attempt || !["sending", "delivered"].includes(@fact.phase) [
+    bail "Invalid input attempt"
+  ]
+  let @pending = @rows.filter(@item.phase != "delivered")
+  if @fact.phase == "delivered" && @pending.some(@item.phase != "sending" || @item.attempt != @fact.attempt) [
+    bail "Mismatched input receipt"
+  ]
+  => for @row in @rows => match [
+    @row.phase == "delivered" => @row
+    * => { ...@row, phase: @fact.phase, attempt: @fact.attempt }
+  ]
+
+]
+
+exe @recordInput(control, state, change) = [
+  let @fact = { ...@change, session: @state.session, cache: @state.cache, instance: @state.instance,
+                interaction: @state.interaction, account_tag: @control.account }
+  let @rows = @advanceInputs(@state.inputs ?? [], @fact)
+  let @event = { kind: "event", type: "firmhand.input", data: @fact }
+  let @packet = { records: [@event] } | @pretty
+  let @ack = @control.write(@packet)
+  if @ack != @event [ bail "Missing durable input receipt" ]
+  => { ...@state, inputs: @rows }
+]
+
+exe @acceptInput(control, step) = [
+  if @step.receipt.status != "accepted" [ => @step.state ]
+  let @row = @step.input
+  if @row.input_id != @step.receipt.input_id || @step.receipt.interaction != @step.state.interaction [
+    bail "Invalid input correlation"
+  ]
+  => @recordInput(@control, @step.state, { ...@row, phase: "accepted" })
+]
+
+exe @sendInputs(control, state, commit) = [
+  if !@control [ => @state ]
+  let @group = @state.inputs.filter(@item.phase != "delivered")
+  if !@group.length [ => @state ]
+  let @attempt = @commit ? @state.sending : @uuid()
+  let @fact = { phase: @commit ? "delivered" : "sending", ids: @group.map(@item.input_id), attempt: @attempt }
+  let @sent = @recordInput(@control, @state, @fact)
+  => { ...@sent, sending: @commit ? null : @attempt }
+]
+
+>> A fork can share the tape prefix but never inherits the parent's pending submissions.
+exe @restoreInputs(events, session, cache) = [
+  let @facts = for @event in @events if @event.producer == "host" => @event.payload.data
+  let @own = @facts.filter(@item.session == @session && @item.cache == @cache)
+  if !@own.length [ => null ]
+  let @last = @own.at(-1)
+  let @current = @own.filter(@item.interaction == @last.interaction)
+  let @rows = loop(endless) [
+    let @prior = @input ?? { index: 0, rows: [] }
+    if @prior.index == @current.length => done @prior.rows
+    let @fact = @current[@prior.index]
+    if @fact.instance != @last.instance || @fact.account_tag != @last.account_tag [ bail "Mixed input owners" ]
+    continue { index: @prior.index + 1, rows: @advanceInputs(@prior.rows, @fact) }
+  ]
+  => { account_tag: @last.account_tag, view: @inputView(@rows) }
+]
+
+export { @acceptInput, @sendInputs, @inputView, @restoreInputs }

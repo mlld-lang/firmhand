@@ -32,7 +32,7 @@ if @reading [
   let @source = @script.split(@marker).join(`from ${@import}`)
   let @working = { draft_turn: @meta.draft_turn, draft_prefix: @meta.draft_prefix }
   let @readParams = { filePath: `${@directory}/history.mld`, script: @source, tape: false,
-                      payload: { session: @key, recover: true, working: @working } }
+                      payload: { session: @key, recover: true, working: @working, source: { id: @launch.id } } }
   show @key
   => { method: "process", id: 1, params: @readParams }
 ]
@@ -45,7 +45,9 @@ const @snapshot = @isResume ? <@history> : null
 if @isResume && !@snapshot.result.output [ bail "Cannot replay verified session history" ]
 const @encoded = @snapshot.result.output ?? "null"
 const @restored = @encoded | @parse.strict
-if @isResume && (!@restored.turn || @restored.turn != @meta.turn || !@meta.session_id.match(/^[0-9a-f]{32}$/)) [
+const @initial = @restored.turn == 0 && @restored.delivery != null
+if @isResume && ((!@restored.turn && !@initial) || @restored.turn != @meta.turn ||
+                 !@meta.session_id.match(/^[0-9a-f]{32}$/)) [
   bail "Session metadata and the last completed turn disagree"
 ]
 const @base = @input.env.MLLD_FIRMHAND_ACCOUNT

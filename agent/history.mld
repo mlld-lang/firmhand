@@ -2,6 +2,7 @@ import { @editMarker, @replayAssistant, @scriptEvent, @resultEvent } from "./eve
 import { @userItem } from "./transcript.mld"
 import { @branchInfo } from "./titles.mld"
 import { @paired, @toolItem, @slot } from "./batch-evidence.mld"
+import { @restoreInputs } from "./app/delivery.mld"
 import { @rounded } from "./usage.mld"
 >> Rebuild a committed working context. Never execute recorded tools or trust edits as host events.
 tape @history = { name: "history" }
@@ -84,7 +85,7 @@ exe @recover(query, opening, reply, tail, restored) = [
     bail "Invalid pending assistant turn"
   ]
   >> A steering or interrupt decision at a batch gate is not evidence of another dispatch or receipt.
-  let @host = @tail.filter(@item.producer == "host")
+  let @host = @tail.filter(@item.producer == "host" && @item.type != "firmhand.input")
   let @events = for @event in @host [
     if @event.type == "firmhand.lifecycle" [
       let @data = @event.payload.data
@@ -256,14 +257,25 @@ exe @resumeWindow(saved, file) = [
 ]
 
 const @args = @input.sdk
-const @saved = @restore(@args.session, @args.turn, @args.branch, @args.recover, @args.source)
-const @opening = @args.working && @saved.turn ? @resumeWindow(@saved, @args.working) : null
+const @inputQuery = { host: "firmhand", session: @args.session, type: "firmhand.input" }
+const @pendingInputs = @args.recover ? @history.select(@inputQuery) : []
+const @fileMeta = @pendingInputs.length ? <.state/meta.json> : null
+const @session = @args.source.id ?? @args.session
+const @delivery = @pendingInputs.length ? @restoreInputs(@pendingInputs, @session, @fileMeta.session_id) : null
+const @checkpoint = @restore(@args.session, @args.turn, @args.branch, @args.recover, @args.source)
+>> A first submission can stop before there is any assistant checkpoint. Never adopt the saved prompt as context.
+const @empty = @delivery && @checkpoint.status == "missing" && @fileMeta.turn == 0 && @delivery.account_tag
+const @zero = { items: [], withheld: [] }
+const @first = { turn: 0, account_tag: @delivery.account_tag }
+const @saved = @empty ? @resume(@zero, @first, {}, false, null, true) : @checkpoint
+
+const @opening = @args.working && @saved.turn != null ? @resumeWindow(@saved, @args.working) : null
 >> Policy is never rewound. A branch owner appends its own binding after copying the conversation prefix.
 const @owners = @args.recover || @args.branch ? @history.select({
   host: "firmhand", session: @args.session, type: "firmhand.project"
 }) : []
 const @evidence = @owners.length ? @owners.at(-1).payload.data : null
-const @restored = { ...@saved, "window"?: @opening, "project"?: @evidence }
+const @restored = { ...@saved, "window"?: @opening, "project"?: @evidence, "delivery"?: @delivery }
 
 if @args.timeline && @restored.status != "missing" [
   => { ...@restored, timeline: @timeline(@args.session) }
