@@ -1758,11 +1758,11 @@ function showEvent(ev) {
       break;
     }
     case "input_uncertain":
-      add(el("div", "receipt err", `${ev.count} input(s) may have been delivered. Not resent.`));
+      showUncertain(ev.count);
       break;
     case "steering_uncertain":
       removeWaiting(ev);
-      add(el("div", "receipt err", "Steering delivery uncertain. Not resent: " + ev.text));
+      add(el("div", "receipt uncertain", "Steering delivery uncertain. Not resent: " + ev.text));
       break;
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
@@ -2033,6 +2033,11 @@ function withLinks(node, text) {
     node.append(a);
   }
   return node;
+}
+
+function showUncertain(count) {
+  const inputs = count === 1 ? "1 input" : `${count} inputs`;
+  add(el("div", "receipt uncertain", `${inputs} may have been delivered. Not resent.`));
 }
 
 function drawHistory(history, busy = false) {
@@ -3655,7 +3660,7 @@ async function openSession(id, carry = false) {
   setState(null);
   drawHistory(data.history, atWork(data.state));
   if (data.delivery?.uncertain?.length) {
-    add(el("div", "receipt err", `${data.delivery.uncertain.length} input(s) may have been delivered. Not resent.`));
+    showUncertain(data.delivery.uncertain.length);
   }
   for (const draft of data.delivery?.drafts || []) {
     const row = el("div", "receipt", "Not sent: " + draft.text + " ");
