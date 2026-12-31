@@ -70,9 +70,9 @@ const @plugins = [
 export { @plugins }
 ```
 
-Prefer directly exported objects over factories. This keeps settings separate from user choices such as `required`
-and preserves access to module-private helpers on the tested builds
-(see [mlld #757](https://github.com/mlld-lang/mlld/issues/757)).
+Prefer directly exported objects to keep settings separate from user choices such as `required`. A factory can
+also return callbacks: on the [minimum build][baseline] they retain access to their defining module's private
+constants and helpers ([mlld #757](https://github.com/mlld-lang/mlld/issues/757)).
 
 ### Resolving registrations
 
@@ -188,9 +188,13 @@ host. Never migrate live handles, pending questions or credentials with the sess
 
 `init.mld` and its imports are one program. Fail startup for that instance on syntax errors, missing imports,
 invalid settings or malformed callbacks. Identify the import or registration and report the underlying error.
-An explicit `bail` ends the execution, even in a hook. Do not build a fallback loader or supervise each plugin
-separately. Keep module top levels declarative; perform fallible setup in initialization and handle recoverable
-errors with ordinary mlld `try`.
+Do not build a fallback loader or supervise each plugin separately. Keep module top levels declarative;
+perform fallible setup in initialization and handle recoverable errors with ordinary mlld `try`.
+
+Native mlld operation hooks differ from Firmhand lifecycle callbacks. An ordinary hook error warns and execution
+continues. An explicit `bail` in the hook or a helper ends execution even inside a `try` around the operation
+([mlld #756](https://github.com/mlld-lang/mlld/issues/756)). A before-hook can prevent the operation; an after-hook
+cannot undo its effects. Never replay a write just because the enclosing script failed.
 
 The user, not the author, chooses whether a plugin is **required**. This governs operational availability, not
 whether invalid code loads. On resume reconcile remembered requirements with current registrations. Treat a
@@ -337,8 +341,7 @@ These opt-in examples come after Opgate and workspace history. Test both offline
 
 Open questions:
 
-- Finalize registration IDs, shipped defaults and migration from JSON. Confirm native hook `bail` semantics
-  ([mlld #756](https://github.com/mlld-lang/mlld/issues/756)); do not assume observer errors are always contained.
+- Finalize registration IDs, shipped defaults and migration from JSON.
 - Verify boxed MCP lifetime and private binding to Opgate's unlisted `opgate_log_event`. The audited client
   identifies as `mlld` and discovers listed tools. Test real authorization and reconnection without exposing it.
 - Verify how trusted mlld callbacks consume child operation reviews without host-specific dispatch. Set deadline

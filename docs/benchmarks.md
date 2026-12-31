@@ -1,9 +1,10 @@
 # Benchmark runs (Harbor)
 
 `firmhand.integrations.harbor:FirmhandAgent` uploads the packaged standalone mlld agent. No Python or Firmhand
-installation is needed in the task image. Put mlld (merged #758, `9a16f295b0` or newer) on its PATH, or pass
+installation is needed in the task image. Put mlld (merged #762, `8b40a74ffd` or newer) on its PATH, or pass
 `--ak mlld_binary=/host/path/to/mlld` to upload an executable built for the **container's** OS, architecture and
-libc. The image needs a POSIX shell, standard Unix utilities, `sha256sum` and `flock` (or Perl).
+libc. Harbor uploads one file: if `mlld` is a wrapper, supply the `mlld-cli` binary instead. The image needs
+a POSIX shell, standard Unix utilities, `sha256sum` and `flock` (or Perl).
 
 Use a Python 3.12+ virtual environment on the benchmark host. From the root of a trusted Firmhand checkout,
 install this checkout alongside Harbor. Replace the example task directory and proxy URL with your own:

@@ -87,7 +87,7 @@ def test_core_and_browser_use_the_same_pinned_minimum_mlld():
     build = job(source, "mlld")
     assert "repository: mlld-lang/mlld" in build and "persist-credentials: false" in build
     revision = re.search(r"MLLD_REV: ([a-f0-9]{40})\b", build).group(1)
-    for doc in ("README.md", "agent/README.md"):
+    for doc in ("README.md", "agent/README.md", "docs/benchmarks.md", "docs/native-application.md"):
         assert revision[:10] in (ROOT / doc).read_text()
     assert "cargo build --locked --release -p mlld-cli" in build
     assert "actions/upload-artifact@" in build

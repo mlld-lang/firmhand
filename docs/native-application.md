@@ -165,11 +165,12 @@ Conflicting bindings stop the read. Treat host errors as unavailable; never forw
 
 ## Runtime baseline
 
-[mlld #758](https://github.com/mlld-lang/mlld/pull/758) merged as `9a16f295b0`. This is the minimum build for
+[mlld #762](https://github.com/mlld-lang/mlld/pull/762) merged as `8b40a74ffd`. This is the minimum build for
 both hosts. It includes [#752](https://github.com/mlld-lang/mlld/pull/752), which accounts for untrusted
 `log`, stderr and `bail` diagnostics on the project session, not just stdout. A clean result or untrusted data
 written only to a file does not by itself influence the next check. The parent can still restrict both results.
 
+- **Live imports:** mlld can reuse parsed source across live requests, not evaluated modules or policy decisions.
 - **Working directory:** use `commandCwd: "invocation"` for live requests and `workspaceRun.invocationDirectory`
   for child files and commands. Neither moves the project policy root. The outer setting does not configure the child.
 - **Output:** `@mlld/run` supports `{ effects: true }` for ordered output and stderr, including output before failure,
