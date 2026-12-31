@@ -540,7 +540,7 @@ class Driver(WorkspaceTools):
         if name == "sdk_request" and self.link and self.link.sdk:
             if not isinstance(value, dict) or set(value) != {"model", "prompt", "events", "tools", "effort"}:
                 raise Stop("Unexpected SDK request from agent.mld")
-            response = self.link.call_sdk(value)
+            response = self.link.call_sdk(value, private_report=self.auxiliary is None and not self.diagnostic)
             limit = response.get("_provider_context_window")
             if self.auxiliary is None and limit is not None:
                 self.apply_window({"model": self.host.cfg["model"], "limit": limit})

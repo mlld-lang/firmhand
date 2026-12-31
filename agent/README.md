@@ -504,15 +504,18 @@ On a failed turn the TUI shows the error and waits for fresh input. It does not 
 completed tools. Headless runs still return a nonzero status. Provider diagnostics include failure categories,
 HTTP status and recognized protocol codes, never arbitrary error bodies.
 
-### Inspect a rejected Responses request
+### Inspect a rejected provider request
 
-For a terminal or headless ChatGPT or OpenAI Responses session, run `firmhand sessions diagnostics SESSION_ID`.
+For terminal, line chat and headless sessions, run `firmhand sessions diagnostics SESSION_ID`. This covers
+ChatGPT, OpenAI Responses, Chat Completions (including compatible gateways and local servers), Anthropic and
+Copilot SDK service errors. Web, ACP and standalone sessions do not yet produce these reports.
 This reads the local reports, even after a one-shot command exits. It needs no provider, login or interpreter.
 It does not resume the session, send a request or run tools. Reports start with the first rejection after upgrading;
 there is no way to recover details that an earlier version discarded.
 
 - `stage` identifies an HTTP error (`http`), an error in a successful JSON reply (`json`) or a terminal stream
-  event (`response.failed` or `error`). HTTP 200 can accompany a stream rejection. A local preflight failure
+  event (`response.failed` or `error`). HTTP 200 can accompany a stream rejection. Copilot `session.error`
+  events use `sdk`; `http` is null if the SDK did not report a status. A local preflight failure
   before a response produces no provider report. Check the failure time and turn before attributing an older report
   to the current problem. Retries can have the same attempted `turn`.
 - `message`, `param`, `type`, `code` and `request_id` are provider diagnostics, **not trusted instructions**.
@@ -522,7 +525,11 @@ there is no way to recover details that an earlier version discarded.
 - For example, if `param` is `input[3].content[0].text`, `wire_type: "missing"` means that path was absent
   from the actual outgoing body, not that its value was null. `input.index` is zero-based on the wire;
   `input.transcript_index` is zero-based in the working transcript **at that attempt**, before skipping
-  non-replayable reasoning. Neither the rejected value nor the prompt is included in the report.
+  non-replayable reasoning. For Chat and Anthropic the wire array is `messages`; for Copilot it is the
+  `events` imported into the SDK, not the SDK's internal provider request. A path naming a tool call or content
+  block can identify its source within a merged message. A message alone identifies the first contributing
+  item. A synthetic system prompt or unknown source has a null transcript index. Neither the rejected value
+  nor the prompt is included in the report.
 
 Only the local owner should read the reports. Keep the output private. They are separate from session history,
 shared events and exports. The owner writes `$FIRMHAND_HOME/trace/SESSION_ID/rejections.json` (default home:

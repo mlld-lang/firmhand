@@ -67,16 +67,23 @@ exe @partialCalls(output, completed) = [
   => @calls.some(!@completed || (@item.status != null && @item.status != "completed"))
 ]
 
-exe @reporter(cfg, items, body) = [
+exe @responseSource(report, index, parts) = [
+  let @sources = for @it in @report.items if @replayable(@it) => @it.mx.index
+  => @sources[@index]
+]
+
+exe @reporter(cfg, items, body, source = null) = [
   if !@cfg.report [ => @cfg ]
-  => { ...@cfg, report: { save: @cfg.report, items: @items, body: @body } }
+  let @report = { save: @cfg.report, provider: @cfg.provider ?? "chatgpt", items: @items, body: @body,
+                  cfg: @cfg, source: @source ?? @responseSource }
+  => { ...@cfg, report: @report }
 ]
 
 >> A failed diagnostic must never turn a permanent rejection into a retryable transport failure.
 exe @rejected(body, http, advice, stage, response, report) = [
   let @failurePlan = @failure(@body, @http, @advice)
   if @report [
-    let @attempt = try @recordRejection(@report, @body, @stage, @response.status, @response.headers, @replayable)
+    let @attempt = try @recordRejection(@report, @body, @stage, @response.status, @response.headers)
   ]
   => @failurePlan
 ]

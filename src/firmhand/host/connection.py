@@ -177,12 +177,14 @@ class Connection:
         if self.key() != self.access:
             raise Stop("Provider credential changed during the session; stopped before sending.")
 
-    def call_sdk(self, body):
+    def call_sdk(self, body, *, private_report=False):
         self.check()
         try:
-            return self.sdk.request("call", {**body, "expected_login": self.identity})
+            return self.sdk.request("call", {**body, "expected_login": self.identity, "private_report": private_report})
         except copilot.CopilotError as error:
-            # SDK errors can echo request content. Only pass the numeric status to the retry planner.
+            # Never expose exception text. Only session.error has structured provider details.
+            if private_report and error.rejection:
+                return {"http": error.status, "_rejection": error.rejection}
             return {"http": error.status}
 
     def inputs(self):

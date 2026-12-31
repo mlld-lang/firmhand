@@ -64,6 +64,27 @@ def check_policy(snapshot: Any) -> None:
                            "Copilot client instead.", 403)
 
 
+def service_error(data: dict) -> CopilotError:
+    # The SDK can attach headers, exceptions and complete requests. Only bounded service fields are
+    # eligible for the private projection; never interpolate any of them into the public exception.
+    status = data.get("statusCode")
+    if isinstance(status, str) and status.isascii() and status.isdigit() and len(status) == 3:
+        status = int(status)
+    if type(status) is not int or not 100 <= status <= 599:
+        status = None
+    fields = {"type": data.get("errorType"), "code": data.get("errorCode", data.get("code")),
+              "message": data.get("message"), "param": data.get("param", data.get("path")),
+              "request_id": data.get("requestId", data.get("request_id"))}
+    for key, value in fields.items():
+        if value is None or key == "code" and type(value) is int and 400 <= value <= 599:
+            continue
+        if not isinstance(value, str) or len(value) > 768:
+            fields[key] = "withheld"
+    return CopilotError("Copilot could not complete the request. Check the selected model, "
+                        "subscription, organization policies and network.", status or 400,
+                        rejection={"error": fields, "http": status})
+
+
 class Turn:
     def __init__(self, emit: Callable[[dict], Any]):
         self.emit = emit
@@ -109,10 +130,7 @@ class Turn:
             # The deliberate one-turn SDK limit is the handoff to Firmhand, not a failed model response.
             if data.get("errorType") == "max_tool_turns" and self.complete:
                 return
-            status = data.get("statusCode") or 400
-            # Service exceptions can contain headers, URLs or tokens. Only a fixed explanation crosses the pipe.
-            self.error = CopilotError("Copilot could not complete the request. Check the selected model, "
-                                      "subscription, organization policies and network.", status)
+            self.error = service_error(data)
             self.done.set()
         elif kind == "session.idle":
             self.done.set()
@@ -329,7 +347,10 @@ async def serve(emit: Callable[[dict], Any]) -> None:
                         raise CopilotError("Unknown Copilot adapter operation.")
                 emit({"result": result})
             except CopilotError as exc:
-                emit({"error": str(exc), "status": exc.status})
+                failure = {"error": str(exc), "status": exc.status}
+                if exc.rejection and operation == "call" and request.get("private_report"):
+                    failure["rejection"] = exc.rejection
+                emit(failure)
             except Exception:
                 emit({"error": "The Copilot SDK could not complete this operation. Check its runtime installation, "
                       "sign-in, model access and network; see docs/copilot.md.", "status": 400})

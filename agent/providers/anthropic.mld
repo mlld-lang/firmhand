@@ -1,5 +1,6 @@
+import { @messageSource } from "./diagnostics.mld"
 import { @display, @event, @readBlock, @progress } from "./sse.mld"
-import { @failure, @deployment, @inputText } from "./openai.mld"
+import { @rejected, @failure, @deployment, @inputText } from "./openai.mld"
 import { @mlldTool } from "../tools.mld"
 
 exe @part(block) = [
@@ -150,11 +151,24 @@ exe @nativePoints(messages, ends) = [
   => @recent.filter(@targets.includes(@item)).slice(0, 3 - @used.length).reverse()
 ]
 
-exe @anthropicBody(cfg, items) = [
+exe @modelFlags(cfg) = [
   let @name = @cfg.model.toLowerCase().replace(/^.*?claude-/, "claude-")
   let @old = @name.match(/^claude-(3|haiku-4-5|sonnet-4-[05]|opus-4-[015])/)
   let @new = @name.match(/^claude-(opus|sonnet|haiku|fable)-([6-9]|\d{2,})/)
   let @system = @new || @name.match(/^claude-(opus-5|opus-4-8|sonnet-5-5|haiku-5-5|fable-5|mythos)/)
+  => { old: @old, system: @system }
+]
+
+>> Thinking, text and tool blocks can share a message. Cache markings never change block positions.
+exe @anthropicSource(report, index, parts) = [
+  let @flags = @modelFlags(@report.cfg)
+  => @messageSource(@report.items, @index, @parts, "content", @append, @flags.system, false)
+]
+
+exe @anthropicBody(cfg, items) = [
+  let @flags = @modelFlags(@cfg)
+  let @system = @flags.system
+  let @old = @flags.old
   let @messages = match [
     @cfg.provider_history => @nativeMessages(@items, @system)
     * => @cache(@items.reduce(@append(@acc, @item, @system, false), []))
@@ -322,14 +336,14 @@ exe @finishStream(state, diagnostic, live) = [
   => { ...@reply, _events: @counts }
 ]
 
-exe @readAnthropic(stream, blocks, diagnostic, live) = [
+exe @readAnthropic(stream, blocks, diagnostic, live, report = null) = [
   let @reply = loop(endless) [
     let @prior = @input ?? { index: 0, count: 0, content: [] }
     let @block = @stream == null ? @blocks[@prior.index] : @readBlock(@stream)
     if @block == null => done { status: "interrupted" }
     let @frame = @event(@block, @prior.index, { type: "invalid" })
     if !@frame => continue { ...@prior, index: @prior.index + 1 }
-    if @frame.type == "error" => done @failure(@frame, null, null)
+    if @frame.type == "error" => done @rejected(@frame, null, null, "error", @stream, @report)
     if @frame.type == "invalid" || @frame.type == "[DONE]" => done { status: "interrupted" }
     if @frame.type == "message_stop" => done @finishStream(@prior, @diagnostic, @live)
     let @next = @advance(@prior, @frame, @live)
@@ -347,5 +361,5 @@ exe @assembleAnthropic(body, diagnostic = false, wire = false) = [
 
 exe @anthropicView(items) = @items.reduce(@append(@acc, @item, true, true), [])
 
-export { @anthropicView, @outputItem, @streamRequest, @markedBody, @partialUse, @assembleAnthropic,
+export { @anthropicSource, @anthropicView, @outputItem, @streamRequest, @markedBody, @partialUse, @assembleAnthropic,
          @anthropicBody, @readAnthropic }
