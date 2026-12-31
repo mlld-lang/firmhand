@@ -88,64 +88,71 @@ class StreamInputs:
 
     def __init__(self, host, account, recipient):
         self.host = host
-        self.scope = dict(recipient=recipient, session=host.h.name, cache=host.meta["session_id"], account_tag=account,
-                          instance=uuid.uuid4().hex, interaction=uuid.uuid4().hex)
+        self.binding = dict(recipient=recipient, session=host.h.name, cache=host.meta["session_id"], account=account)
         self.lock = threading.RLock()
-        self.history = None
+        self.stack = contextlib.ExitStack()
+        self.history = self.state = None
+        self.broken = self.batch_open = False
         self.staged = []
-        self.events = []
         self.names = {}
         self.request = None
         self.live = {}
 
-    @contextlib.contextmanager
-    def hold(self, session_lock):
-        # Admission precedes the worker, and another message can arrive between follow-up turns.
-        # During submit the UI shares the worker's writer rather than opening a second tape.
-        stack = contextlib.ExitStack()
-        try:
-            with self.lock:
-                stack.enter_context(session_lock)
-                # Never let an enclosing workspace become the tape root for a private web session.
-                with contextlib.suppress(FileExistsError):
-                    with (self.host.h / "mlld-config.json").open("x", encoding="utf-8") as config:
-                        config.write("{}")
+    def begin(self, draft):
+        # Transfer the open writer to the worker. Reopening it would split the owner run and allow a
+        # competing submission between acceptance and the first request, or between queued follow-ups.
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(agent.StreamHost._session_lock(self.host))
+            with contextlib.suppress(FileExistsError):
+                with (self.host.h / "mlld-config.json").open("x", encoding="utf-8") as config:
+                    config.write("{}")
+            self.history = stack.enter_context(conversation(interpreter(), self.host.h))
+            self.binding["resuming"] = has_history(self.host.h)
+            verify_writer(self.host, self.history, create=True)
+            if not self.history.tape:
+                self.history.open()
+            if self.host.recovery:
+                Recorder(self.host, self.history, self.binding["account"])
+            self.accept(draft)
+            self.staged.append(draft.id)
+            self.stack = stack.pop_all()
 
-                tape = stack.enter_context(conversation(interpreter(), self.host.h))
-                verify_writer(self.host, tape, create=True)
-                if not tape.tape:
-                    tape.open()
-                self.history = tape
-            yield
-        finally:
-            with self.lock:
-                self.history = None
-                stack.close()
+    def apply(self, function, **args):
+        with self.lock:
+            if self.broken:
+                raise HistoryError("Unconfirmed streaming checkpoint")
+            self.broken = True
+            plan = self.history.pure("app/stream-owner.mld", function, state=self.state, **args)
+            self.history.record(plan["records"])
+            self.state = plan["state"]
+            self.broken = False
+            return plan
 
-    def record(self, phase, *, uploads=None, **fields):
-        with self.lock, contextlib.ExitStack() as stack:
-            if not self.history:
-                stack.enter_context(self.hold(agent.StreamHost._session_lock(self.host)))
-            if uploads is not None:
-                fields["images"] = [dict(type="input_image", image_url=imagefiles.store(self.host.h, data),
-                                         detail="auto") for _, data in uploads]
-            fact = dict(self.scope, phase=phase, **fields)
-            self.history.record([dict(kind="event", type="firmhand.input", data=fact)])
-            self.events.append(dict(producer="host", payload=dict(data=fact)))
-            # Before turn one delivery is the only durable account witness, even if the worker stops.
-            if phase == "accepted" and not self.host.meta["turn"]:
-                self.host.last_account = self.scope["account_tag"]
+    def record(self, phase, **fields):
+        self.apply("streamEvidence", binding=self.binding, change=dict(phase=phase, **fields))
 
-
-    def recovery(self):
-        # Project only acknowledged facts, with exactly the same reducer as a fresh owner.
-        with self.host.private_planner() as planner:
-            return planner.pure("app/delivery.mld", "restoreInputs", events=self.events,
-                                session=self.scope["session"], cache=self.scope["cache"])
+    def command(self, op, **message):
+        return self.apply("streamCommand", binding=self.binding, op=op, message=message, turn=self.host.meta["turn"])
 
     def accept(self, draft):
-        self.record("accepted", input_id=draft.id, text=draft.text, uploads=draft.images)
+        images = [dict(type="input_image", image_url=imagefiles.store(self.host.h, data), detail="auto")
+                  for _, data in draft.images]
+        plan = self.command("steer" if self.state else "submit", text=draft.text, images=images)
+        draft.id = plan["input_id"]
         self.names[draft.id] = [name for name, _ in draft.images]
+        # Before turn one delivery is the only durable account witness, even if the worker stops.
+        if not self.host.meta["turn"]:
+            self.host.last_account = self.binding["account"]
+
+    def finish(self, status):
+        with self.stack:
+            if self.batch_open:
+                raise HistoryError("Unconfirmed streaming batch")
+            receipt = dict(session=self.host.h.name, instance=self.state["instance"],
+                           interaction=self.state["interaction"], input_id=self.state["submission"])
+            plan = self.apply("finishStream", turn=self.host.meta["turn"], status=status)
+        recovery = dict(recipient=self.binding["recipient"], account_tag=self.binding["account"], view=plan["delivery"])
+        return recovery, self.host.stream_view(receipt)
 
     def sending(self):
         if self.staged:
@@ -237,6 +244,8 @@ class Recorder:
         if host.project_evidence and closing:
             host.project_evidence = witness_checkpoint(self.history, host.project_evidence, records)
         self.history.record(records)
+        if host.inputs:
+            host.inputs.batch_open = pending
         host.last_account = self.account
         if not pending:
             host.committed_sha = host.transcript_sha

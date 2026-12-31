@@ -468,23 +468,25 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
         ctl = server.sessions[sid].ctl
-        work = ctl.work
+        begin = ctl.agent.begin_inputs
 
         def taken_first(*args):
-            # another Firmhand process takes the session after send() found it free and before the turn locks it
-            ctl.work = work
+            # Admission now holds the writer through finalization. Race the check before acceptance.
+            ctl.agent.begin_inputs = begin
             with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
                 fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                work(*args)
+                begin(*args)
 
-        ctl.work = taken_first
+        ctl.agent.begin_inputs = taken_first
         prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "never recorded"}]}
         error = ask(3, "session/prompt", prompt)["error"]
         assert error["code"] == -32000 and "not sent" in error["message"]
         assert not srv.requests
         assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
-        ctl.worker.join(5)
+        assert ctl.worker is None
         assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
+        assert ctl.outcome == ctl.application_snapshot()["final"]
+        assert ctl.outcome["status"] == "completed"
         assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
     finally:
         server.close()

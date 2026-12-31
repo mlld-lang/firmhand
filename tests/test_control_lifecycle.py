@@ -235,6 +235,8 @@ def test_web_stop_returns_only_known_unsent_before_or_during_dispatch(tmp_path, 
             owner.worker.join(15)
             assert not owner.busy and len(srv.requests) == int(sent)
             stopped, = [event for event in owner.buffer if event["type"] == "turn_end"]
+            assert owner.outcome == owner.application_snapshot()["final"]
+            assert owner.outcome["status"] == "stopped" and owner.outcome["reason"] == "interrupted"
             assert stopped["not_sent"] == stopped["give_back"] == ([] if sent else ["original"])
             assert any(event["type"] == "input_uncertain" for event in owner.buffer) == sent
             prior = owner.recovered_inputs()
@@ -254,3 +256,35 @@ def test_web_stop_returns_only_known_unsent_before_or_during_dispatch(tmp_path, 
             assert not fresh.busy and len(srv.requests) == int(sent) + 1
             latest = str(srv.requests[-1]["input"])
             assert "new submission" in latest and "original" not in latest and "input_image" not in latest
+
+
+@pytest.mark.parametrize("client", ["web", "acp"])
+def test_missing_final_ack_cannot_publish_success_or_repeat_input(tmp_path, client, monkeypatch):
+    from contextlib import closing
+    from fakes import FakeResponses
+    from firmhand import session
+    from firmhand.host.history import History, HistoryError
+
+    write = History.record
+
+    def lose_reply(history, rows):
+        write(history, rows)
+        if any(row.get("data", {}).get("kind") == "final" for row in rows):
+            raise HistoryError("lost final acknowledgement")
+
+    with closing(FakeResponses([[say("done")]])) as server:
+        cfg = dict(auth="none", model="local", api_base=server.url, provider="openai-responses")
+        folder = session.create(tmp_path, interactive=True, overrides=cfg)
+        owner = control.Controller(folder, tmp_path, client=client)
+        monkeypatch.setattr(History, "record", lose_reply)
+        with closing(owner.agent):
+            owner.send("only once")
+            owner.worker.join(15)
+            assert not owner.busy and owner.outcome is None
+            assert [e["status"] for e in owner.buffer if e["type"] == "turn_end"] == ["error"]
+            assert not any(e.get("give_back") or e["type"] == "returned" for e in owner.buffer)
+        fresh = control.Controller(folder, tmp_path, client=client)
+        with closing(fresh.agent):
+            assert fresh.application_snapshot()["final"]["reason"] == "done"
+            assert fresh.recovered_inputs() is None
+            assert len(server.requests) == 1

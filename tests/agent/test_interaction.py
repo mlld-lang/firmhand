@@ -479,9 +479,21 @@ def test_dead_stream_owner_before_parent_checkpoint(commands, handoff, host_env,
         assert not any(e["type"] == "firmhand.context" for e in events)
         facts = [e["payload"]["data"] for e in events if e["type"] == "firmhand.input"]
         first, steer, draft, withdrawn = [e["input_id"] for e in facts if e["phase"] == "accepted"]
+        view = application_view(folder)
+        assert "final" not in view["snapshot"]
+        opening, submit, *additional = view["events"]
+        assert opening["kind"] == "session_started" and submit["input_id"] == first
+        assert [row["input_id"] for row in additional] == [steer, draft, withdrawn]
+        assert all(row["instance"] == opening["instance"] and row["interaction"] == submit["interaction"]
+                   for row in additional)
+        assert all(row["instance"] == submit["instance"] and row["interaction"] == submit["interaction"]
+                   for row in facts)
+        assert "identical" not in str(view) and "initial prompt" not in str(view)
+        assert application_view(folder, role="progress") == {"status": "ok", "events": [], "snapshot": {"calls": []}}
         uncertain = [steer] if phase == "accepted" else []
         fresh = Controller(folder, Path.cwd())
         with closing(fresh.agent):
+            assert fresh.application_snapshot() == view["snapshot"]
             recovered = fresh.recovered_inputs()
             assert recovered["uncertain"] == uncertain
             row, = recovered["drafts"]
@@ -489,7 +501,7 @@ def test_dead_stream_owner_before_parent_checkpoint(commands, handoff, host_env,
             assert [base64.b64decode(part["data"])[8:] for part in row["images"]] == [b"one", b"two"]
             assert not fresh.waiting and not fresh.agent.items
             fresh.agent.cfg["api_base"] += "/different"
-            assert not fresh.recovered_inputs()
+            assert not fresh.recovered_inputs() and fresh.application_snapshot() is None
         assert len(ws.creates) == 1 and not ws.http
         _, (opened, _, _) = commands({}, session=folder, task="Fresh.")
         view = opened["delivery"]
@@ -500,3 +512,79 @@ def test_dead_stream_owner_before_parent_checkpoint(commands, handoff, host_env,
         assert ws.http[0]["input"][-1] == hosts.message("Fresh.")
         for key in (first, steer, draft, withdrawn):
             assert key not in str(ws.creates + ws.steers + ws.http)
+
+
+@pytest.mark.parametrize("client", ["web", "acp"])
+def test_stream_owner_handoff_views_and_effects(commands, handoff, client):
+    from firmhand import session
+    from firmhand.control import Controller
+
+    server, _ = handoff
+    call = fakes.call("mlld", 1, source='output "one" to "effect.txt"')
+    server.script = [[call], [fakes.say("private answer")], [fakes.say("Next")]]
+    folder = session.create(Path.cwd(), interactive=True, web=client == "web")
+    owner = Controller(folder, Path.cwd(), client=client)
+    with closing(owner.agent):
+        assert owner.send("private prompt") == "started"
+        owner.worker.join(30)
+        assert not owner.busy and len(server.requests) == 2, [e for e in owner.buffer if e["type"] == "turn_end"]
+        view = application_view(folder)
+        assert [row["kind"] for row in view["events"]] == [
+            "session_started", "input_accepted", "turn_accepted", "usage", "tool_attempt", "tool_result",
+            "turn_accepted", "usage", "final", "session_ended",
+        ]
+        snapshot = view["snapshot"]
+        assert snapshot == owner.application_snapshot() and snapshot["final"] == owner.outcome
+        assert owner.outcome["reason"] == "done" and owner.outcome["turn"] == 2
+        assert owner.buffer[-1]["outcome"] == owner.outcome
+        submit = snapshot["submission"]
+        for row in view["events"][1:-1]:
+            assert (row["instance"], row["interaction"]) == (submit["instance"], submit["interaction"])
+        assert "private" not in str(view) and "effect.txt" not in str(view)
+        assert submit["input_id"] not in str(server.requests)
+        assert "private prompt" in str(server.requests[0]["input"])
+        output, = [row for row in server.requests[1]["input"] if row.get("type") == "function_call_output"]
+        assert output["call_id"] == call["call_id"]
+        assert Path("effect.txt").read_text().strip() == "one"
+        attempt = snapshot["calls"][0]["attempt"]
+        progress = application_view(folder, role="progress", attempts=[attempt])
+        assert progress["events"] == [dict(kind="tool_attempt", attempt=attempt),
+                                       dict(kind="tool_result", attempt=attempt, status="completed")]
+        assert application_view(folder, role="progress")["events"] == []
+        assert application_view(folder, role=None) == {"status": "denied"}
+    Path("effect.txt").write_text("changed")
+    _, (resumed, _, end) = commands({}, session=folder, task="Next.")
+    assert resumed["instance"] != submit["instance"] and end["turn"] == 3
+    assert resumed["delivery"] == dict(delivered=[submit["input_id"]], drafts=[], uncertain=[])
+    assert len(server.requests) == 3 and Path("effect.txt").read_text() == "changed"
+    assert "private answer" in str(server.requests[-1]["input"])
+    assert server.requests[-1]["input"][-1] == hosts.message("Next.")
+
+
+@pytest.mark.parametrize("client", ["web", "acp"])
+def test_stream_resume_after_opposite_owner_loses_result(commands, project, handoff, host_env, tmp_path, client):
+    from firmhand.control import Controller
+
+    server, _ = handoff
+    Path("ledger.txt").write_text("initial\n")
+    Path("private").write_text("hidden fixture")
+    Path("reply").write_text("lost reply")
+    server.script = [hosts.PROJECT_BATCH, [fakes.say("Recovered.")]]
+    opposite = "fray" if commands.host == "terminal" else "terminal"
+    folder = hosts.stop_project_writer(project, handoff, host_env, commands.host, opposite, tmp_path)
+    owner = Controller(folder, Path.cwd(), client=client)
+    with closing(owner.agent):
+        # Standalone stores the model but not its connection; the incoming host supplies its own route.
+        owner.agent.cfg.update(auth="none", api_base=server.url)
+        assert owner.send("Fresh input.") == "started"
+        owner.worker.join(20)
+        assert not owner.busy and owner.outcome and owner.outcome["reason"] == "done"
+        snapshot = owner.application_snapshot()
+        assert snapshot["turn"] == 2 and snapshot["final"] == owner.outcome
+        assert [call["status"] for call in snapshot["calls"]][1:] == ["unknown", "not_started"]
+        assert owner.recovered_inputs() is None
+    first, resumed = server.requests
+    assert first["prompt_cache_key"] == resumed["prompt_cache_key"]
+    assert "Outcome unknown" in str(resumed["input"]) and "Not started:" in str(resumed["input"])
+    assert "hidden fixture" not in str(resumed) and "lost reply" not in str(resumed)
+    assert Path("ledger.txt").read_text() == "initial\nentry\n" and not Path("third.txt").exists()

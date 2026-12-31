@@ -171,6 +171,9 @@ class Conversation:
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
         try:
             self.ctl.send(text, images, confirmation=confirmation)
+        except control.SessionTaken:
+            self.active = False
+            raise RpcError(-32000, "Session is running in another Firmhand process; the prompt was not sent.")
         except Confirmation as exc:
             # The read loop must stay available for cancellation and other conversations while the editor asks.
             request = "transfer-" + uuid.uuid4().hex
@@ -198,6 +201,8 @@ class Conversation:
                         self.tool = None
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
+                    if self.ctl.outcome:
+                        self.status = self.ctl.outcome["reason"]
                     if self.not_sent:
                         # -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend
                         reply = {"error": {"code": -32000, "message": "Session is running in another Firmhand "
@@ -232,7 +237,7 @@ class Conversation:
             self.cancel_done.set()
 
     def replay(self) -> None:
-        for event in control.history(self.ctl.dir):
+        for event in control.history(self.ctl.dir, accepted_only=True):
             kind = event["type"]
             if kind in ("user", "assistant", "thought"):
                 self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",

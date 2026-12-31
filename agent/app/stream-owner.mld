@@ -1,0 +1,48 @@
+import { @owner, @command, @openingRecords, @decisionRecord, @finishInteraction,
+         @outcomeRecord, @closingRecord, @closeOwner } from "./interaction.mld"
+import { @inputStep } from "./delivery.mld"
+
+>> A single writer spans admission, the worker and its inbox. Return the proposed state together with
+>> the records: the host installs it only after tape:record acknowledges the entire packet.
+exe @transition(state, op, message = {}) = [
+  let @cmd = { ...@message, op: @op, id: @state.last + 1, instance: @state.instance,
+               session: @state.session, interaction: @state.interaction }
+  let @step = @command(@state, @cmd, "stream")
+  if @step.receipt.status == "rejected" [ bail "Invalid stream command" ]
+  => @step
+]
+
+exe @openStream(binding, turn) = [
+  let @fresh = @owner(@binding.session, @binding.cache, @turn, @binding.resuming)
+  if !@binding.resuming [ => @fresh ]
+  let @opened = @transition(@fresh, "resume")
+  => @opened.state
+]
+
+exe @streamCommand(binding, state, turn, op, message) = [
+  let @current = @state ?? @openStream(@binding, @turn)
+  let @step = @transition(@current, @op, @message)
+  let @gate = { turn: @turn, interaction: @current.interaction }
+  let @records = match [
+    @op == "submit" => @openingRecords(@step.state)
+    * => ([@decisionRecord(@current, @step.receipt, @gate)])
+  ]
+  if @op == "interrupt" [ => { state: @step.state, records: @records } ]
+  let @change = { ...@step.input, phase: "accepted", recipient: @binding.recipient }
+  let @accepted = @inputStep(@step.state, @change, @binding.account)
+  => { state: @accepted.state, records: [@accepted.event, ...@records], input_id: @step.input.input_id }
+]
+
+exe @streamEvidence(binding, state, change) = [
+  let @step = @inputStep(@state, { ...@change, recipient: @binding.recipient }, @binding.account)
+  => { state: @step.state, records: [@step.event] }
+]
+
+exe @finishStream(state, turn, status) = [
+  let @reason = match @status [ "replied" => "done"; "error" => "failed"; * => @status ]
+  let @result = @finishInteraction(@state, @turn, { status: @reason })
+  let @records = [@outcomeRecord(@result.outcome), @closingRecord(@result.owner)]
+  => { state: @closeOwner(@result.owner), records: @records, delivery: @result.outcome.delivery }
+]
+
+export { @streamCommand, @streamEvidence, @finishStream }
