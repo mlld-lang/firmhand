@@ -36,7 +36,7 @@ HOST_FUNCTIONS = {
 HOSTED = Interface("hosted-agent.mld", HOST_MODULE, HOST_FUNCTIONS)
 DISPLAY = Interface("hosted-display.mld", "@firmhand/provider", {"sending": ["wire"]})
 INCOMPATIBLE = ("Incompatible mlld: install a build with hostModules, @http.stream and host_session.author "
-                "(mlld-lang/mlld#758 or later), or set FIRMHAND_MLLD_BIN to its path.")
+                "(mlld-lang/mlld#762 or later), or set FIRMHAND_MLLD_BIN to its path.")
 
 
 def expected_ask(ask, question, label):

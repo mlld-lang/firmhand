@@ -6,7 +6,7 @@
 
 ## Terminal
 
-Use Python 3.10+ and [mlld #758](https://github.com/mlld-lang/mlld/pull/758) as merged (`9a16f295b0`)
+Use Python 3.10+ and [mlld #762](https://github.com/mlld-lang/mlld/pull/762) as merged (`8b40a74ffd`)
 or later. The 2.2.0 version string alone is insufficient: Firmhand requires live stdio, `howto`,
 `host_session.author`, `hostModules` and `@http.stream`. Put mlld on PATH or set `FIRMHAND_MLLD_BIN`.
 From the repository root:
