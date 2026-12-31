@@ -13,7 +13,7 @@ from firmhand.runtime import agent
 def bind_fray_project(root):
     # Stage a separate entry point, never patch direct.sh or a shared application module to bind a host.
     agent = driver.AGENT_DIR
-    for name in ("project.sh", "project-request.mld", "project-workspace.mld", "project-host.mjs"):
+    for name in ("project.sh", "controlled-workspace.mld", "controlled-host.mjs"):
         shutil.copyfile(Path(__file__).with_name(name), agent / name)
     (agent / "grant").write_text(f"{root}\n")
     tools = agent / "host-bin"
@@ -23,8 +23,6 @@ def bind_fray_project(root):
                  "mv", "uname", "sw_vers", "git", "realpath", "head", "iconv", "flock", "perl", "sha256sum", "shasum"):
         if path := shutil.which(name):
             (tools / name).symlink_to(path)
-    idle = 'exe @enter() = [ => null ]\nexe @transport() = [ => null ]\nexe @leave() = [ => null ]\n'
-    (agent / "command-owner.mld").write_text(idle + 'export { @enter, @transport, @leave }\n')
 
 
 def launcher():
