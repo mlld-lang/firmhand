@@ -254,6 +254,9 @@ def test_web_stop_returns_only_known_unsent_before_or_during_dispatch(tmp_path, 
             assert fresh.send("new submission") == "started"
             fresh.worker.join(15)
             assert not fresh.busy and len(srv.requests) == int(sent) + 1
+            idle = fresh.buffer[-1]
+            assert idle["type"] == "idle" and fresh.suggestion_turn
+            assert idle["state"]["suggestion_turn"] == fresh.suggestion_turn
             latest = str(srv.requests[-1]["input"])
             assert "new submission" in latest and "original" not in latest and "input_image" not in latest
 

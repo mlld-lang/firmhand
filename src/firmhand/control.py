@@ -812,11 +812,12 @@ class Controller:
                     self._advance("ready")
                     if not announce:
                         return
-                    state = self.state()
                     # Both Stopped and Try again promise that rewind is safe, including after draft recovery.
                     event, self._turn_event = self._turn_event, None
                     if event:
-                        self.emit({**event, "state": state})
+                        self.emit({**event, "state": self.state()} if event["status"] == "error" else event)
+                    # turn_end creates the suggestion ID the idle browser must receive.
+                    state = self.state()
                     if notice:
                         self.emit({**notice, "state": state})
                     self.emit({"type": "idle", "state": state, "outcome": self.outcome,
