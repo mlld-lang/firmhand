@@ -2,13 +2,12 @@
 
 **Design target, not the current API.** See the [agent guide](../agent/README.md) for what runs today and
 [plugin architecture](plugins.md) for how extensions participate. The [roadmap](native-application-roadmap.md)
-covers both designs. Prove handoff without plugins, then test the event interface with a synthetic callback
-before implementing personal configuration or runtime guards.
+covers both designs. Prove handoff without plugins, test the event interface with a synthetic callback, then
+move shipped clients onto the shared application before implementing personal configuration or runtime guards.
 
-A second host should be able to run and resume a project-aware session without importing the Firmhand Python
-application or reimplementing the agent. The first test pairs the terminal host with a minimal Fray host.
-Fray is a consumer, not a dependency. Use mlld primitives wherever they fit, including for execution, policy,
-questions and tapes. Agree on observable behavior before freezing an API.
+A second host must be able to run and resume the same project conversation without installing Python or
+reimplementing the agent. Test this with the terminal and a minimal Fray host. Fray is a consumer, not a
+dependency. Agree on observable behavior before freezing an API.
 
 ## Who owns what
 
@@ -21,6 +20,29 @@ questions and tapes. Agree on observable behavior before freezing an API.
   Neither model arguments nor a saved conversation can grant these capabilities.
 - **A client** renders permitted views and submits user intent. Following a session does not grant permission to
   answer questions, take over the writer or execute work.
+
+### Replaceable host contract
+
+A running instance needs a host. It may rely on capabilities mlld does not provide, but not on a particular
+host implementation. The Python TUI, a web service or Fray can supply them. Specify the contract by the facts
+and effects exchanged, not by copying the current Python driver methods:
+
+- **Ownership.** The host grants the account, workspace, invocation directory and storage under an exclusive
+  lock. It enforces the scope of each operation. The application compares verified bindings, selects the resume
+  or fork transition and decides what to repair. A historical binding never authorizes a new grant.
+- **Execution.** The application orders the attempt, policy check, child, outcome and receipt. The host supplies
+  access to the policy session, a bound child and durable storage. It can implement a capability through the
+  mlld CLI or a live connection. Keep the parent callbacks out of model-authored children. A host that cannot
+  enforce the requested grant must refuse before execution, not silently downgrade it.
+- **Transport.** The host can provide a credentialed connection, SDK, timers, cancellation and private response
+  storage. The application owns request construction, retry decisions, accounting and what enters the conversation.
+- **Client interaction.** Exchange commands, permitted events, questions and answers. Keep editor state, rendering
+  and device I/O local. Only the storage owner can acknowledge a durable write; a UI event is not a receipt.
+
+The [second-host experiment](https://github.com/mlld-lang/firmhand/issues/108#issuecomment-8260830784) moved
+project tape operations and policy checks from commands inside the agent to a shell host. With the workspace box
+on and Python absent from the launcher's search path, the private owners passed the handoff and lost-reply cases.
+The test harness and opposite terminal still used Python. This establishes feasibility, not a shipped protocol.
 
 ## Instance and session lifetime
 
@@ -151,7 +173,9 @@ written only to a file does not by itself influence the next check. The parent c
 - **Working directory:** use `commandCwd: "invocation"` for live requests and `workspaceRun.invocationDirectory`
   for child files and commands. Neither moves the project policy root. The outer setting does not configure the child.
 - **Output:** `@mlld/run` supports `{ effects: true }` for ordered output and stderr, including output before failure,
-  or `{ redacted: true }` for a restricted view. Choose one per launch. A withheld view is not proof of failure.
+  or `{ redacted: true }` for a restricted view. Choose one per launch. Both return at completion, and a withheld
+  view is not proof of failure. This baseline suffices for the private handoff tests, not the
+  [production switch](native-application-roadmap.md#requirements-for-the-production-switch).
 - **Policy:** [#744](https://github.com/mlld-lang/mlld/issues/744) confirms that a constant outcome marker can pair
   a call with a successful child run already accounted for on the same project session. It cannot replace classification
   of actual result data. Test both clean and explicitly `.untrusted` output.
@@ -394,8 +418,13 @@ Run both directions and the non-project controls with `uv run pytest -q --real-m
 - Evaluate non-blocking delivery beyond the private owners. The feature-gated state waits from
   [#743](https://github.com/mlld-lang/mlld/pull/743) landed in #747. They are optional coordination, not durable
   receipts or a prerequisite for the first headless interaction.
-- Decide where to wrap [workspace.mld](../agent/workspace.mld), how a host binds continuations and how it records
-  attempts across crashes. Compare traces before publishing the interface or retiring either working path.
+- [Converge production execution](native-application-roadmap.md#production-convergence-and-retirement). Replace
+  the hosted `Project.execute` path with the shared governor for project and non-project sessions. Keep host
+  checks on grants and storage. Exercise the shipped standalone launcher with owner-authorized project bindings
+  before lifting its refusal. Do not retry a failed launch through another executor.
+- Verify that all clients use the same application decisions for submission, steering, interruption, resume and
+  forks. Preserve verified history where existing readers suffice. Reject unsupported histories without replay,
+  resetting policy or maintaining a second execution path.
 
 Use the same [lifecycle hooks](plugins.md#application-lifecycle-hooks) in interactive and callable instances.
 A full UI API, a TUI rewrite and removing all Python code are not prerequisites for handoff. See the

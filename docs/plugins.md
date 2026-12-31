@@ -3,7 +3,9 @@
 **Design target, not installation instructions.** The [native application](native-application.md) manages plugins
 in mlld, not in each host. The model keeps one tool, `mlld`. Opgate is an acceptance case, not a special path.
 
-See the [shared roadmap](native-application-roadmap.md) for implementation order and acceptance criteria.
+Test the event contract with a synthetic callback in phase 4. Build configuration and plugin loading only after
+[production convergence](native-application-roadmap.md#production-convergence-and-retirement), so every client
+uses the same extension points.
 
 ## Design principles
 
