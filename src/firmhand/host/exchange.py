@@ -1,10 +1,11 @@
-"""Request-scoped mlld callbacks. Only interactive user input uses ask."""
+"""Request-scoped mlld callbacks and mutually exclusive chat or native question transports."""
 import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
 
 from .history import HistoryError
+from .questions import QuestionRoute
 
 
 @dataclass(frozen=True)
@@ -188,7 +189,8 @@ class Exchange:
         self.live, self.interface = live, interface
         self.service, self.check, self.error = service, check, error
 
-    def execute(self, payload, *, state=None, prompt=None, write=None, workspace=None, timeout=float("inf")):
+    def execute(self, payload, *, state=None, prompt=None, write=None, workspace=None, timeout=float("inf"),
+                questions: QuestionRoute | None = None):
         api = self.interface
         options = {"hostModules": {api.module: api.functions}}
         if workspace is not None:
@@ -197,8 +199,13 @@ class Exchange:
             options["state"] = state
         if prompt is not None:
             options.update(asks="host", askTimeoutMs=86_400_000, state=state or {})
-        req = self.live.request("execute", filepath=str(Path(self.live.cwd) / api.entry), payload=payload,
-                                tape=False, **options)
+        options.update(filepath=str(Path(self.live.cwd) / api.entry), payload=payload, tape=False)
+        if questions is not None:
+            if prompt is not None or "asks" in options:
+                raise self.error("Conflicting question transports")
+            req = questions.owner.start(self.live, questions, options)
+        else:
+            req = self.live.request("execute", **options)
         seen = set()
 
         def send(method, **fields):
@@ -222,6 +229,8 @@ class Exchange:
                     raise self.error("Unexpected state write from mlld")
                 write(frame["write"])
             elif kind == "guard_ask":
+                if questions is not None:
+                    return questions.owner.receive(req, frame)
                 if prompt is None:
                     raise self.error("Unexpected question from mlld")
                 ask = frame["guard_ask"]
@@ -230,7 +239,12 @@ class Exchange:
                     send("state:update", path="ack", value=ack)
                 send("ask:answer", askId=ask["askId"], **answer)
 
-        result = req.wait(timeout, receive, self.check)
+        try:
+            result = req.wait(timeout, receive, self.check)
+        finally:
+            if questions is not None:
+                questions.owner.finish(req)
+
         error = result.get("error") or {}
         if (error.get("code") == "INVALID_REQUEST"
                 and error.get("message", "").startswith("unknown process/execute param 'hostModules'")):
