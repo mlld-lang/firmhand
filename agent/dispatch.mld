@@ -79,7 +79,8 @@ exe @dispatch(turn, calls, cfg, services, direct, warming = null, control = null
     let @slot = { turn: @turn, number: @index + 1, "refresh"?: @observed.charge }
     if @direct [
       let @entries = @observed.charge.entries ?? []
-      let @journal = @entries.map({ ...@item, turn: @turn })
+      let @refresh = @entries.map({ ...@item, turn: @turn })
+      let @journal = @facts.journal ? [...@refresh, @facts.journal] : @refresh
       @persist(@direct.save, { records: @plan.records, journal: @journal }, @receipt)
     ]
     let @next = @direct ? @slot : @services.save_result({ ...@slot, plan: @plan })

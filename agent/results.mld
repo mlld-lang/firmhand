@@ -1,3 +1,4 @@
+import { @annotations } from "./event-view.mld"
 import { @resultEvent } from "./events.mld"
 import { @resultRecord } from "./recording.mld"
 
@@ -36,7 +37,7 @@ exe @result(text, last, chars, limit, path, exit, duration, timeout, security) =
 
 >> The renderer, live loop and tape must agree even when the script never ran. A protected result arrives
 >> without its text; keep the marker in the conversation only, not as a value on the tape.
-exe @outcome(id, skip, error, status, output, security, withheld) = [
+exe @outcome(id, skip, error, status, output, security, withheld, facts = null) = [
   let @failed = @skip != null || @error != null || !["ok", "withheld"].includes(@status)
   let @text = match [
     @withheld => "[withheld: secret]"
@@ -54,16 +55,15 @@ exe @outcome(id, skip, error, status, output, security, withheld) = [
   let @extra = @flags.filter(!@labels.includes(@item))
   let @item = { type: "function_call_output", call_id: @id, output: @text }
   let @records = @resultRecord(@id, [...@labels, ...@extra], @failed, @text)
-  let @codes = @security.command_failures
-  let @annotate = !@withheld && @codes.length > 0
-  let @saved = @annotate ? [{ ...@records[0], hostFields: { command_failures: @codes } }] : @records
-  let @event = @resultEvent(@id, @failed, @text, @skip)
+  let @fields = @annotations(@facts, @withheld)
+  let @saved = @fields ? [{ ...@records[0], hostFields: @fields }] : @records
+  let @event = @resultEvent(@id, @failed, @text, @skip, @fields)
   => { item: @item, failed: @failed, records: @saved, event: @event }
 ]
 
 exe @toolOutcome(id, skip, action, facts) = [
   let @error = @facts.withheld ? null : (@action.error ?? @facts.error)
-  => @outcome(@id, @skip, @error, @facts.status, @facts.output, @facts.security, @facts.withheld)
+  => @outcome(@id, @skip, @error, @facts.status, @facts.output, @facts.security, @facts.withheld, @facts)
 ]
 
 export { @result, @outcome, @toolOutcome }

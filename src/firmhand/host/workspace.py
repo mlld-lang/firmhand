@@ -142,7 +142,7 @@ class GovernedProject(Project):
             if result.get("toolUseId") != key or result.get("verdict") not in ("allow", "deny", "ask"):
                 raise ValueError("Invalid project check")
         self.checked = {row["runId"]: row["events"] for row in self.verify(self.key["session"])}
-        return result["verdict"]
+        return dict(id=key, verdict=result["verdict"], check=result.get("check"))
 
     def record(self, key, status):
         files = self.verify(self.key["session"])
@@ -158,26 +158,38 @@ class GovernedProject(Project):
                 raise ValueError("Missing project record")
 
     @classmethod
-    def execute(cls, host, live, args, cmd, timeout, write):
-        # The owner already verified this key. A saved config cannot opt a bound session out of policy.
-        project = cls(live, host.meta["mlld_session"])
-        project.verify(project.key["session"])
+    def execute(cls, host, live, args, cmd, timeout, write, *, binding, hidden):
+        # Only an owner binding enables policy callbacks. Never silently downgrade a changed workspace.
+        invocation = Path(live.cwd).resolve(strict=True)
+        root = policy_root(invocation)
+        project = None
+        if binding:
+            if (not root or str(root) != binding["workspace"] or str(invocation) != binding["invocation"]
+                    or binding["session"] != host.meta.get("mlld_session") or binding["id"] != host.h.name):
+                raise ValueError("Workspace binding changed")
+            project = cls(live, binding["session"])
+            project.verify(binding["session"])
+        elif root or host.meta.get("mlld_session") or host.meta.get("mlld_parent_session"):
+            raise ValueError("Missing workspace binding")
         with contextlib.closing(History(live.argv[0], host.h)) as planner:
-            options = child_options(planner, live.cwd)
-        options["workspaceRun"]["host_session"] = project.key
+            options = child_options(planner, invocation)
+        if project:
+            options["workspaceRun"]["host_session"] = project.key
         current = None
         status = None
 
         def service(name, packet):
             nonlocal current, status
             host._check_cancel()
+            if not project or not isinstance(packet, dict):
+                raise ValueError("Unexpected project callback")
             key = packet["id"]
-            if name == "check" and current is None and key and packet["args"] == args:
+            if name == "check" and current is None and isinstance(key, str) and key and packet["args"] == args:
                 current = key
-                verdict = project.check(host, key, args)
-                if verdict != "allow":
+                check = project.check(host, key, args)
+                if check["verdict"] != "allow":
                     status = "denied"
-                return dict(id=key, verdict=verdict)
+                return check
             if name == "record" and current and key == current and status is None:
                 status = packet["status"]
                 if status not in ("ok", "timeout", "error", "withheld"):
@@ -193,16 +205,18 @@ class GovernedProject(Project):
             if tick and done is not None:
                 tick(done, deadline)
 
-        # Never load the governor or its imports from the workspace or the credentialed provider interpreter.
-        with contextlib.closing(mlldlive.LiveMlld(live.argv, str(agent_project()), live.env, os.devnull)) as owner:
+        # Preserve this host's box and filtered shell, never the provider interpreter or its credentials.
+        reserved = {"FIRMHAND_NEXT_ACCESS", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", host.cfg.get("api_key_env")}
+        env = {k: v for k, v in live.env.items() if k not in reserved}
+        with contextlib.closing(mlldlive.LiveMlld(live.argv, str(agent_project()), env, os.devnull)) as owner:
             rpc = Exchange(owner, WORKSPACE, service, poll, RuntimeError)
-            payload = dict(args=args, timeout=timeout, view=cls.view)
+            payload = dict(args=args, timeout=timeout, view=cls.view, project=bool(project), hidden=hidden)
             frame = rpc.execute(payload, workspace=options, timeout=timeout + 60)
         result = json.loads(frame["result"]["output"])
-        if not status or result["status"] != status:
+        if project and (not status or result["status"] != status):
             raise ValueError("Missing verified project outcome")
-        write(result.get("text", ""))
-        return dict(status=status, security=result.get("security", {}), denials=[])
+        write(result.pop("text", ""))
+        return result
 
 
 def bind_project(history, cwd, info, meta, *, restored=None):
@@ -214,7 +228,9 @@ def bind_project(history, cwd, info, meta, *, restored=None):
     invocation = Path(cwd).resolve(strict=True)
     root = policy_root(invocation)
     if not root:
-        raise Stop("Missing authorized project root.")
+        if (restored and restored.get("project")) or meta.get("mlld_session") or meta.get("mlld_parent_session"):
+            raise Stop("Missing authorized project root.")
+        return
     if restored is None:
         meta.update(mlld_session=uuid.uuid4().hex, mlld_store=False)
     binding = history.pure("project-session.mld", "projectBinding", id=history.directory.name, history=history.session,
@@ -243,6 +259,7 @@ class WorkspaceTools:
     """Shared execution boundary for console and streaming turns."""
 
     def run_script(self, history, call_id, args, number, seconds):
+        self.tool_hidden = call_id in history.withheld
         return self.host.execute_script(args, number, self.dispatch, partial(history.tool_output, call_id),
                                         seconds=seconds, blocked=self.blocked)
 
@@ -253,12 +270,17 @@ class WorkspaceTools:
     def dispatch(self, live, args, cmd, timeout, write):
         self.host._check_cancel()
         try:
-            result = Project.execute(self.host, live, args, cmd, timeout, write)
+            options = {}
+            if Project is GovernedProject:
+                evidence = getattr(self, "project_evidence", None)
+                options = dict(binding=evidence and evidence["binding"], hidden=self.tool_hidden)
+            result = Project.execute(self.host, live, args, cmd, timeout, write, **options)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             self.host._check_cancel()
             raise Stop("Cannot verify or update workspace policy history; check mlld and the project tape.") from exc
         if (result.get("error") or {}).get("code") == "INVALID_REQUEST":
             raise Stop("Model-authored workspace sessions require mlld with host_session.author support.")
-        self.tool_security = result.get("security") or {}
+        self.tool_security = dict(result.get("security") or {}, command_failures=result.get("command_failures"),
+                                  denials=result.get("denials"))
         self.tool_status = result["status"]
         return result

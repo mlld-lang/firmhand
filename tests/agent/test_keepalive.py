@@ -12,7 +12,12 @@ from .support import configure_api
 PRICES = {"input": 1e-5, "cached_input": 1e-6, "cache_write": 1.25e-5, "output": 5e-5}
 
 
-def test_host_refresh(launch, tmp_path, monkeypatch):
+@pytest.mark.parametrize("view", [None, "effects", "redacted"])
+def test_host_refresh(launch, tmp_path, monkeypatch, view):
+    if view:
+        from firmhand.host import workspace
+        monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
+        monkeypatch.setattr(workspace.GovernedProject, "view", view)
     tool = fake.tool_use("mlld", 1, source='const @delay = for parallel(2, 700ms) @i in [1,2] => @i\nshow "ready"')
     with contextlib.closing(fake.FakeAnthropic([[tool], [fake.text("Done")]])) as api:
         configure_api(tmp_path, monkeypatch, "anthropic", api.url, model="claude-opus-5-5",

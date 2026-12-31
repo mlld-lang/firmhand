@@ -14,6 +14,18 @@ exe @eventRef(session, event) = [
   => { session: @session, event: `${@event.session_id}/${@event.id}` }
 ]
 
+>> Keep only fields shared by the original preflight and released stderr. Never project raw host data.
+exe @annotations(fields, withheld) = [
+  if @withheld [ => {} ]
+  let @codes = @fields.command_failures
+  let @known = @codes.isArray() && @codes.length && @codes.every(@item.isNumber())
+  let @rows = @fields.denials.isArray() ? @fields.denials : []
+  let @denials = for @row in @rows if ["ask", "deny"].includes(@row.verdict) && @row.check.isString() [
+    => { verdict: @row.verdict, check: @row.check }
+  ]
+  => { "command_failures"?: @known ? @codes : null, "denials"?: @denials.length ? @denials : null }
+]
+
 >> An allowlisted recipient gets no batch address, global count, neighbouring slot or provider ID.
 exe @permittedCall(grant, batch, key, step) = [
   let @attempt = @step.attempt.payload.data.id
@@ -32,11 +44,10 @@ exe @permittedCall(grant, batch, key, step) = [
   ]
   if @grant.role != "owner" [ => null ]
   let @ref = { ...@batch, call_id: @key.call_id }
-  let @codes = @result.host_fields.command_failures
-  let @known = !@withheld && @codes.isArray() && @codes.every(@item.isNumber())
+  let @fields = @annotations(@result.host_fields, @withheld || !@step.receipt)
   => { ref: @ref, turn: @key.turn, status: @status, withheld: @withheld, "attempt"?: @attempt,
        "receipt"?: @step.receipt ? @eventRef(@grant.session, @step.receipt) : null,
-       command_failures: @known ? @codes : null }
+       command_failures: null, ...@fields }
 ]
 
 >> A live transport can drop the entire update. Never wait for a reader or retain a provider frame for catch-up.
@@ -49,4 +60,4 @@ exe @transientProgress(owner, turn, phase, ready) = [
        interaction: @owner.interaction, turn: @turn, phase: @phase }
 ]
 
-export { @recipient, @eventRef, @permittedCall, @transientProgress }
+export { @annotations, @recipient, @eventRef, @permittedCall, @transientProgress }

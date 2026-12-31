@@ -101,7 +101,7 @@ function project(state, name, args) {
         requireGrant(result.toolUseId === packet.id && ['allow', 'deny', 'ask'].includes(result.verdict));
         state.phase = result.verdict === 'allow' ? 'record' : 'result';
         state.checked = runs(state);
-        return {id: packet.id, verdict: result.verdict, checked: state.checked};
+        return {id: packet.id, verdict: result.verdict, check: result.check, checked: state.checked};
     }
     requireGrant(name === 'record' && state.phase === 'record' &&
         equal(Object.keys(packet).sort(), ['checked', 'id', 'status']) && packet.id === state.tools.at(-1) &&

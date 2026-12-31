@@ -445,7 +445,7 @@ def governed(request, handoff, fray, monkeypatch, host_env):
         bind_fray_project(Path.cwd())
         host_env["MLLD_BOX"] = "on"
 
-    def run(*scripts, fail=False, view="redacted", timeout=20):
+    def run(*scripts, fail=False, view="redacted", timeout=20, as_json=False):
         if request.param == "terminal":
             monkeypatch.setattr(workspace.GovernedProject, "view", view)
         else:
@@ -454,7 +454,7 @@ def governed(request, handoff, fray, monkeypatch, host_env):
         calls = [fakes.call("mlld", i, source=source, timeout_s=timeout) for i, source in enumerate(scripts, 1)]
         server.script = [calls, [fakes.say("Checked.")]]
         if request.param == "terminal":
-            assert driver.main(["-p", TASK]) == int(fail)
+            assert driver.main(["-p", TASK] + (["--json"] if as_json else [])) == int(fail)
         else:
             fray(TASK, reject="Project record failed" if fail else None)
         session, = sessions.iterdir()
@@ -556,7 +556,62 @@ def test_project_from_nested_directory(governed, monkeypatch):
     project_trace(children=1, denied=True)
 
 
-def test_denial_then_allow(governed):
+@pytest.mark.parametrize("view", ["effects", "redacted"])
+@pytest.mark.parametrize("project", [False, True])
+def test_governed_host_boundaries(handoff, monkeypatch, project, view):
+    from firmhand.host import workspace
+
+    server, sessions = handoff
+    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
+    monkeypatch.setattr(workspace.GovernedProject, "view", view)
+    if project:
+        Path("mlld-config.json").write_text("{}")
+    events = []
+    blocked = 'append "no" to "blocked"'
+    allowed = 'append "one" to "counter"\nconst @fruit = "🍎"\nshow @fruit.repeat(60000)'
+
+    def attach(host, *_):
+        def pre(source):
+            events.append(("pre", source))
+            if source == blocked:
+                return "test policy"
+
+        def wait(timeout):
+            events.append("snapshot")
+            return True
+
+        host.tools_gate = Mock(wait=wait)
+        host.pre_bash_hook = pre
+        host.post_bash_hook = lambda source, rc, dur: events.append(("post", source, rc))
+        host.process_script = Mock(side_effect=AssertionError("legacy executor"))
+
+    monkeypatch.setattr(driver.hooks, "attach", attach)
+    calls = [fakes.call("mlld", i, source=s) for i, s in enumerate([blocked, allowed], 1)]
+    server.script = [calls, [fakes.say("Checked.")]]
+    assert driver.main(["-p", TASK]) == 0
+    assert events == ["snapshot", ("pre", blocked), "snapshot", ("pre", allowed), ("post", allowed, 0)]
+    assert not Path("blocked").exists() and Path("counter").read_text() == "one\n"
+    session, = sessions.iterdir()
+    assert attempt_trace(session, history_events(session)) == (2, 2)
+    assert bool(fakes.meta(session).get("mlld_session")) == project
+    if project:
+        project_trace(1, False)
+    row, = tool_journal(session)
+    full = Path(row["output"]).read_text()
+    assert full == f"$ {allowed}\n" + "🍎" * 60000 + "\n"
+    first, last = [r["output"] for r in server.requests[1]["input"] if r.get("type") == "function_call_output"]
+    assert first == "mlld: blocked by hook: test policy"
+    assert last.count("🍎") == 39999 and "�" not in last
+    assert f"20001 chars truncated; full output: {row['output']}" in last
+
+
+def tool_journal(session):
+    rows = (json.loads(line) for line in (session / "log/journal.jsonl").read_text().splitlines())
+    return [row for row in rows if row["kind"] == "tool_result"]
+
+
+@pytest.mark.parametrize("view", ["effects", "redacted"])
+def test_denial_then_allow(governed, handoff, view):
     Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
     Path("rules.mld").write_text('''guard @restrict = match [
   @input[0].includes("forbidden") => deny "no"
@@ -565,16 +620,32 @@ def test_denial_then_allow(governed):
 policy @rules = { .op:tool:w { before: @restrict } }
 export { @rules }
 ''')
-    denied, allowed = governed('append "no" to "forbidden"', 'append "yes" to "allowed"\nshow "done"')
+    denied, allowed = governed('append "no" to "forbidden"', 'append "yes" to "allowed"\nshow "done"', view=view)
     assert "project policy denied" in denied and not Path("forbidden").exists()
     assert allowed.startswith("done\n[exit 0") and Path("allowed").read_text() == "yes\n"
+    session, = handoff[1].iterdir()
+    blocked, ran = tool_journal(session)
+    check, = blocked["denials"]
+    assert check == {"verdict": "deny", "check": check["check"]} and check["check"]
+    assert not ran["denials"] and check["check"] not in denied
+    policy = project_trace(1, False)
+    refusal, = [e["payload"] for e in policy if e["type"] == "verdict" and e["payload"]["verdict"] == "deny"]
+    assert refusal["position"].startswith(check["check"] + "/")
+    failed, = [e["payload"] for e in history_events(session) if e["type"] == "tool_failed"]
+    assert failed["error"] == denied and failed["host_fields"]["denials"] == [check]
+    call, _ = read_history(session)["calls"]
+    assert call["denials"] == [check]
+    public, = read_history(session, role="progress", attempts=[call["attempt"]])["calls"]
+    assert public == {"attempt": call["attempt"], "status": "failed"}
 
 
-def test_unresolved_review(governed):
+def test_unresolved_review(governed, handoff):
     Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
     Path("rules.mld").write_text('policy @rules = { .op:tool:w { ask: "review" } }\nexport { @rules }')
     review, = governed('append "no" to "forbidden"')
     assert "requires approval" in review and not Path("forbidden").exists()
+    session, = handoff[1].iterdir()
+    assert tool_journal(session)[0]["denials"][0]["verdict"] == "ask"
 
 
 @pytest.mark.parametrize("fault", ["record", "history"])
@@ -601,6 +672,35 @@ def test_missing_project_record(governed, monkeypatch, fault):
 
     governed('append "one" to "start"', 'append "two" to "next"', fail=True)
     assert Path("start").read_text() == "one\n" and not Path("next").exists()
+
+
+@pytest.mark.parametrize("boundary", ["check", "record"])
+def test_governed_mismatched_ack_stops_batch(handoff, monkeypatch, boundary):
+    from firmhand.host import workspace
+
+    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
+    Path("mlld-config.json").write_text("{}")
+    server, sessions = handoff
+    server.script = [[fakes.call("mlld", 1, source='append "one" to "counter"'),
+                      fakes.call("mlld", 2, source='append "two" to "next"')]]
+    send = driver.mlldlive.LiveMlld.request
+
+    def corrupt(self, method, **params):
+        value = params.get("value")
+        field = "verdict" if boundary == "check" else "saved"
+        if method == "host:result" and isinstance(value, dict) and "id" in value and field in value:
+            params["value"] = dict(value, id="stale")
+        return send(self, method, **params)
+
+    monkeypatch.setattr(driver.mlldlive.LiveMlld, "request", corrupt)
+    assert driver.main(["-p", TASK]) == 1
+    session, = sessions.iterdir()
+    assert attempt_trace(session, history_events(session)) == (1, 0)
+    assert not Path("next").exists() and len(server.requests) == 1
+    if boundary == "check":
+        assert not Path("counter").exists()
+    else:
+        assert Path("counter").read_text() == "one\n"
 
 
 def test_cancel_under_writer_lock(governed, handoff, host_env):
@@ -694,14 +794,15 @@ show "after"''')
     compare_projection(handoff, prepared, "tool_result")
 
 
-def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env):
+@pytest.mark.parametrize("view", ["effects", "redacted"])
+def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env, view, capsys):
     host_env["MLLD_BOX"] = "off"
     # Match the Fray fixture for the fixed `false` command; a nested workspace box cannot start it on macOS.
     overrides = driver.Connection.overrides
     monkeypatch.setattr(driver.Connection, "overrides", lambda *a: dict(overrides(*a), mlld_box="off"))
     Path("mlld-config.json").write_text("{}")
     outputs = governed('run cmd { false }\nshow "continued"', 'bail "failed"',
-                       'show "mlld: command failed (exit 2): false"', view="effects")
+                       'show "mlld: command failed (exit 2): false"', view=view, as_json=True)
     assert "continued" in outputs[0], outputs
     session, = handoff[1].iterdir()
     view = read_history(session)
@@ -710,6 +811,17 @@ def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env):
     assert continued["status"] == "completed" and continued["command_failures"] == [1]
     assert failed["status"] == "failed" and failed["command_failures"] is None
     assert printed["status"] == "completed" and printed["command_failures"] is None
+    rows = tool_journal(session)
+    assert [row["command_failures"] for row in rows] == [[1], [], []]
+    if governed.host == "terminal":
+        live = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert [e["command_failures"] for e in live if e["type"] == "tool_end"] == [[1], [], []]
+    saved = [e["payload"] for e in history_events(session) if e["type"] in ("tool_result", "tool_failed")]
+    assert saved[0]["host_fields"]["command_failures"] == [1]
+    assert saved[0]["raw_value"]["data"] == outputs[0] and outputs[0].count("command failed") == 1
+    assert saved[1]["error"] == outputs[1] and saved[2]["raw_value"]["data"] == outputs[2]
+    events = [e for e in application_view(session)["events"] if e["kind"] == "tool_result"]
+    assert [e.get("command_failures") for e in events] == [[1], None, None]
 
 
 def test_withheld_result(governed, handoff):
@@ -731,6 +843,9 @@ if @decision [ show "hidden branch" ]''')
     exchange = read_history(session, dict(op="exchange", ref=call["ref"]))
     assert exchange["exchange"] == dict(call, source=None, result=None, delivery=None)
     assert "hidden branch" not in json.dumps(exchange)
+    row, = tool_journal(session)
+    assert row["exit_code"] is None and row["killed"] is None
+    assert not row["command_failures"] and not row["denials"]
 
 
 def test_timeout_result(governed, handoff, tmp_path):

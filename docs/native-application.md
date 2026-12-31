@@ -201,6 +201,10 @@ if @list.calls.length [
   released mlld stderr diagnostics** on the governed path, before clipping. A completed script may have `[1]`
   here. These are diagnostics, not authenticated process events: script stderr can imitate them, and caught
   failures, older records and other runners may provide none. `null` means no evidence, not zero failures.
+- An owner's optional `denials` lists preflight `verdict` (`deny` or `ask`) and `check` reference, not reasons,
+  arguments or review text. The governed journal and conversation tape use the same annotations. They are not
+  added to the provider's text or a progress-only view. A withheld outcome has no annotations and the journal
+  leaves `exit_code` and `killed` null.
 - `exchange` returns the original requested `source`, recorded conversation `result`, and `delivery` when an
   explicit shown record identifies that dispatch. The two handoff writers record prepared results, not proof
   of provider receipt. Missing, pruned or uncheckable bodies are `null` (unavailable); withheld exchanges
@@ -287,11 +291,21 @@ written only to a file does not by itself influence the next check. The parent c
 
 ## One governed execution path
 
-The terminal and minimal Fray [fixtures](../tests/agent/test_handoff.py) use [governed.mld](../agent/governed.mld)
-with owner-supplied project bindings. These are private integrations, not a project launch switch. The shipped
-[dispatch.mld](../agent/dispatch.mld) still uses the [host checks](../src/firmhand/host/workspace.py) or
-[direct.mld](../agent/direct.mld). The [standalone launcher](../agent/direct.sh) refuses mlld projects, including
-those found in an ancestor. Build plugin support on the shared route, not once per host.
+Project and non-project calls use the same [governor](../agent/governed.mld) in the standalone path and the
+private hosted comparison. Only the owner can grant the optional project callbacks. Without them there is no
+policy tape to check, not permission to ignore a project. Refuse a missing or changed binding before launch.
+
+The hosted adapter keeps the snapshot gate ahead of the pre-hook. A block runs neither a child nor a post-hook.
+A project refusal skips the post-hook too. The host applies its own shell filter and sandbox, writes permitted
+full output to the tool log and supplies bounded windows for the shared Unicode clipper. A standalone writer
+need not offer hooks or full logs. Neither the log nor the journal replaces the conversation receipt.
+
+The executor substitution in the [handoff tests](../tests/agent/test_handoff.py) is private. At
+[production cutover](https://github.com/mlld-lang/firmhand/issues/126), remove that substitution and the
+superseded [host process path](../src/firmhand/host/workspace.py), after verifying incremental output and
+status under redaction. Until then the production hosted runner remains in use and the shipped
+[standalone launcher](../agent/direct.sh) still refuses projects, including those found in an ancestor.
+There is no runtime selector or retry through another executor.
 
 For each tool call, in batch order:
 

@@ -826,8 +826,9 @@ class SessionHost:
                 f.flush()
 
             res = dispatch(live, args, cmd, timeout, write)
-            killed = res["status"] == "timeout"
-            rc = 0 if res["status"] == "ok" else 1
+            # A governed child can withhold even whether it failed or timed out.
+            killed = res.get("killed", res["status"] == "timeout")
+            rc = res.get("exit_code", 0 if res["status"] == "ok" else 1)
             if res["status"] == "error" and res.get("error"):
                 err = res["error"]
                 write(f"mlld: {err.get('code')}: {err.get('message')}\n")

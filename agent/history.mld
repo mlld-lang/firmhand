@@ -1,3 +1,4 @@
+import { @annotations } from "./event-view.mld"
 import { @editMarker, @replayAssistant, @scriptEvent, @resultEvent } from "./events.mld"
 import { @userItem } from "./transcript.mld"
 import { @branchInfo } from "./titles.mld"
@@ -223,7 +224,8 @@ exe @display(event, replies, next) = [
   ]
   if @event.type == "tool_result" || @event.type == "tool_failed" [
     let @result = @items(@event, [], null)
-    => @resultEvent(@entry.tool_use_id, @event.type == "tool_failed", @result[0].output, null)
+    let @fields = @annotations(@entry.host_fields, @entry.result_withheld)
+    => @resultEvent(@entry.tool_use_id, @event.type == "tool_failed", @result[0].output, null, @fields)
   ]
   if @event.type == "firmhand.context" [
     => @editMarker(@entry.data)
