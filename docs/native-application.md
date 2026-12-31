@@ -42,10 +42,23 @@ and effects exchanged, not by copying the current Python driver methods:
 #### Executable contract (private)
 
 The [second-host experiment](https://github.com/mlld-lang/firmhand/issues/108#issuecomment-8260830784) is now a
-[boxed launcher](../tests/agent/project.sh) with a [test adapter](../tests/agent/project-host.mjs). The adapter
-uses the mlld CLI for fixed policy operations. Another host can supply those facts and effects itself, including
-capabilities missing from mlld. Neither Node nor a shell is a new product requirement. These names describe the
-proof, not a frozen API.
+[boxed handoff test](../tests/agent/project.sh) of the shipped [launcher](../agent/direct.sh). Its private
+[Node adapter](../agent/project-host.mjs) uses the mlld CLI for fixed policy operations. Other hosts can
+supply those facts and effects themselves. Node is required only for this project adapter.
+
+**Standalone owner grant:** a trusted parent selects the project independently, starts the launcher in the
+intended invocation directory and passes one newline-terminated physical root on descriptor 3, signaled by
+`FIRMHAND_PROJECT_FD=3`. The signal alone grants nothing. The launcher consumes and closes the descriptor before
+running helpers. It ignores an inherited `MLLD_FIRMHAND_ROOT`, walks physical ancestors and requires the nearest
+`mlld-config.json` to be a regular file, not a link, at the granted root. Missing or conflicting grants, a
+missing Node executable and a disabled box stop the project launch before session creation. A stale grant cannot
+fall back to plain execution. The adapter checks the scope again at each callback.
+
+The parent supplies a trusted installation, pinned mlld, Node (tested with 22), the [standalone shell
+utilities](../agent/README.md#standalone-workspace-execution), private writable session storage, access to the
+project policy tape and the authorized provider connection. It must renew the grant on every resume. The
+[project entry point](../agent/project-workspace.mld) uses the shared session and governor. It has no command
+or observer transport; the [test owner](../tests/agent/controlled-host.mjs) supplies those separately.
 
 **Required for a live submission:** an authorized destination and private transport, canonical workspace and
 invocation grants, exclusive conversation storage with verified replay and durable acknowledgments, a bounded
@@ -57,7 +70,7 @@ it cannot start a provider, dispatch a child, repair history or notify an observ
 
 **Scope and lifetime:** the host acquires the writer before replay and retains it through publication or abort.
 [Planning](../agent/session-plan.mld) verifies the exact conversation, account and checkpoint. The private
-[project request](../tests/agent/project-request.mld) compares the owner's grant to the recorded binding before
+[project request](../agent/project-request.mld) compares the owner's grant to the recorded binding before
 project I/O. The host pins that binding to one live request. Each callback needs the expected module, operation,
 request ID and a fresh call ID; the reply echoes both IDs with untrusted data. Neither the model's arguments nor
 restored configuration can select a tape, operation or credential. Only the parent gets the callbacks. Closing
@@ -93,7 +106,7 @@ uv run pytest -q --real-mlld tests/agent/test_project_handoff.py tests/agent/tes
 The independent launcher uses an allowlisted `PATH` without Python or Firmhand. Python drives the tests, fake
 server and opposite terminal. The handoff and consumer tests keep the workspace box on; a separate fixed
 `false` command diagnostic runs without a nested box on macOS. The [shared writer](../agent/session-host.sh)
-handles conversation I/O, not policy decisions. The shipped [launcher](../agent/direct.sh) still refuses projects.
+handles conversation I/O, not policy decisions. Ordinary launches without an owner still refuse projects.
 
 ## Instance and session lifetime
 
@@ -126,7 +139,7 @@ project's configured tape verification; they do not protect against replacement 
 runs are not proof that an interrupted tool succeeded.
 
 The terminal, web and ACP writers and standalone planner use [the same binding checks](../agent/project-session.mld).
-The standalone launcher still refuses projects. New plain sessions record `firmhand.owner` without a policy key.
+New plain sessions record `firmhand.owner` without a policy key.
 Older plain sessions can resume when their existing history, identity, working directory, turn and account checks
 pass; resuming does not backfill owner records. Project sessions require a matching `firmhand.project` binding,
 verified ancestry and every witnessed run. Do not infer a binding from saved settings or import private policy deltas.
@@ -315,7 +328,7 @@ The executor substitution in the [handoff tests](../tests/agent/test_handoff.py)
 [production cutover](https://github.com/mlld-lang/firmhand/issues/126), remove that substitution and the
 superseded [host process path](../src/firmhand/host/workspace.py), after verifying incremental output and
 status under redaction. Until then the production hosted runner remains in use and the shipped
-[standalone launcher](../agent/direct.sh) still refuses projects, including those found in an ancestor.
+[standalone launcher](../agent/direct.sh) requires the private owner grant for projects.
 There is no runtime selector or retry through another executor.
 
 For each tool call, in batch order:
@@ -424,7 +437,7 @@ creates a new instance with no waits. Never retry a lost answer or replay a requ
 
 The [workspace tests](../tests/agent/test_workspace_questions.py) bind the real governed terminal exchange and
 expose the live pipes of a disposable, credential-free Fray launcher to the same question transport. The launcher
-still owns the writer lock, checks and storage replies. The shipped standalone launcher still refuses projects.
+still owns the writer lock, checks and storage replies. Ordinary standalone launches have no question bridge.
 
 The owner selects the reserved `workspace` origin for a model-authored binding to set `workspaceRun.forwardQuestions`
 and binds a responder to set `asks: "host"`. The transport rejects prefilled grants. Neither model arguments nor
@@ -637,7 +650,7 @@ as influence, even though the provider never receives that reply. In a **new** b
 a command and permits a native write. The project verdict explains the denial; the provider sees only the
 withheld marker and the allowed result. A project outcome marker cannot replace a conversation receipt.
 
-This exercises private bindings, not a public Fray integration. The standalone launcher still refuses projects.
+This exercises private bindings, not a public Fray integration.
 Run both directions and the non-project controls with `uv run pytest -q --real-mlld tests/agent/test_handoff.py`.
 
 ## Remaining Firmhand work
@@ -647,8 +660,8 @@ Run both directions and the non-project controls with `uv run pytest -q --real-m
   receipts or a prerequisite for the first headless interaction.
 - [Converge production execution](native-application-roadmap.md#production-convergence-and-retirement). Replace
   the hosted `Project.execute` path with the shared governor for project and non-project sessions. Keep host
-  checks on grants and storage. Exercise the shipped standalone launcher with owner-authorized project bindings
-  before lifting its refusal. Do not retry a failed launch through another executor.
+  checks on grants and storage. Repeat the standalone handoff tests without substituting the terminal executor.
+  Do not retry a failed launch through another executor.
 - Verify that all clients use the same application decisions for submission, steering, interruption, resume and
   forks. Preserve verified history where existing readers suffice. Reject unsupported histories without replay,
   resetting policy or maintaining a second execution path.

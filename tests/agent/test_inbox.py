@@ -70,6 +70,23 @@ def test_take_back_only_at_tail_and_keep_active_paste_on_interrupt(launch):
     assert not server.requests
 
 
+def test_delivery_draft_requires_enter_and_preserves_snapshot_order(launch, tmp_path):
+    server, _ = launch
+    images = (b"GIF89afirst", b"GIF89asecond")
+    parts = [dict(image_url=run.imagefiles.store(tmp_path, data)) for data in images]
+    with navigation_terminal() as (keys, screen):
+        text = "Review [Image #2] then [Image #1]"
+        wait_until(lambda: screen.app.loop)
+        screen.recover_inputs(tmp_path, [dict(text=text, images=parts)])
+        wait_until(lambda: screen.editor.buffer.text == text)
+        assert screen.messages.empty() and not screen.queued
+        keys.send_text("\r")
+        wait_until(lambda: screen.queued)
+        message = screen.prompt()
+        assert message.text == text and message.images == images
+    assert not server.requests
+
+
 def test_recovered_drafts_keep_order_and_independent_placeholders(launch, monkeypatch):
     from firmhand import inputs
 

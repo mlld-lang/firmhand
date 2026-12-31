@@ -161,5 +161,21 @@ exe @closeOwner(state, save = null) = [
   => { ...@state, phase: "closed" }
 ]
 
-export { @openingRecords, @decisionRecord, @outcomeRecord, @closingRecord,
+>> Bind the editor only after the host has verified the exact directory, account and cache under lock.
+exe @openOwner(session, cache, turn, resume, account, recovery) = [
+  let @fresh = @owner(@session, @cache, @turn, @resume)
+  if !@resume [ => { state: @fresh } ]
+  let @step = @command(@fresh, { session: @session, instance: @fresh.instance, id: 1, op: "resume" })
+  if @step.receipt.status != "resumed" [ bail "Cannot resume owner" ]
+  let @delivery = @recovery.account_tag == @account ? @recovery.view : null
+  => { state: @step.state, receipt: { ...@step.receipt, "delivery"?: @delivery } }
+]
+
+exe @submitOwner(state, text, images) = [
+  let @cmd = { session: @state.session, instance: @state.instance, id: @state.last + 1,
+               op: "submit", text: @text, images: @images }
+  => @command(@state, @cmd)
+]
+
+export { @openingRecords, @decisionRecord, @outcomeRecord, @closingRecord, @openOwner, @submitOwner,
          @owner, @command, @beginInteraction, @poll, @finishInteraction, @recordOutcome, @closeOwner }

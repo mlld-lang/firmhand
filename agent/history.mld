@@ -67,7 +67,9 @@ exe @branchPrefix(query, end, name, items) = [
 exe @branch(query, end, name, source, totals, items) = [
   let @prefix = @branchPrefix(@query, @end, @name, @items)
   let @marks = @prefix.marks
-  let @costs = @marks.map(@item.payload.data.usage.cost)
+  >> A seeded branch has no earlier tool or cost events to count when it is forked again.
+  let @costs = for @mark in @marks => @mark.payload.data.inherited.cost ?? @mark.payload.data.usage.cost
+  let @tools = @prefix.tools + (@marks[0].payload.data.inherited.tools ?? 0)
   >> Keep images from earlier edits too, so a branch can itself be rewound.
   let @snapshots = @marks.map(@item.payload.data.replace ?? []).flat()
   let @fallbacks = @marks.map(@item.payload.data.rollback ?? []).flat()
@@ -79,10 +81,14 @@ exe @branch(query, end, name, source, totals, items) = [
   let @info = @branchInfo(@query.session, @source, @turn)
   let @totalCost = @costs.reduce(@acc + (@item ?? 0), 0)
   let @meta = {
-    ...@totals, turn: @turn, status: "idle", tool_calls: @prefix.tools,
-    cost_known: @costs.every(@item != null), cost_usd: @rounded(@totalCost, 1000000)
+    ...@totals, turn: @turn, status: "idle", tool_calls: @tools,
+    cost_known: @marks[0].payload.data.inherited.known != false && @costs.every(@item != null),
+    cost_usd: @rounded(@totalCost, 1000000)
   }
-  => { images: @urls, info: @info, meta: @meta, "seed"?: @prefix.seed }
+  if !@prefix.seed [ => { images: @urls, info: @info, meta: @meta } ]
+  let @inherited = { tools: @tools, cost: @totalCost, known: @meta.cost_known }
+  let @data = { ...@prefix.seed.data, inherited: @inherited }
+  => { images: @urls, info: @info, meta: @meta, seed: { ...@prefix.seed, data: @data } }
 ]
 
 >> Only one opening can follow the last committed context. Never select a winner by turn number.
@@ -220,7 +226,8 @@ exe @restore(session, turn, branchName, recovering, source) = [
   let @keys = [...@hidden, ...@extra]
   >> A repair may have committed before the owner could publish new counters or a working transcript.
   let @recount = @pending || @data.recovered_tail != null
-  let @count = @recount ? @history.select({ ...@query, type: "tool_call" }).length : null
+  let @inherited = @marks[0].payload.data.inherited.tools ?? 0
+  let @count = @recount ? @history.select({ ...@query, type: "tool_call" }).length + @inherited : null
   let @baseState = { items: @rebuilt, withheld: @keys.unique(), tool_calls: @count }
   let @snapshot = @pending ? @recover(@query, @batch, @replies.at(-1), @tail, @baseState) : @baseState
   => @resume(@snapshot, @data, @counters(@data.usage), @pending, @latest, @unfinished)
@@ -249,6 +256,17 @@ exe @display(event, replies, next) = [
     => @resultEvent(@entry.tool_use_id, @event.type == "tool_failed", @result[0].output, null, @fields)
   ]
   if @event.type == "firmhand.context" [
+    >> A context-only fork has no earlier conversation. Display its selected messages, never synthetic tools.
+    if @entry.data.inherited [
+      let @rows = for @item in @entry.data.replace if @item.role == "user" || @item.role == "assistant" [
+        if @item.role == "assistant" [ => @replayAssistant([@item]) ]
+        let @parts = @item.content
+        let @text = @parts.filter(@item.type == "input_text").map(@item.text).join("")
+        let @refs = @parts.filter(@item.type == "input_image").map(@item.image_url)
+        => { kind: "user", text: @text, images: @refs.length, snapshots: @refs }
+      ]
+      => @rows.flat()
+    ]
     => @editMarker(@entry.data)
   ]
   => null

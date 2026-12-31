@@ -193,29 +193,19 @@ class StreamingClient(agent.StreamHost):
             return contextlib.nullcontext(self.active_history)
         return conversation(interpreter(), self.h)
 
-    def stream_view(self, receipt=None):
-        # Neither a browser request nor an ACP message supplies the grant or selects a tape root.
-        grant = dict(session=self.h.name, history=self.history_key, cache=self.meta["session_id"], role="owner")
-        payload = dict(recipient=grant, receipt=receipt)
-        module = json.dumps(str(project() / "app/clients.mld"))
-        script = (f'import {{ @clientSnapshot, @clientFinal }} from {module}\n'
-                  'const @id = @input.sdk.recipient.session\n'
-                  '=> @input.sdk.receipt ? @clientFinal(@id, @input.sdk.receipt) '
-                  ': @clientSnapshot(@id)')
-        with conversation(interpreter(), self.h) as reader:
-            if not receipt:
-                verify_writer(self, reader)
-            reply = reader.request("process", script=script, filePath=str(self.h / "reader.mld"),
-                                   payload=payload, tape=False)
-        view = json.loads(reply["output"])
-        if view.get("status") != "ok":
-            raise HistoryError("Unavailable streaming view")
-        return view["final" if receipt else "snapshot"]
-
     def application_snapshot(self):
         if not self.verified or not self.last_account or self.last_account != history_tag(self, *identity(self)):
             return None
-        return self.stream_view()
+        # Neither a browser request nor an ACP message supplies the grant or selects a tape root.
+        grant = dict(session=self.h.name, history=self.history_key, cache=self.meta["session_id"], role="owner")
+        module = json.dumps(str(project() / "app/clients.mld"))
+        script = f'import {{ @clientSnapshot }} from {module}\n=> @clientSnapshot(@input.sdk.recipient.session)'
+        with conversation(interpreter(), self.h) as reader:
+            verify_writer(self, reader)
+            reply = reader.request("process", script=script, filePath=str(self.h / "reader.mld"),
+                                   payload=dict(recipient=grant), tape=False)
+        view = json.loads(reply["output"])
+        return view["snapshot"] if view.get("status") == "ok" else None
 
     def recover_inputs(self):
         saved = self.input_recovery

@@ -59,10 +59,10 @@ exe @clientUpdates(session, client, options = {}) = [
   => { status: "ok", client: @client, frames: @frames }
 ]
 
->> Streaming clients finish a specific submission. A newer writer may already own the session by
->> the time the reader runs. Neither the latest snapshot nor a tool receipt can finish this request.
-exe @clientFinal(session, receipt) = [
-  if @receipt.session != @session || !@receipt.instance || !@receipt.input_id || !@receipt.interaction [
+>> A warm console instance can complete many interactions. Require exactly one durable final for this
+>> submission, not just a plausible last row. The answer body stays on the private response channel.
+exe @clientFinal(session, client, receipt) = [
+  if @receipt.session != @session || !@receipt.instance || !@receipt.interaction || !@receipt.input_id [
     => { status: "denied" }
   ]
   let @view = @clientEvents(@session, { instance: @receipt.instance })
@@ -71,7 +71,7 @@ exe @clientFinal(session, receipt) = [
   let @finals = @rows.filter(@item.kind == "final")
   if @rows[0].kind != "input_accepted" || @rows[0].input_id != @receipt.input_id ||
      @finals.length != 1 || @finals[0].submission != @receipt.input_id [ => { status: "unavailable" } ]
-  => { status: "ok", final: @finals[0] }
+  => { status: "ok", frame: @render(@client, @finals[0]) }
 ]
 
 export { @clientEvents, @clientUpdates, @clientSnapshot, @clientProgress, @clientFinal }

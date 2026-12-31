@@ -51,13 +51,17 @@ class PrintOutput:
             self.emit("result", status="interrupted" if code == 130 else "error", summary=message)
         return code
 
-    def finish(self, host, rc):
+    def finish(self, host, rc, final):
         meta = host.meta
+        # The public stream predates lifecycle events. Map only the confirmed completion; a local error
+        # (including loss of the outcome acknowledgement) still wins over an earlier response.
         status, summary = meta["status"], meta["finish_summary"]
+        if not rc and final and final["status"] == "completed":
+            status = "replied" if self.json and self.resumed else "done"
         if self.json:
             usage = ("model_calls", "tool_calls", "input_tokens", "cached_tokens", "cache_write_tokens",
                      "output_tokens", "cost_usd")
-            self.emit("result", status="replied" if self.resumed and status == "done" else status,
+            self.emit("result", status=status,
                       summary=summary, session=str(self.directory), model=host.cfg["model"],
                       usage={key: meta.get(key) for key in usage})
         else:

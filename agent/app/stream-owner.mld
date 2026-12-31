@@ -1,31 +1,27 @@
-import { @owner, @command, @openingRecords, @decisionRecord, @finishInteraction,
+import { @openOwner, @submitOwner, @command, @openingRecords, @decisionRecord, @finishInteraction,
          @outcomeRecord, @closingRecord, @closeOwner } from "./interaction.mld"
 import { @inputStep } from "./delivery.mld"
 
 >> A single writer spans admission, the worker and its inbox. Return the proposed state together with
 >> the records: the host installs it only after tape:record acknowledges the entire packet.
-exe @transition(state, op, message = {}) = [
-  let @cmd = { ...@message, op: @op, id: @state.last + 1, instance: @state.instance,
-               session: @state.session, interaction: @state.interaction }
-  let @step = @command(@state, @cmd, "stream")
-  if @step.receipt.status == "rejected" [ bail "Invalid stream command" ]
-  => @step
-]
-
-exe @openStream(binding, turn) = [
-  let @fresh = @owner(@binding.session, @binding.cache, @turn, @binding.resuming)
-  if !@binding.resuming [ => @fresh ]
-  let @opened = @transition(@fresh, "resume")
-  => @opened.state
-]
-
 exe @streamCommand(binding, state, turn, op, message) = [
-  let @current = @state ?? @openStream(@binding, @turn)
-  let @step = @transition(@current, @op, @message)
-  let @gate = { turn: @turn, interaction: @current.interaction }
+  let @step = match [
+    @op == "submit" && !@state => [
+      let @opened = @openOwner(@binding.session, @binding.cache, @turn, @binding.resuming, @binding.account, null)
+      => @submitOwner(@opened.state, @message.text, @message.images)
+    ]
+    @op == "steer" || @op == "interrupt" => [
+      let @cmd = { ...@message, op: @op, id: @state.last + 1, instance: @state.instance,
+                   session: @state.session, interaction: @state.interaction }
+      => @command(@state, @cmd, "stream")
+    ]
+    * => bail "Unexpected stream command"
+  ]
+  if @step.receipt.status == "rejected" [ bail "Invalid stream command" ]
+  let @gate = { turn: @turn, interaction: @state.interaction }
   let @records = match [
     @op == "submit" => @openingRecords(@step.state)
-    * => ([@decisionRecord(@current, @step.receipt, @gate)])
+    * => ([@decisionRecord(@state, @step.receipt, @gate)])
   ]
   if @op == "interrupt" [ => { state: @step.state, records: @records } ]
   let @change = { ...@step.input, phase: "accepted", recipient: @binding.recipient }

@@ -281,13 +281,32 @@ def interrupted_read(session, tape):
     return events[1]["payload"]
 
 
-def check_recovery(session, before, sent):
+def resume_records(host, writes):
+    if host != "terminal":
+        return ["message", "assistant_turn"], []
+    delivery = [e["payload"]["data"] for e in writes if e["type"] == "firmhand.input"]
+    assert [row["phase"] for row in delivery] == ["accepted", "sending", "delivered"]
+    accepted, sending, delivered = delivery
+    assert sending["ids"] == delivered["ids"] == [accepted["input_id"]]
+    assert sending["attempt"] == delivered["attempt"]
+    events = [e["payload"]["data"] for e in writes if e["type"] == "firmhand.lifecycle"]
+    assert [row["kind"] for row in events] == ["session_resumed", "input_accepted", "final", "session_ended"]
+    assert {row["instance"] for row in events} == {accepted["instance"]}
+    assert events[1]["input_id"] == events[2]["submission"] == accepted["input_id"]
+    assert events[2]["reason"] == "done"
+    start = ["message", "firmhand.input", "firmhand.lifecycle", "firmhand.lifecycle",
+             "firmhand.input", "firmhand.input", "assistant_turn"]
+    return start, ["firmhand.lifecycle", "firmhand.lifecycle"]
+
+
+def check_recovery(session, before, sent, host="fray"):
     after = history_events(session)
     assert after[:len(before)] == before
     assert tool_events(after) == tool_events(before)
     assert attempt_trace(session, after) == attempt_trace(session, before)
     writes = [event for event in after[len(before):] if event["producer"] == "host"]
-    assert [event["type"] for event in writes] == ["firmhand.context", "message", "assistant_turn", "firmhand.context"]
+    start, end = resume_records(host, writes)
+    assert [event["type"] for event in writes] == ["firmhand.context", *start, "firmhand.context", *end]
     batch, = [e["payload"]["data"] for e in before if e["type"] == "firmhand.batch"]
     repair = writes[0]["payload"]["data"]
     assert repair["turn"] == batch["turn"] == 1
@@ -430,7 +449,7 @@ def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeyp
     else:
         assert fray("Review.", resume=session.name) == session.name
     assert len(server.requests) == 2
-    check_recovery(session, tape, server.requests[-1]["input"])
+    check_recovery(session, tape, server.requests[-1]["input"], host)
     assert Path("ledger.txt").read_bytes() == (b"initial\n" if intent else b"initial\nentry\n")
     assert not Path("third.txt").exists()
 
@@ -990,11 +1009,13 @@ def check_project_requests(requests, session, decoy, read, tail):
     assert reopened["input"] == [*expected, message("Continue.")]
 
 
-def check_project_repair(agent_mlld, session, before, prior, old):
+def check_project_repair(agent_mlld, session, before, prior, old, host):
     after = history_events(session)
     assert after[:len(before)] == before
     tail = [e for e in after[len(before):] if e["producer"] == "host"]
-    assert [e["type"] for e in tail[:3]] == ["firmhand.context", "message", "assistant_turn"]
+    start, end = resume_records(host, tail)
+    assert [e["type"] for e in tail[:1 + len(start)]] == ["firmhand.context", *start]
+    assert [e["type"] for e in tail[-1 - len(end):]] == ["firmhand.context", *end]
     assert attempt_trace(session, tail) == (2, 2)
     calls = [c["call_id"] for c in PROBE]
     assert [(e["type"], e["payload"]["tool_use_id"]) for e in tool_events(tail, calls)] == [
@@ -1050,8 +1071,9 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
     assert done["receipt"] and done["attempt"] != unknown["attempt"] and "receipt" not in unknown
     cut = application_view(session)
     assert cut["snapshot"]["calls"] == [dict(call, slot=i) for i, call in enumerate(view["calls"], 1)]
+    opening = ["session_started", "input_accepted"] if writer == "terminal" else []
     assert [row["kind"] for row in cut["events"]] == [
-        "turn_accepted", "usage", "tool_attempt", "tool_result", "tool_attempt",
+        *opening, "turn_accepted", "usage", "tool_attempt", "tool_result", "tool_attempt",
     ]
     assert cut["events"][-1]["attempt"] == unknown["attempt"]
     assert cut["events"][-1]["ref"] == cut["snapshot"]["checkpoint"]
@@ -1091,7 +1113,7 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
     check_effects()
     assert Path("allowed").read_text() == "yes\n"
     assert len(server.requests) == 5
-    after, tail, policy = check_project_repair(agent_mlld, session, before, prior, old)
+    after, tail, policy = check_project_repair(agent_mlld, session, before, prior, old, opposite)
 
     assert project(writer, "Continue.", session) == session
     check_project_requests(server.requests, session, decoy, read, tail)
@@ -1115,6 +1137,6 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
     assert untouched == (snapshot(decoy), policy_files(root, other))
     final = history_events(session)
     assert final[:len(after)] == after
-    assert [e["type"] for e in final[len(after):] if e["producer"] == "host"] == [
-        "message", "assistant_turn", "firmhand.context",
-    ]
+    writes = [e for e in final[len(after):] if e["producer"] == "host"]
+    start, end = resume_records(writer, writes)
+    assert [e["type"] for e in writes] == [*start, "firmhand.context", *end]

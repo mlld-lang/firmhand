@@ -151,8 +151,8 @@ steers a batch or sends a message. In `--chat` and `-p` the same text remains an
 ### Line input and interruption
 
 `--chat` reads one prompt per line until EOF (Ctrl-D) or Ctrl-C at the prompt. Blank lines are ignored. It also
-accepts `--resume SESSION` and `--allow-account-change`. The launcher prints each answer to stdout immediately
-after its checkpoint. With all three streams on a POSIX terminal, it also previews the answer on stderr.
+accepts `--resume SESSION` and `--allow-account-change`. The launcher prints each answer to stdout after
+verifying its final event. With all three streams on a POSIX terminal, it also previews the answer on stderr.
 Pipes and redirected output never receive provisional text.
 `loop.mld` waits for follow-ups using native `match ask` over live stdio (24-hour idle
 limit). This is the only question. The
@@ -163,7 +163,18 @@ ends the run. Only credential refresh or changing model settings restarts the dr
 In an interactive POSIX terminal, **Enter steers**: type a new message while the agent works. A running script
 finishes, but remaining calls in that batch are marked not started. If you send a message while the model is
 responding, its request finishes before the agent checks for input, so it can skip the entire proposed batch.
-Messages arrive in order before the next model request. Piped lines remain separate prompts.
+Messages arrive in order before the next model request. Steering does not reset the prompt's turn limit.
+Piped lines remain separate prompts.
+
+The TUI, line chat and `-p` share the same bounded application drive. A locked console gets one instance;
+each submitted prompt gets its own interaction and delivery receipts. A separate owner reader checks the
+instance, interaction and submission before the next prompt or successful result. The private event stream
+uses `kind`; `-p --json` keeps its schema 1 `type` records and `done` / `replied` result names. Streaming
+deltas are previews, not confirmation. Neither replay nor opening a saved session submits a prompt.
+
+If a send was uncertain, check the session before deciding whether to send again. Unsent inputs return to
+the terminal editor as drafts, with verified image snapshots. Press Enter to submit a reviewed draft. The
+console never silently retries a draft on resume.
 
 Ctrl-C during a request or tool stops work. Interactive `--chat` prompts again if a checkpoint exists; enter a
 new message to continue or Ctrl-D to exit with status 130. `-p` and piped chat exit immediately with status 130
@@ -712,9 +723,9 @@ model arguments.
 allow starts the child. The owner closes the project tape during execution but retains the conversation writer
 lock. A successful project marker pairs the check with the already classified run; it does not copy the child’s
 output or the parent’s restrictions. Missing history or a missing receipt stops the batch. The hosted adapter
-(`GovernedProject`) and disposable Fray binding exercise the same private path. Both require the fix for
+(`GovernedProject`) and standalone project owner exercise the same private path. Both require the fix for
 [diagnostic influence](https://github.com/mlld-lang/mlld/issues/749). Production retains its hosted checks;
-`direct.sh` still refuses any project, including one found in an ancestor.
+`direct.sh` refuses projects, including those found in an ancestor, without a fresh grant from a trusted owner.
 
 The owner selects one view before launch. Standalone uses ordered effects, including output committed before
 failure or timeout. Concatenate the entries once, not the success document, which may add blank lines. Effects
@@ -786,5 +797,7 @@ that provider key to the workspace interpreter, not to child commands. It checks
 redeclare a parent credential source ([mlld #723](https://github.com/mlld-lang/mlld/issues/723)) before the first
 provider request. Older builds without that protection refuse keyed execution. Use a current build or `firmhand -p`.
 
-If the working directory or an ancestor contains `mlld-config.json`, use `firmhand -p` instead. The standalone
-launcher stops rather than skip the hosted write preflight and model-authored policy session.
+For ordinary use in a directory with `mlld-config.json` or below one, run `firmhand -p`. Only a trusted parent
+using the [private owner contract](../docs/native-application.md#executable-contract-private) can start a standalone
+project session. That route also requires Node, the box enabled and a new root grant on every launch. Neither
+provider configuration nor saved context authorizes a project. Harbor does not supply a grant.

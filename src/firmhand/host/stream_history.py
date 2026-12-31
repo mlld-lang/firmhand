@@ -152,7 +152,8 @@ class StreamInputs:
                            interaction=self.state["interaction"], input_id=self.state["submission"])
             plan = self.apply("finishStream", turn=self.host.meta["turn"], status=status)
         recovery = dict(recipient=self.binding["recipient"], account_tag=self.binding["account"], view=plan["delivery"])
-        return recovery, self.host.stream_view(receipt)
+        with conversation(interpreter(), self.host.h) as reader:
+            return recovery, reader.client_final(self.binding["cache"], "json", receipt)
 
     def sending(self):
         if self.staged:

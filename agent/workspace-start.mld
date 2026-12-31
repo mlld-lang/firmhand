@@ -1,3 +1,4 @@
+import { @process } from @mlld/run
 import { @direct, @keyName } from "./bootstrap.mld"
 import { @gatewayKey } from "./gateway.mld"
 
@@ -10,6 +11,15 @@ exe @workspaceStart(data) = [
   if @route != @data.plan.route [ bail "Standalone gateway account changed" ]
   let @expected = @connection.directKey ? @keyName(@connection.provider) : "none"
   if @data.credential != @expected [ bail "Standalone credential selection changed during launch" ]
+  >> Pre-merge #719 builds also support workspaceRun. Require #723's specific denial on an unset,
+  >> parent-reserved source from the imported transport before sending a keyed request.
+  if @connection.directKey [
+    let @check = @process(::secret @reserved = { from: "env:FIRMHAND_NEXT_ACCESS", as: "CHECK" }
+run cmd { true } using secret:reserved::)
+    if @check.error.code != "POLICY_DENIED" || !@check.error.message.includes("reserved to the parent run") [
+      bail "Standalone API keys require mlld with workspace credential isolation (mlld #723)"
+    ]
+  ]
   => @initial
 ]
 export { @workspaceStart }

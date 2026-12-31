@@ -9,6 +9,8 @@ from pathlib import Path
 import fakes
 from firmhand.host import AGENT_DIR, driver as run
 
+from .support import application_view
+
 
 def test_checkout_resources():
     project = Path(__file__).resolve().parents[2] / "agent"
@@ -54,7 +56,10 @@ def test_installed_print_reads_stdin_once_and_rejects_empty_tasks(tmp_path, agen
         result = invoke("--print", "-", "--api-base", cfg["api_base"], "--json", stdin=task + "\n")
         assert result.returncode == 0, result.stderr
         events = [json.loads(line) for line in result.stdout.splitlines()]
-        assert events[0]["type"] == "session" and events[-1]["summary"] == "First."
+        assert events[0]["type"] == "session" and events[0]["schema"] == 1
+        assert all("type" in event and "kind" not in event for event in events)
+        assert events[-1]["type"] == "result" and events[-1]["status"] == "done" and events[-1]["summary"] == "First."
+
         result = invoke("-c", "-p", "continue")
         assert result.returncode == 0 and result.stdout == "Second.\n", result.stderr
         first, second = server.requests
@@ -197,6 +202,11 @@ def test_in_process_print_and_terminal_fork_share_verified_history(launch, tmp_p
         assert cli.main(["-c", "--fork-session", "Second prompt"]) == 0
     branch, = set(root.iterdir()) - {original}
     assert run.has_history(branch)
+    original_final = application_view(original)["snapshot"]["final"]
+    branch_final = application_view(branch)["snapshot"]["final"]
+    assert original_final["instance"] != branch_final["instance"]
+    assert [original_final["turn"], branch_final["turn"]] == [1, 2]
+
     assert fakes.meta(original)["turn"] == 1 and fakes.meta(branch)["turn"] == 2
     _, followup = server.requests
     items = json.dumps(followup["input"])

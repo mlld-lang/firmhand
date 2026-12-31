@@ -7,25 +7,26 @@ export PATH
 for name in python python3 firmhand; do
     if command -v "$name" >/dev/null; then exit 1; fi
 done
+# Standard handoffs run the shipped launcher with a fresh grant, not a patched copy.
+if [ "${TEST_COMMANDS:-}${TEST_VIEW:-}${QUESTION_BRIDGE:-}" = '' ]; then
+    [ -f "$agent/grant" ] || { echo 'Missing authorized project root' >&2; exit 1; }
+    export FIRMHAND_PROJECT_FD=3
+    exec /bin/sh "$agent/direct.sh" "$@" 3< "$agent/grant"
+fi
+
+# Only the no-key interaction, diagnostic and question fixtures supply extra capabilities.
 bin=${FIRMHAND_MLLD_BIN:?}
 workspace=$(pwd -P)
 IFS= read -r MLLD_FIRMHAND_ROOT < "$agent/grant" || { echo 'Missing authorized project root' >&2; exit 1; }
 export MLLD_FIRMHAND_ROOT
-root=$workspace
-while [ "$root" != / ] && [ ! -e "$root/mlld-config.json" ] && [ ! -L "$root/mlld-config.json" ]; do
-    root=$(dirname "$root")
-done
-if [ "$root" != "$MLLD_FIRMHAND_ROOT" ] || [ ! -f "$root/mlld-config.json" ] || [ -L "$root/mlld-config.json" ]; then
-    echo 'Missing authorized project root' >&2; exit 1
-fi
 prepare() {
     [ "$credential" = none ] || exit 1
     planned=$(printf '%s\n' "$launch" | "$bin" --no-checkpoint "$agent/project-request.mld")
-    printf '%s\n' "$planned" | node "$agent/project-host.mjs" start "$sid" "$history" "$mode"
+    printf '%s\n' "$planned" | node "$agent/controlled-host.mjs" start "$sid" "$history" "$mode" "$credential"
 }
 callback() {
     case $frame in
-        *'"host:call"'*) node "$agent/project-host.mjs" callback ;;
+        *'"host:call"'*) node "$agent/controlled-host.mjs" callback ;;
         *) "$bin" --no-checkpoint "$agent/session-store.mld" ;;
     esac
 }

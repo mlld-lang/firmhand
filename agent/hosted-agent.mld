@@ -1,9 +1,9 @@
 import {
   @input_evidence, @request, @retry, @pause, @repair, @sdk_request, @open_batch, @workspace, @save_result,
-  @turn_facts, @commit, @rejection_report
+  @turn_facts, @commit, @rejection_report, @lifecycle, @commands, @report
 } from @firmhand/driver
 import { @resultItem } from "./transcript.mld"
-import { @drive } from "./loop.mld"
+import { @console, @drive } from "./loop.mld"
 
 >> External state writes can arrive after the next callback. Wait for opening before any workspace or commit.
 >> A JSON string preserves integer token counts and provider metadata across host:call.
@@ -26,7 +26,10 @@ const @services = {
   workspace: @workspace, input_evidence: @input_evidence, report: @rejection_report,
   open_batch: @begin, save_result: @save, turn_facts: @turn_facts, commit: @commit
 }
-const @result = @drive(@input.sdk, null, @services)
+const @result = match [
+  @input.sdk.entry => @console(@input.sdk, @services, @commands, @report, @lifecycle)
+  * => @drive(@input.sdk, null, @services)
+]
 >> Refusals and empty replies consumed their prompts; an abandoned request did not.
 const @discard = @result.status == "unaccepted" || @result.status == "stopped_max_cost"
 => { ...@result, discard: @discard }

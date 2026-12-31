@@ -43,7 +43,13 @@ def test_hosted_clients_use_one_batch_protocol(shared_session, monkeypatch):
     assert callbacks == expected
     callbacks.clear()
     assert driver.main(["--resume", folder.name, "-p", "second"]) == 0
-    assert callbacks == expected
+    evidence, lifecycle, report, poll = [(name, None) for name in ("input_evidence", "lifecycle", "report", "commands")]
+    assert callbacks == [
+        evidence, lifecycle, report, poll, evidence, evidence,
+        opening, ("workspace", 0), poll, ("workspace", 1), ("save_result", 1), poll, ("workspace", 2),
+        ("save_result", 2), poll, facts, commit, poll, opening, facts, commit, ("pause", None),
+        poll, opening, facts, commit, lifecycle, report, lifecycle,
+    ]
     assert fakes.meta(folder)["model_calls"] == 6
 
 
