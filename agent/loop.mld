@@ -154,7 +154,9 @@ exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
     => @received(@cfg, @receipt, @prior)
   ]
   let @display = @cfg.interactive ? { turn: @turn } : null
-  let @options = { ...@cfg, no_options: @prior.no_options, display: @display }
+  let @responses = !@cfg.provider || @cfg.provider == "openai-responses"
+  let @report = @responses && !@cfg.auxiliary && !@cfg.diagnostic && !@start.standalone ? @services.report : null
+  let @options = { ...@cfg, no_options: @prior.no_options, display: @display, report: @report }
   let @reply = match [
     @cfg.provider == "copilot" => @copilot(@cfg, @items, @services)
     @harness != null => @apiComplete(@options, @images(@items, @start.image, true, null))

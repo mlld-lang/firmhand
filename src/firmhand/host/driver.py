@@ -21,7 +21,7 @@ from firmhand import hooks, session
 from firmhand.attachments import Message
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, providers
 
-from . import AGENT_DIR, pinned_project, project
+from . import AGENT_DIR, diagnostics, pinned_project, project
 from .application import Application
 from .connection import Connection, SetupNeeded, Stop
 from .exchange import HOSTED, INCOMPATIBLE, LAUNCHER, Exchange, HostedBatch, display_event, expected_ask, retry_event
@@ -567,7 +567,7 @@ class Driver(WorkspaceTools):
                 return True
         raise Stop("Unexpected host request from agent.mld")
 
-    def drive(self, live, checkpoint, *, refresh_at=None):
+    def drive(self, live, checkpoint, *, refresh_at=None, access=None):
         deadline = time.monotonic() + 3600
 
         def check_timeout(done, _):
@@ -606,6 +606,10 @@ class Driver(WorkspaceTools):
                     raise Stop("Unexpected input evidence")
                 self.history.record([record])
                 return record
+            if name == "rejection_report" and self.auxiliary is None and not self.diagnostic:
+                turn = self.host.meta["turn"] + 1
+                self.report_saved = diagnostics.save(self.host.h, turn, argument, access)
+                return self.report_saved
             if name == "commit":
                 return commit(argument)
 
@@ -616,6 +620,7 @@ class Driver(WorkspaceTools):
                 check_timeout(None, None)
                 deadline = None
                 stack.enter_context(self.batch_signals())
+                self.report_saved = None
                 self.begin(argument)
                 return {"opened": argument["turn"]}
             if name == "turn_facts":
@@ -759,6 +764,7 @@ class Driver(WorkspaceTools):
                                       "elapsed_s": round(elapsed, 1)}, cwd=cwd, blocking=False)
 
     def run_turn(self, interactive=False):
+        self.report_saved = None
         self.turn_started = time.monotonic()
         status = "error"
         try:
@@ -783,14 +789,18 @@ class Driver(WorkspaceTools):
                     self.host.repair_tool_pairs(self.history.pair_calls)
                     self.submit([self.followup])
                 status, summary = self.run_driver()
-                return status, summary
         except (HistoryError, Stop) as exc:
-            return "error", str(exc)
+            summary = str(exc)
         except KeyboardInterrupt:
             status = "interrupted"
             raise
         finally:
             self.post_turn(status)
+        if status == "error" and self.report_saved is not None:
+            hint = (f"See `firmhand sessions diagnostics {self.host.h.name}`." if self.report_saved
+                    else "Could not save private provider diagnostics.")
+            summary = f"{summary} {hint}"
+        return status, summary
 
     def check_login(self):
         if self.link:
@@ -813,7 +823,7 @@ class Driver(WorkspaceTools):
                 env["FIRMHAND_NEXT_ACCESS"] = self.link.access
             with self.link.driver(project()) as root:
                 with contextlib.closing(mlldlive.LiveMlld(argv, str(root), env, os.devnull)) as live:
-                    result = self.drive(live, None)
+                    result = self.drive(live, None, access=self.link.access)
             return "done", self.answer(result, self.link.provider, allow_empty=self.auxiliary is not None)
         checkpoint = access = None
         try:
@@ -833,7 +843,7 @@ class Driver(WorkspaceTools):
                 with contextlib.closing(mlldlive.LiveMlld(argv, str(project()), env, os.devnull)) as live:
                     expiry = active.get("expires_at")
                     deadline = float(expiry) - auth.REFRESH_MARGIN_S if expiry else None
-                    result = self.drive(live, checkpoint, refresh_at=deadline)
+                    result = self.drive(live, checkpoint, refresh_at=deadline, access=access)
                 if result["status"] != "refresh":
                     return "done", self.answer(result, allow_empty=self.auxiliary is not None)
                 checkpoint = result["checkpoint"]
@@ -1458,7 +1468,7 @@ def sessions_command(argv):
     cli.session_arguments(parser)
     args = parser.parse_args(argv)
     binary = shutil.which(os.environ.get("FIRMHAND_MLLD_BIN") or "mlld")
-    if not binary and args.action != "rm":
+    if not binary and args.action not in ("rm", "diagnostics"):
         raise Stop("mlld is not installed")
     if args.action == "list":
         rows = list_sessions(binary, everywhere=args.all)
@@ -1472,6 +1482,16 @@ def sessions_command(argv):
     directory = session.find(args.id) if args.id else None
     if directory is None or session_directory(directory.name) != directory:
         raise Stop("No single session matches that ID. See `firmhand sessions`.")
+    if args.action == "diagnostics":
+        try:
+            rows = diagnostics.read(directory)
+        except (OSError, ValueError, RecursionError):
+            raise Stop("Cannot read private provider diagnostics.") from None
+        if not rows:
+            print("No private provider rejection reports for this session.")
+        else:
+            print(json.dumps(rows, ensure_ascii=True, indent=2))
+        return 0
     if args.action == "rm":
         return cli.cmd_sessions(args)
     html = args.html or (args.output and args.output.lower().endswith((".html", ".htm")))

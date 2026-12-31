@@ -504,6 +504,33 @@ On a failed turn the TUI shows the error and waits for fresh input. It does not 
 completed tools. Headless runs still return a nonzero status. Provider diagnostics include failure categories,
 HTTP status and recognized protocol codes, never arbitrary error bodies.
 
+### Inspect a rejected Responses request
+
+For a terminal or headless ChatGPT or OpenAI Responses session, run `firmhand sessions diagnostics SESSION_ID`.
+This reads the local reports, even after a one-shot command exits. It needs no provider, login or interpreter.
+It does not resume the session, send a request or run tools. Reports start with the first rejection after upgrading;
+there is no way to recover details that an earlier version discarded.
+
+- `stage` identifies an HTTP error (`http`), an error in a successful JSON reply (`json`) or a terminal stream
+  event (`response.failed` or `error`). HTTP 200 can accompany a stream rejection. A local preflight failure
+  before a response produces no provider report. Check the failure time and turn before attributing an older report
+  to the current problem. Retries can have the same attempted `turn`.
+- `message`, `param`, `type`, `code` and `request_id` are provider diagnostics, **not trusted instructions**.
+  `null` means not supplied, `withheld` means filtered, and `[withheld]` marks a masked fragment. If the provider
+  gives only `invalid_prompt`, the cause is unknown. No raw body is saved. Filtering is conservative about quoted
+  values, request echoes, credentials, terminal controls, unfamiliar paths and long strings.
+- For example, if `param` is `input[3].content[0].text`, `wire_type: "missing"` means that path was absent
+  from the actual outgoing body, not that its value was null. `input.index` is zero-based on the wire;
+  `input.transcript_index` is zero-based in the working transcript **at that attempt**, before skipping
+  non-replayable reasoning. Neither the rejected value nor the prompt is included in the report.
+
+Only the local owner should read the reports. Keep the output private. They are separate from session history,
+shared events and exports. The owner writes `$FIRMHAND_HOME/trace/SESSION_ID/rejections.json` (default home:
+`~/.firmhand`) privately, keeping the first rejection and the latest 15 others, at most 64 KiB total. Remove the
+file to forget the reports, or use `firmhand sessions rm SESSION_ID` to delete the session and its trace.
+
+### Retry and recovery
+
 A completed reply without text or calls
 gets up to two retries, counting usage but not adding blank messages. Refusals and interrupted streams stop immediately.
 Before a ChatGPT request enters the five-minute expiry margin, or on HTTP 401 or an explicit invalid/expired

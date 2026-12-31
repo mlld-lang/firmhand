@@ -29,7 +29,7 @@ LAUNCHER = Interface("hosted-launcher.mld", "@firmhand/launcher",
                      {"open": ["selection"], "drive": ["mode"], "close": ["code"]})
 HOST_MODULE = "@firmhand/driver"
 HOST_FUNCTIONS = {
-    "input_evidence": ["packet"], "request": ["action"], "retry": ["action"],
+    "input_evidence": ["packet"], "request": ["action"], "retry": ["action"], "rejection_report": ["wire"],
     "pause": ["seconds"], "repair": ["reason"], "sdk_request": ["body"], "workspace": ["intent"],
     "open_batch": ["wire"], "save_result": ["packet"], "turn_facts": ["turn"], "commit": ["plan"],
 }
