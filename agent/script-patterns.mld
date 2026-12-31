@@ -1,0 +1,38 @@
+>> Count syntax in requested source, never evaluate it. Collapse strings before looking for blocks so a
+>> quoted brace or example directive isn't counted. Keep quote markers for structural selectors.
+exe @patterns(source) = [
+  let @body = @source.replaceAll(/<<'?(\w+)'?\s*\n[\s\S]*?^\1\s*$/m, '""')
+  let @lines = @body.replaceAll(/^\s*(?:>>|\x2f\x2f)[^\n]*/m, "")
+
+  let @text = @lines.replaceAll(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/, '""')
+  let @blocks = @text.match(/(?<![\w.\x2f])(?:cmd|sh|js|node|py)(?::[^\s{]+)?\s*\{(?:[^{}]|\{[^{}]*\})*\}/g) ?? []
+  let @commands = @blocks.filter(@item.match(/^(cmd|sh)\b/))
+  let @embedded = @blocks.filter(!@item.startsWith("cmd"))
+  let @skeleton = @blocks.reduce(@acc.replace(@item, "BLOCK"), @text)
+  let @only = @skeleton.replaceAll(/\brun\s+BLOCK\b/, "").trim()
+  let @kind = match [
+    !@blocks.length => "native"
+    !@only && !@embedded.length => "command_only"
+    * => "mixed"
+  ]
+  let @shell = @commands.join("\n")
+  let @indirect = @shell.match(/\b(?:python[23]?(?:\.\d+)?|bash|sh|zsh|node|ruby|perl)\s+-(?:c|e|p)\b/g)
+  let @edits = @shell.match(/\b(?:sed\s+-i|perl\s+-\w*i|apply_patch|patch\s+)/g)
+  let @patches = @skeleton.match(/\bpatch\s+<[^>]+>/g)
+  let @reads = @skeleton.replaceAll(/\bpatch\s+<[^>]+>/, "")
+  let @loads = @reads.match(/<[^<>\s]+(?:\s+[^<>\n]+)?>/g) ?? []
+  let @sections = @loads.filter(@item.match(/\s+#/))
+  let @selectors = @loads.filter(@item.includes("{") && !@item.match(/\s+#/))
+  let @discovery = @selectors.filter(@item.includes("??"))
+  let @structural = @selectors.filter(!@item.includes("??") && @item.includes('""'))
+
+  => {
+    kind: @kind, command_blocks: @blocks.length - @embedded.length, embedded_blocks: @embedded.length,
+    indirect_interpreters: @indirect.length ?? 0, shell_edits: @edits.length ?? 0, native_patches: @patches.length ?? 0,
+    whole_reads: @loads.length - @selectors.length - @sections.length, section_reads: @sections.length,
+    definition_reads: @selectors.length - @discovery.length - @structural.length,
+    symbol_lists: @discovery.length, structural_searches: @structural.length
+  }
+]
+
+export { @patterns }
