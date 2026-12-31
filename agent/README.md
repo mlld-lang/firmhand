@@ -151,8 +151,8 @@ steers a batch or sends a message. In `--chat` and `-p` the same text remains an
 ### Line input and interruption
 
 `--chat` reads one prompt per line until EOF (Ctrl-D) or Ctrl-C at the prompt. Blank lines are ignored. It also
-accepts `--resume SESSION` and `--allow-account-change`. The launcher prints each answer to stdout immediately
-after its checkpoint. With all three streams on a POSIX terminal, it also previews the answer on stderr.
+accepts `--resume SESSION` and `--allow-account-change`. The launcher prints each answer to stdout after
+verifying its final event. With all three streams on a POSIX terminal, it also previews the answer on stderr.
 Pipes and redirected output never receive provisional text.
 `loop.mld` waits for follow-ups using native `match ask` over live stdio (24-hour idle
 limit). This is the only question. The
@@ -163,7 +163,18 @@ ends the run. Only credential refresh or changing model settings restarts the dr
 In an interactive POSIX terminal, **Enter steers**: type a new message while the agent works. A running script
 finishes, but remaining calls in that batch are marked not started. If you send a message while the model is
 responding, its request finishes before the agent checks for input, so it can skip the entire proposed batch.
-Messages arrive in order before the next model request. Piped lines remain separate prompts.
+Messages arrive in order before the next model request. Steering does not reset the prompt's turn limit.
+Piped lines remain separate prompts.
+
+The TUI, line chat and `-p` share the same bounded application drive. A locked console gets one instance;
+each submitted prompt gets its own interaction and delivery receipts. A separate owner reader checks the
+instance, interaction and submission before the next prompt or successful result. The private event stream
+uses `kind`; `-p --json` keeps its schema 1 `type` records and `done` / `replied` result names. Streaming
+deltas are previews, not confirmation. Neither replay nor opening a saved session submits a prompt.
+
+If a send was uncertain, check the session before deciding whether to send again. Unsent inputs return to
+the terminal editor as drafts, with verified image snapshots. Press Enter to submit a reviewed draft. The
+console never silently retries a draft on resume.
 
 Ctrl-C during a request or tool stops work. Interactive `--chat` prompts again if a checkpoint exists; enter a
 new message to continue or Ctrl-D to exit with status 130. `-p` and piped chat exit immediately with status 130

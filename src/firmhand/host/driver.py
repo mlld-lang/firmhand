@@ -67,6 +67,9 @@ class Driver(WorkspaceTools):
         self.allow_account_change = allow_account_change
         self.bound_tag = None
         self.input_recovery = None
+        self.owner = self.entry = self.final = None
+        self.return_drafts = None
+        self.interrupted = False
         self.project_evidence = None
         self.next_prompt = None
         self.line_preview = None
@@ -186,6 +189,7 @@ class Driver(WorkspaceTools):
                 if self.target.route != plan["route"]:
                     raise Stop("Gateway account changed during resume.")
                 self.apply_model()
+            self.open_console(meta["session_id"], restored["turn"], resume=True)
             recovery = restored.get("recovery")
             if self.resume_prompt:
                 # Hold the session lock while browsing. Do not open a new tape or repair a batch until submission.
@@ -351,7 +355,7 @@ class Driver(WorkspaceTools):
             yield
         finally:
             signal.signal(signal.SIGINT, previous)
-        if self.interrupted:
+        if self.interrupted and not self.owner:
             raise KeyboardInterrupt
 
     def tool(self, call):
@@ -383,7 +387,6 @@ class Driver(WorkspaceTools):
         return self.history.tool_facts(self.tool_id, self.tool_status, output, self.tool_security)
 
     def begin(self, batch):
-        self.redirects = []
         self.apply_edit(self.history.validate_edit("accepted", batch.get("accepted")), ())
         turn = self.host.meta["turn"] = batch["turn"]
         entry = batch["entry"]
@@ -397,7 +400,7 @@ class Driver(WorkspaceTools):
             self.host.trace.note(self.host._req, **entry)
             self.host.log(f"classifier refusal on {self.host.cfg['model']}: stopped")
             self.history.record_opening(batch, self.host.items, self.bound_tag)
-            raise Stop("the model's safety classifier declined this turn; nothing from that response was kept or run")
+            return
         if self.diagnostic:
             self.host.observe("diagnostic", **batch["events"])
         for event in batch["display"]:
@@ -466,22 +469,15 @@ class Driver(WorkspaceTools):
         ack = plan["ack"]
         if plan["update"] == "replace":
             ack["replace"] = self.transcript()[:]
-        if plan["steer"] and not self.interrupted:
-            # Also catch input during the last tool. All calls must be paired before the new user messages.
-            steering = plan.get("steering") or self.redirects + self.steering()
-            if steering:
-                self.check_login()
-                if plan.get("steering"):
-                    messages = [Message(row["text"], tuple(imagefiles.snapshot_bytes(self.host.h, part["image_url"])
-                                                           for part in row["images"])) for row in steering]
-                else:
-                    messages = [as_message(value) for value in steering]
-
-                submitted = self.submit(messages)
-                ack["steer"] = [event["text"] for event in submitted["steer"]]
-                for message, event in zip(messages, submitted["steer"]):
-                    self.host.observe(**event, labels=message.labels)
-                attach_images(ack, messages)
+        if plan.get("steering") and not self.interrupted:
+            self.check_login()
+            messages = [Message(row["text"], tuple(imagefiles.snapshot_bytes(self.host.h, part["image_url"])
+                                                   for part in row["images"])) for row in plan["steering"]]
+            submitted = self.submit(messages)
+            ack["steer"] = [event["text"] for event in submitted["steer"]]
+            for message, event in zip(messages, submitted["steer"]):
+                self.host.observe(**event, labels=message.labels)
+            attach_images(ack, messages)
         return plan["route"], ack
 
     def settings_inputs(self):
@@ -532,7 +528,7 @@ class Driver(WorkspaceTools):
         else:
             ack.update(plan["ack"])
         attach_images(ack, [message])
-        return ack, {"text": message.text}
+        return dict(ack, entry=self.entry), {"text": message.text}
 
     def host_service(self, name, value, deadline):
         if name == "sdk_request" and self.link and self.link.sdk:
@@ -565,6 +561,59 @@ class Driver(WorkspaceTools):
                 return True
         raise Stop("Unexpected host request from agent.mld")
 
+    def open_console(self, cache, turn, *, resume=False):
+        opened = self.history.pure("app/interaction.mld", "openConsole", session=self.host.h.name,
+                                   cache=cache, turn=turn, resume=resume, account=self.bound_tag,
+                                   recovery=self.input_recovery)
+        self.owner = opened["state"]
+        if resume:
+            self.report(opened["receipt"])
+
+    def input_parts(self, message):
+        return [{"type": "input_image", "image_url": imagefiles.store(self.host.h, data), "detail": "auto"}
+                for data in message.images]
+
+    def commands(self, gate):
+        if self.interrupted:
+            return [dict(gate, op="interrupt", id=gate["last"] + 1)]
+        if not self.next_prompt or gate["point"] != "batch":
+            return []
+        messages = [as_message(value) for value in self.steering()]
+        if messages:
+            self.check_login()
+        commands = []
+        for index, message in enumerate(messages, 1):
+            text = (self.history.pure("context.mld", "shellText", value=message.shared)
+                    if message.shared else message.text)
+            commands.append(dict(gate, op="steer", id=gate["last"] + index, text=text,
+                                 images=self.input_parts(message)))
+        return commands
+
+    def report(self, receipt):
+        if "outcome" in receipt:
+            outcome = receipt["outcome"]
+            entry = self.entry["receipt"]
+            client = "json" if self.printing and self.printing.json else "terminal"
+            with conversation(self.host.cfg["mlld_bin"], self.host.h) as reader:
+                final = reader.console_final(self.owner["cache"], client, entry)
+            if any(final[key] != outcome[key] for key in ("instance", "interaction", "submission",
+                                                          "turn", "status", "reason")):
+                raise Stop("Inconsistent console outcome.")
+            self.final = final
+            self.owner = receipt["owner"]
+            delivery = outcome["delivery"]
+        else:
+            delivery = receipt.get("delivery")
+        if delivery:
+            if delivery["uncertain"]:
+                self.notice("Input delivery uncertain. Check the session before sending again.")
+            if delivery["drafts"]:
+                if self.return_drafts:
+                    self.return_drafts(self.host.h, delivery["drafts"])
+                else:
+                    self.notice("Unsent input saved. Resume in the terminal to edit it before sending.")
+        return True
+
     def drive(self, live, checkpoint, *, refresh_at=None, access=None):
         deadline = time.monotonic() + 3600
 
@@ -587,12 +636,27 @@ class Driver(WorkspaceTools):
                 if route == "continue":
                     deadline = time.monotonic() + 3600
                     return ack
-                # A user can still edit the transcript while the prompt is open.
+            elif self.next_prompt and batch["disposition"] == "final" and not self.interrupted:
+                # Keep the private reply here until its final has been acknowledged and independently read.
+                ack = plan["ack"]
+                if plan["update"] == "replace":
+                    ack["replace"] = self.transcript()[:]
                 pending = batch["entry"]["text"], ack
             return {"turn": batch["turn"]}
 
         def service(name, argument):
             nonlocal deadline
+            if name == "lifecycle" and self.entry:
+                records = json.loads(argument)["records"]
+                if not records or any(row.get("kind") != "event" or row.get("type") != "firmhand.lifecycle"
+                                      or row["data"].get("instance") != self.owner["instance"] for row in records):
+                    raise Stop("Unexpected lifecycle evidence")
+                self.history.record(records)
+                return True
+            if name == "report" and self.entry:
+                return self.report(argument)
+            if name == "commands" and self.entry and pending is None:
+                return self.commands(argument)
             if pending is not None:
                 raise Stop("Unexpected host callback while waiting for input")
             if name == "input_evidence":
@@ -600,7 +664,9 @@ class Driver(WorkspaceTools):
                 data = record.get("data", {})
                 if (record.get("kind") != "event" or record.get("type") != "firmhand.input"
                         or data.get("session") != self.host.h.name or data.get("cache") != self.host.meta["session_id"]
-                        or data.get("account_tag") != self.bound_tag):
+                        or data.get("account_tag") != self.bound_tag or not self.entry
+                        or data.get("instance") != self.owner["instance"]
+                        or data.get("interaction") != self.entry["receipt"]["interaction"]):
                     raise Stop("Unexpected input evidence")
                 self.history.record([record])
                 return record
@@ -635,14 +701,12 @@ class Driver(WorkspaceTools):
                     return self.tool(argument)
             else:
                 return self.host_service(name, argument, deadline)
-            result = {}
-            if self.next_prompt and not self.interrupted and not self.redirects:
-                self.redirects = self.steering()
-            result.update(interrupted=self.interrupted, redirected=bool(self.redirects))
-            return result
+            return {"interrupted": self.interrupted}
 
         def prompt(ask):
             nonlocal deadline, pending
+            if not self.final or self.final["status"] != "completed":
+                raise Stop("Unexpected question before a confirmed final.")
             result = self.prompt_reply(ask, pending)
             pending = None
             deadline = time.monotonic() + 3600
@@ -664,6 +728,10 @@ class Driver(WorkspaceTools):
         balance = {key: self.host.meta[key] for key in ("cost_usd", "cost_known", "model_latency_s")}
         payload = {**self.settings_inputs(), "previous": self.previous, "items": self.transcript(),
                    "checkpoint": checkpoint, "balance": balance, "request": self.host._req}
+        if self.entry:
+            payload.update(entry=self.entry, account=self.bound_tag)
+            if checkpoint:
+                payload["previous"] = {"turn": self.entry["state"]["turn"]}
         if refresh_at is not None:
             payload["refresh_at"] = refresh_at
         if self.auxiliary is not None:
@@ -683,7 +751,10 @@ class Driver(WorkspaceTools):
         if callbacks.active is not None or pending is not None:
             raise Stop("Incomplete turn exchange from agent.mld")
         result = json.loads(frame["result"]["output"])
-        if result.get("outcome", {}).get("reason") == "interrupted":
+        if self.entry and result["status"] != "refresh":
+            if not self.final or self.final["reason"] != result.get("outcome", {}).get("reason"):
+                raise Stop("Missing final outcome for this submission.")
+        if self.final and self.final["reason"] == "interrupted":
             self.host.meta["status"] = "interrupted"
             self.host.save_meta()
             raise KeyboardInterrupt
@@ -693,6 +764,8 @@ class Driver(WorkspaceTools):
 
     @staticmethod
     def answer(result, provider="ChatGPT", *, allow_empty=False):
+        if result["status"] == "refused":
+            raise Stop("the model's safety classifier declined this turn; nothing from that response was kept or run")
         if result["status"] == "stopped_max_cost":
             raise Stop("Session cost limit (max_cost_usd) reached.")
         if result["status"] == "stopped_max_turns":
@@ -731,9 +804,16 @@ class Driver(WorkspaceTools):
     def submit(self, messages, *, initial=False, prefix="", followup=False):
         entries = []
         for message in messages:
-            images = [{"type": "input_image", "image_url": imagefiles.store(self.host.h, data), "detail": "auto"}
-                      for data in message.images]
+            images = self.input_parts(message)
             entries.append({"text": message.shared or message.text, "before": message.context_before, "images": images})
+        if self.owner and (initial or followup or self.entry is None):
+            text = messages[0].text.removesuffix("\n") if initial else messages[0].text
+            self.entry = self.history.pure("app/interaction.mld", "submitConsole", state=self.owner,
+                                           text=text, images=entries[0]["images"])
+            receipt = self.entry["receipt"]
+            if receipt["status"] != "accepted":
+                raise Stop(f"Submission rejected: {receipt['reason']}")
+            self.final = None
         plan = self.history.submit(entries, prefix, initial=initial, restart=self.restart,
                                    state=self.edit_state(), followup=followup)
         if "task" in plan:
@@ -780,6 +860,8 @@ class Driver(WorkspaceTools):
                     if not self.restart:
                         info = agent.read_json(self.host.h / "session.json", {})
                         self.project_evidence = bind_session(self.history, self.cwd, info, self.host.meta)
+                    if not self.diagnostic:
+                        self.open_console(self.host.meta["session_id"], self.host.meta["turn"])
                     prefix, first = self.initial
                     self.submit([first], initial=True, prefix=prefix)
                     self.initial = None
@@ -1409,6 +1491,7 @@ def run_session(args, link, binary, screen, read):
             worker.host.log_to_stderr = False
             worker.host.observer = screen.event
             worker.steering = screen.steering
+            worker.return_drafts = screen.recover_inputs
         elif (args.chat and os.name == "posix" and os.environ.get("TERM") != "dumb"
               and all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))):
             from .terminal import LinePreview
@@ -1417,7 +1500,7 @@ def run_session(args, link, binary, screen, read):
             rc = worker.run()
             if not screen or not rc:
                 if args.printing:
-                    args.printing.finish(worker.host, rc)
+                    args.printing.finish(worker.host, rc, worker.final)
                 elif rc or not args.chat:
                     print(worker.host.meta["finish_summary"], file=sys.stderr if rc else sys.stdout)
                 return dict(kind="end", code=rc)

@@ -210,3 +210,26 @@ def test_progress_does_not_advance_a_reader(writer, pending_session):
     assert hint("fray") == dict(topic="firmhand.progress", event=progress)
     assert hint("terminal", False) is None and hint("json", role="progress") is None
     assert stream(pending_session) == []
+
+
+def test_shipped_json_never_borrows_an_earlier_final(launch, tmp_path, monkeypatch, capsys):
+    server, _ = launch
+    server.script = [[fakes.say("Earlier.")], [fakes.say("No confirmation.")]]
+    assert driver.main(["-p", "Start.", "--json"]) == 0
+    session, = (tmp_path / ".firmhand/sessions").iterdir()
+    first = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert first["type"] == "result" and first["status"] == "done"
+    record = driver.History.record
+
+    def lose_final(self, records):
+        if not any(row.get("type") == "firmhand.lifecycle" and row["data"]["kind"] == "final" for row in records):
+            record(self, records)
+
+    monkeypatch.setattr(driver.History, "record", lose_final)
+    assert driver.main(["--resume", session.name, "-p", "Next.", "--json"]) == 1
+    frames = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    result, = [row for row in frames if row["type"] == "result"]
+    assert result["status"] == "error" and "No confirmed final" in result["summary"]
+    assert all("kind" not in row for row in frames)
+    snapshot = application_view(session)["snapshot"]
+    assert not snapshot.get("final") and len(server.requests) == 2

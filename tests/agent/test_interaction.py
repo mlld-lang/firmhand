@@ -27,79 +27,20 @@ def commands(request, project, handoff, host_env, tmp_path, monkeypatch):
     log = tmp_path / "commands.jsonl"
     module = "command-owner.mld"
     fixture = Path(__file__).with_name(module).read_text().replace("LOG_PATH", json.dumps(str(log)))
-    # The pure submit gate has no access to driver callbacks, including when the live observer is bound.
     idle = "exe @tick(gate) = [ => null ]\n"
-    (root / "command-entry.mld").write_text(idle + fixture.replace("SCRIPT", "{}"))
-    start = 'import { @enter, @transport, @leave } from "./command-owner.mld"\n'
 
-    def install_terminal():
-        imports = start
-        # Bind the private control's save capability only on this disposable host.
-        monkeypatch.setitem(driver.HOSTED.functions, "lifecycle", ["wire"])
-
-        class Batch(driver.HostedBatch):
-            def __call__(self, name, arg):
-                if name in ("lifecycle", "observe") and not self.closing and not self.awaiting:
-                    return self.service(name, arg)
-                return super().__call__(name, arg)
-
-        monkeypatch.setattr(driver, "HostedBatch", Batch)
-        imports += 'import { @lifecycle } from @firmhand/driver\n'
-
-        class Owner(driver.Driver):
-            def host_service(self, name, value, deadline):
-                if name == "observe":
-                    return read_view(self.host.h, "notify", "@input.sdk.session, @input.sdk.query.instance",
-                                     dict(instance=value), source="passive.mld")
-                if name == "lifecycle":
-                    records = json.loads(value)["records"]
-                    assert all(row["type"] == "firmhand.lifecycle" for row in records)
-                    self.history.record(records)
-                    return True
-                return super().host_service(name, value, deadline)
-
-            def submit(self, messages, **kwargs):
-                if not hasattr(self, "entry"):
-                    session = self.host.h.name
-                    self.entry = self.history.pure(
-                        "command-entry.mld", "enter", session=session, turn=self.host.meta["turn"],
-                        cache=self.host.meta["session_id"], requested=session if self.followup else None,
-                        text=messages[0].text.removesuffix("\n"),
-                    )
-                return super().submit(messages, **kwargs)
-
-            def settings_inputs(self):
-                entry = dict(self.entry, account=self.bound_tag, recovery=self.input_recovery)
-                return dict(super().settings_inputs(), accepted=entry)
-
-        monkeypatch.setattr(driver, "Driver", Owner)
-        entry = root / "hosted-agent.mld"
-        source = entry.read_text().replace(
-            "@drive(@input.sdk, null, @services)",
-            "@drive(@input.sdk, null, @services, @transport(@input.sdk.accepted, @lifecycle))",
-        )
-        source = source.replace("const @discard =", "@leave(@result, @lifecycle)\nconst @discard =")
-        entry.write_text(imports + source)
-
-    installed = False
+    def observe(directory, instance):
+        read_view(directory, "notify", "@input.sdk.session, @input.sdk.query.instance",
+                  dict(instance=instance), source="passive.mld")
 
     def run(script, *, session=None, task="Begin.", status="completed", code=0, opposite=False, watch=False):
         owner = request.param
         if opposite:
             owner = "fray" if owner == "terminal" else "terminal"
-        nonlocal installed
-        if owner == "terminal" and not installed:
-            install_terminal()
-            installed = True
-
         log.unlink(missing_ok=True)
         tick = idle
         if watch and owner == "fray":
             tick = 'import { @notify } from @firmhand/observer\nexe @tick(gate) = [ => try @notify(@gate.instance) ]\n'
-        elif watch:
-            monkeypatch.setitem(driver.HOSTED.functions, "observe", ["instance"])
-            tick = ('import { @observe } from @firmhand/driver\n'
-                    'exe @tick(gate) = [ => try @observe(@gate.instance) ]\n')
         (root / module).write_text(tick + fixture.replace("SCRIPT", json.dumps(script)))
         _, sessions = handoff
         if owner == "fray":
@@ -112,8 +53,29 @@ def commands(request, project, handoff, host_env, tmp_path, monkeypatch):
             assert (json.loads(result.stdout)["status"] == "done") == (code == 0)
         else:
             args = ["-p", task] + (["--resume", session.name] if session else [])
-            assert driver.main(args) == code
-        records = [json.loads(line) for line in log.read_text().splitlines()]
+            # Script the console's input port, not the launcher, drive or writer.
+            records = []
+            report = driver.Driver.report
+
+            def receive(self, gate):
+                if watch:
+                    observe(self.host.h, gate["instance"])
+                key = f"{gate['point']}:{int(gate['turn'])}:{int(gate.get('slot') or 0)}"
+                return [{**gate, "id": gate["last"] + i, **cmd} for i, cmd in enumerate(script.get(key, ()), 1)]
+
+            def capture(self, receipt):
+                records.append(receipt.get("outcome", receipt))
+                return report(self, receipt)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(driver.Driver, "commands", receive)
+                patch.setattr(driver.Driver, "report", capture)
+                assert driver.main(args) == code
+            if watch:
+                observe(sessions / records[-1]["session"], records[-1]["instance"])
+        if owner == "fray":
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+
         submitted = next(row for row in records if row.get("op") == "submit")
         final = records[-1]
         assert submitted["status"] == "accepted" and submitted["input_id"] == final["submission"]

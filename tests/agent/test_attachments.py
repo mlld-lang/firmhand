@@ -5,7 +5,7 @@ from pathlib import Path
 
 import fakes
 from firmhand.host import driver as run
-from .support import history_events, terminal_client
+from .support import application_view, history_events, terminal_client
 
 
 def test_tui_clipboard_drop_followup_and_fork(launch, tmp_path, monkeypatch):
@@ -142,5 +142,10 @@ def test_tui_image_steering_survives_replay(launch, tmp_path):
     assert "Not started" in json.dumps(items)
     assert [it["content"][1:] for it in items[-3:]] == [[], [run.agent.image_part(data)], []]
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    rows = application_view(directory)["events"]
+    accepted = [row for row in rows if row["kind"] == "input_accepted"]
+    assert [row["op"] for row in accepted] == ["submit", "steer", "steer", "steer"]
+    assert len({row["interaction"] for row in accepted}) == 1
+    assert rows[-2]["submission"] == accepted[0]["input_id"]
     with run.conversation(os.environ["FIRMHAND_MLLD_BIN"], directory) as history:
         assert history.replay()["items"] == fakes.transcript(directory)

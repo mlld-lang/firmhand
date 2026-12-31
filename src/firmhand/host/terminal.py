@@ -30,7 +30,7 @@ from rich.table import Table
 from rich.text import Text
 
 from firmhand import __version__, attachments, brand, connections, inputs, mcp, meter, session, style, tui, ui
-from firmhand.runtime import agent, auth, providers
+from firmhand.runtime import agent, auth, imagefiles, providers
 from firmhand.terminal_theme import TerminalTheme
 
 from . import accounts, export, project
@@ -1577,6 +1577,25 @@ class Terminal(ui.PasteBuffer):
 
     def steering(self):
         return self.messages.steering()
+
+    def recover_inputs(self, directory, drafts):
+        entries = []
+        for row in drafts:
+            text = row["text"]
+            try:
+                parts = tuple(imagefiles.snapshot_bytes(directory, part["image_url"]) for part in row["images"])
+            except (ValueError, OSError):
+                self.console.print("Could not restore a draft with missing or changed images.", style="warn")
+                continue
+            # Preserve the original placeholder order, including drafts that used named files instead.
+            numbers = list(dict.fromkeys(int(n) for n in re.findall(r"\[Image #(\d+)\]", text)))
+            while len(numbers) < len(parts):
+                numbers.append(max(numbers, default=0) + 1)
+                text += f" [Image #{numbers[-1]}]"
+            images = {n: ("recovered", data) for n, data in zip(numbers, parts)}
+            entries.append(Queued(attachments.Message(text, parts), text, images, {}, {}))
+        if entries and self.app.loop and not self.closed.is_set():
+            self.app.loop.call_soon_threadsafe(self.editor.return_drafts, entries)
 
     def interrupted(self, event="interrupted"):
         self._wait_stage(cut=True)

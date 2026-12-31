@@ -1,5 +1,5 @@
 import { @sendInputs } from "./app/delivery.mld"
-import { @beginInteraction, @poll, @finishInteraction, @recordOutcome } from "./app/interaction.mld"
+import { @beginInteraction, @poll, @finishInteraction, @recordOutcome, @closeOwner } from "./app/interaction.mld"
 import { @warming, @settled } from "./warm.mld"
 import { @turnLimit, @price } from "./usage.mld"
 import { @privateInput } from "./side.mld"
@@ -338,6 +338,10 @@ exe @turns(start, cfg, harness, services, control) = [
     if @live.phase == "stopping" => done @finishInteraction(@live, @last, { status: "interrupted" })
     let @sending = @sendInputs(@control, @live, false)
     let @response = @request(@start, @cfg, @harness, @services, @prior, @balance)
+    if @control && @response.stop.status == "refresh" [
+      >> Credential rotation resumes this attempt group; it isn't a second input or a final failure.
+      done { status: "refresh", checkpoint: { ...@response.stop.checkpoint, owner: @sending } }
+    ]
     if @response.stop => done @finishInteraction(@sending, @last, @response.stop)
     if @response.retry => continue { ...@response.retry, owner: @sending }
     let @witnessed = @sendInputs(@control, @sending, true)
@@ -360,7 +364,11 @@ exe @turns(start, cfg, harness, services, control) = [
     if @saved.route == "stop" && @empty => done @finishInteraction(@active, @turn, { status: "empty" })
     if @saved.route == "stop" [
       let @answer = { status: "done", answer: @paid.entry.text }
-      done @finishInteraction(@active, @turn, @answer)
+      let @previous = { turn: @turn, totals: @paid.usage.totals, balance: @paid.balance,
+                        keepalive_off: @prior.keepalive_off, no_options: @prior.no_options }
+      let @more = { previous: @previous, items: @response.items, output: @paid.reply.output }
+      let @finished = @start.interactive ? { ...@answer, continuation: @more } : @answer
+      done @finishInteraction(@active, @turn, @finished)
     ]
     let @pause = @empty && !@saved.newPrompt
     let @delay = @pause ? @waitForRetry(0.2, @services) : true
@@ -377,7 +385,7 @@ exe @turns(start, cfg, harness, services, control) = [
       turn: @turn, totals: @paid.usage.totals, balance: @next,
       keepalive_off: @prior.keepalive_off || @results.cache.off,
       no_options: @prior.no_options, blanks: @saved.newPrompt ? 0 : @response.blanks,
-      turns: @reset ? 0 : @spent + 1, refreshed: @refreshed
+      turns: @reset ? 0 : @spent + 1, refreshed: @saved.newPrompt ? false : @refreshed
     }
   ]
   => @result
@@ -402,7 +410,10 @@ exe @drive(start, harness, services, control = null) = [
     let @private = { ...@control, write: @writer, account: @start.account ?? @control.account }
     if !@private.account || @control.receipt.status != "accepted" || @control.receipt.op != "submit" ||
        @control.receipt.input_id != @accepted.submission [ bail "Unbound submission" ]
-    let @saved = @beginInteraction(@private, @start.input_recovery ?? @control.recovery)
+    let @saved = match [
+      @start.checkpoint.owner => @start.checkpoint.owner
+      * => @beginInteraction(@private, @start.input_recovery ?? @control.recovery)
+    ]
     let @result = @turns(@start, @cfg, @harness, @services, { ...@private, state: @saved })
     if @result.outcome [ @recordOutcome(@control.save, @result.outcome) ]
     => @result
@@ -410,4 +421,32 @@ exe @drive(start, harness, services, control = null) = [
   => @turns(@start, @cfg, @harness, @services, null)
 ]
 
-export { @drive }
+>> The editor waits outside the bounded drive. Keep the warm connection and private transcript, not the
+>> previous interaction's retry or turn budget. Only a new, acknowledged submit starts another drive.
+exe @console(start, services, receive, report, save) = [
+  let @host = { ...@start.host, chat: false }
+  let @result = loop(endless) [
+    let @current = @input ?? { ...@start, host: @host, interactive: @start.host.chat }
+    let @control = { ...@current.entry, account: @start.account, receive: @receive, report: @report, save: @save }
+    let @run = @drive(@current, null, @services, @control)
+    if @run.status == "refresh" => done @run
+    let @outcome = @run.outcome
+    let @confirmed = @report({ outcome: @outcome, owner: @run.owner })
+    if !@confirmed => bail "Missing console outcome"
+    let @more = @run.continuation
+    if @more [
+      let @message = @prompt()
+      if @message != null [
+        let @ack = @bridge.ack
+        if @ack.turn != @outcome.turn || @ack.entry.input.text != @message => bail "Unexpected submission"
+        let @items = @advance(@more.items, @more.output, [], @ack, [@message])
+        continue { ...@current, entry: @ack.entry, items: @items, previous: @more.previous, checkpoint: null }
+      ]
+    ]
+    @closeOwner(@run.owner, @save)
+    done { ...@run, continuation: null }
+  ]
+  => @result
+]
+
+export { @drive, @console }

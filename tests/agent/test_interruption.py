@@ -12,7 +12,7 @@ import pytest
 
 import fakes
 from firmhand.host import driver as run
-from .support import chat, chat_command, history_events, replay_screen
+from .support import application_view, chat, chat_command, history_events, replay_screen
 
 
 def test_abrupt_chat_exit_recovers_completed_prompts(launch, tmp_path, monkeypatch):
@@ -61,7 +61,12 @@ def test_interrupt_preserves_partial_batch_without_retry(launch, tmp_path, monke
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert started == [1, 2] and len(server.requests) == 1
     assert fakes.meta(directory)["status"] == "interrupted"
+    rows = application_view(directory)["events"]
+    requested, = [e for e in rows if e["kind"] == "interrupt_requested"]
+    final, = [e for e in rows if e["kind"] == "final"]
+    assert requested["interaction"] == final["interaction"] and final["reason"] == "interrupted"
     before = fakes.transcript(directory)
+
     results = [i for i in before if i.get("type") == "function_call_output"]
     assert [r["call_id"] for r in results] == ["call_mlld_1", "call_mlld_2", "call_mlld_3"]
     assert results[0]["output"] == "First finished."
@@ -337,10 +342,10 @@ def test_workspace_result_reports_steering_before_next_tool(launch, monkeypatch,
     assert context[-1]["content"][0]["text"] == "Report instead."
 
 
-def test_steering_at_last_tool_after_edit_resets_turn_budget(launch, tmp_path, monkeypatch, updates):
+def test_steering_at_last_tool_after_edit_uses_remaining_turn_budget(launch, tmp_path, monkeypatch, updates):
     server, _ = launch
     server.script = [[fakes.call("mlld", 1, source="show 1")], [fakes.say("Done.")]]
-    monkeypatch.setitem(run.agent.DEFAULT_CONFIG, "max_turns", 1)
+    monkeypatch.setitem(run.agent.DEFAULT_CONFIG, "max_turns", 2)
     waiting = []
 
     def tool(self, args, number):

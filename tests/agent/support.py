@@ -47,7 +47,8 @@ def read_view(directory, function, args, query, *, role="owner", attempts=(), se
     meta = json.loads((directory / ".state/meta.json").read_text())
     grant = dict(session=directory.name, role=role, attempts=attempts, cache=meta["session_id"])
     payload = dict(session=session or directory.name, query=query or {"op": "calls"}, recipient=grant if role else None)
-    with contextlib.closing(run.History(os.environ["FIRMHAND_MLLD_BIN"], directory)) as reader:
+    with run.conversation(os.environ["FIRMHAND_MLLD_BIN"], directory) as reader:
+        grant["history"] = reader.session
         result = reader.request("process", script=script, filePath=str(directory / "offline.mld"),
                                 payload=payload, tape=False)
         return json.loads(result["output"])
