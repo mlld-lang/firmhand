@@ -6,7 +6,7 @@ import pytest
 
 import fakes
 from firmhand.host import driver as run
-from .support import chat, history_events
+from .support import application_view, chat, history_events
 
 
 def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeypatch, capsys):
@@ -51,7 +51,11 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
         elif method == "host:result":
             assert params["requestId"] == callbacks[-1] and params["labels"] == [".untrusted"]
             value = params["value"]
-            if "opened" in value:
+            if value is True or value == []:
+                return req
+            if value.get("type") == "firmhand.input":
+                assert value["data"]["phase"] in ("accepted", "sending", "delivered")
+            elif "opened" in value:
                 openings.append(value["opened"])
             elif "call_id" in value:
                 facts.append(value)
@@ -103,6 +107,13 @@ def test_three_prompts_one_driver_then_resume(launch, tmp_path, updates, monkeyp
     assert server.requests[-1]["input"][-1]["content"][0]["text"] == "Fourth?"
     meta = fakes.meta(directory)
     assert meta["input_tokens"] == 6015 and meta["tool_calls"] == 2 and meta["turn"] == 6
+    events = application_view(directory)["events"]
+    accepted = [row for row in events if row["kind"] == "input_accepted"]
+    finals = [row for row in events if row["kind"] == "final"]
+    assert [row["turn"] for row in finals] == [2, 4, 5, 6]
+    assert [row["submission"] for row in finals] == [row["input_id"] for row in accepted]
+    assert len({row["interaction"] for row in finals}) == 4
+    assert len({row["instance"] for row in finals[:3]}) == 1 and finals[3]["instance"] != finals[0]["instance"]
 
 
 def test_chat_refresh_budget_resets_after_answer(launch, tmp_path, monkeypatch, capsys):
@@ -140,7 +151,7 @@ def test_chat_edits_while_waiting_apply_once(launch, tmp_path, monkeypatch, upda
 
     monkeypatch.setattr(run, "read_prompt", edit)
     assert chat(monkeypatch, "One\nTwo\nThree\n") == 0
-    assert [set(u) for u in updates] == [{"turn", "replace"}, {"turn", "append"}]
+    assert [set(u) for u in updates] == [{"turn", "replace", "entry"}, {"turn", "append", "entry"}]
     assert len(server.requests[1]["input"]) == 1
     assert server.requests[1]["input"][0]["content"][0]["text"] == "Two"
     assert "Forget me." not in json.dumps(server.requests[2])

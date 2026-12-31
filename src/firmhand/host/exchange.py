@@ -29,7 +29,8 @@ LAUNCHER = Interface("hosted-launcher.mld", "@firmhand/launcher",
                      {"open": ["selection"], "drive": ["mode"], "close": ["code"]})
 HOST_MODULE = "@firmhand/driver"
 HOST_FUNCTIONS = {
-    "input_evidence": ["packet"], "request": ["action"], "retry": ["action"], "rejection_report": ["wire"],
+    "input_evidence": ["packet"], "request": ["action"], "retry": ["action"],
+    "rejection_report": ["wire"], "lifecycle": ["wire"], "commands": ["gate"], "report": ["receipt"],
     "pause": ["seconds"], "repair": ["reason"], "sdk_request": ["body"], "workspace": ["intent"],
     "open_batch": ["wire"], "save_result": ["packet"], "turn_facts": ["turn"], "commit": ["plan"],
 }
@@ -107,8 +108,8 @@ class HostedBatch:
             self.active, self.closing = None, False
             return result
         if self.closing:
-            raise self.error("Expected turn commit from agent.mld")
-        if name == "input_evidence" and self.awaiting is None:
+            raise self.error("Incomplete turn exchange: Expected turn commit from agent.mld")
+        if name in ("input_evidence", "lifecycle", "commands", "report") and self.awaiting is None:
             return self.service(name, arg)
         if name == "open_batch":
             if self.active is not None:

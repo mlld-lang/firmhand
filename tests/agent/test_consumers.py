@@ -195,3 +195,28 @@ def test_no_catch_up_after_lost_reply(commands, observer, project, handoff, host
     assert quiet_history(session, observer, server, expected) == [done, unknown, skipped]
     assert len(server.requests) == 2 and "Outcome unknown" in str(server.requests[-1]["input"])
     assert Path("ledger.txt").read_bytes() == b"initial\nentry\n" and not Path("third.txt").exists()
+
+
+def test_shipped_json_presents_owner_events_without_private_ids(launch, tmp_path, capsys):
+    server, _ = launch
+    source = 'show "ordered result"'
+    server.script = [[fakes.call("mlld", 1, source=source)], [fakes.say("Finished.")], [fakes.say("Replied.")]]
+    assert driver.main(["-p", "Inspect.", "--json"]) == 0
+    session, = (tmp_path / ".firmhand/sessions").iterdir()
+    stdout = capsys.readouterr().out
+    frames = [json.loads(line) for line in stdout.splitlines()]
+    events = application_view(session)["events"]
+    assert all("kind" not in row for row in frames)
+    assert [row["turn"] for row in frames if row["type"] == "model_call"] == [
+        row["turn"] for row in events if row["kind"] == "usage"] == [1, 2]
+    start, end = [row for row in frames if row["type"].startswith("tool_")]
+    assert start["args"]["source"] == source and end["type"] == "tool_end"
+    output, = [item for item in server.requests[1]["input"] if item["type"] == "function_call_output"]
+    assert end["result"] == output["output"] and not end["failed"]
+    attempt, result = [row for row in events if row["kind"].startswith("tool_")]
+    assert attempt["attempt"] == result["attempt"] and result["status"] == "completed"
+    assert result["attempt"] not in stdout and result["instance"] not in stdout
+    assert driver.main(["--resume", session.name, "-p", "Continue.", "--json"]) == 0
+    resumed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert resumed[-1]["type"] == "result" and resumed[-1]["status"] == "replied"
+    assert resumed[-1]["summary"] == "Replied." and len(server.requests) == 3
