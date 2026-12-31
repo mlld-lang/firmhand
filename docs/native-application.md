@@ -187,19 +187,30 @@ Printing a question or event does not answer it or acknowledge a write.
 
 ## First acceptance test: hand off a session after a lost reply
 
-Extend the [standalone round-trip tests](../tests/agent/test_direct.py) with a disposable project, a local fake
-provider and the same scripted calls under both hosts. Stop the writer after an append changes the file but
-before its outcome is recorded. Resume the exact session under the other host with a newer decoy session present.
+[The handoff tests](../tests/agent/test_handoff.py) run the same three calls in separate disposable projects,
+terminal → minimal Fray and minimal Fray → terminal. Only the test copy of the dispatcher pauses. The append
+has changed the file, the project has recorded the outcome and the child has returned. The writer then stops
+**before** saving the second conversation result, not after saving it and losing an acknowledgement.
 
-| Ordered evidence | Expected recovery |
+| Evidence at the stop | What the next request contains |
 | --- | --- |
-| First call: read with a committed result | Completed; retain the result. |
-| Second call: append witnessed, reply missing | Outcome unknown; exactly one physical append. |
-| Third call: ordered dispatch never reached it | Not started; do not dispatch it on resume. |
+| Read: result and matching receipt | The original public lines and status, without the protected diagnostic. |
+| Append: intent and attempt, no conversation result or receipt | Outcome unknown, even with one entry on disk. |
+| Third call: listed in the batch, no attempt | Not started. |
 
-Do not infer non-execution from a missing reply alone. Compare the next provider input, not just the final text.
-Include a protected result alongside useful public output, a denied operation followed by allowed work, a wrong
-account refused before any request, and a conflicting writer. Repeat in both directions. Keep a non-project control.
+The other owner cannot take the lock while the writer is paused. After a newer decoy session completes, a
+changed account is refused before repair. Neither refusal changes history or contacts the local fake provider.
+The authorized owner resumes by exact ID with an explicit follow-up. The test compares the actual ordered
+request with the original context, calls, outputs and follow-up. Each run keeps its own environment, session
+identity, tool timings and elapsed-time notes. Reopening again neither repeats the append nor starts slot three.
+
+The parent marks the public read as untrusted. Separately, the project records the append's `.untrusted` output
+as influence, even though the provider never receives that reply. In a **new** batch, the inherited policy denies
+a command and permits a native write. The project verdict explains the denial; the provider sees only the
+withheld marker and the allowed result. A project outcome marker cannot replace a conversation receipt.
+
+This exercises private bindings, not a public Fray integration. The standalone launcher still refuses projects.
+Run both directions and the non-project controls with `uv run pytest -q --real-mlld tests/agent/test_handoff.py`.
 
 ## Remaining Firmhand work
 
