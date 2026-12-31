@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from firmhand.host import driver, workspace
+from firmhand.host.questions import QuestionRoute, Questions
 from firmhand.runtime.mlldlive import LiveMlld
 
 
@@ -64,9 +65,16 @@ def child(request, launch, tmp_path, agent_mlld, monkeypatch):
         env["MLLD_BOX"] = "off"
     argv = [agent_mlld, "serve", "live", "--stdio"]
     with contextlib.closing(LiveMlld(argv, str(driver.AGENT_DIR if native else work), env, os.devnull)) as live:
-        def start(source, timeout=5, **fields):
-            return live.request("execute", filepath=str(parent), payload=dict(source=source, timeout=timeout, **fields),
-                                hostModules={"@firmhand/session": {"save": ["packet"]}}, tape=False, **options)
+        def start(source, timeout=5, *, route=None, **fields):
+            params = dict(filepath=str(parent), payload=dict(source=source, timeout=timeout, **fields),
+                          hostModules={"@firmhand/session": {"save": ["packet"]}}, tape=False, **options)
+            if route is not None:
+                key = dict(binding["host_session"], session=route.owner.session)
+                params["workspaceRun"] = dict(binding, host_session=key)
+                return route.owner.start(live, route, params)
+            return live.request("execute", **params)
+
+        start.live = live
 
         yield start, storage, parent
 
@@ -177,5 +185,14 @@ def test_child_cannot_reach_live_parent_service(child, fixed_process):
 }
 if @counter.bump() != 1 [ bail "Parent service unavailable" ]
 ''' + parent.read_text())
-    run = result(start("show @counter.bump()"))
+    source = "show @counter.bump()"
+    run = result(start(source))
     assert not run["ok"] and "counter" in run["error"]["message"]
+    with contextlib.closing(Questions(start.live, "service")) as owner:
+        client = object()
+        req = start(source, route=QuestionRoute(owner, "workspace", (client,), client))
+        try:
+            run = result(req)
+            assert not run["ok"] and "counter" in run["error"]["message"]
+        finally:
+            owner.finish(req)

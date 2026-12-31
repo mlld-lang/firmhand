@@ -51,9 +51,18 @@ class Questions:
         with self._lock:
             if self._closed or live is not self.live or route.owner is not self or not route.origin:
                 raise ValueError("Inactive question binding")
+            # Never promote a forwarded flag or a host ask from a reused launch packet into a grant.
+            binding = options.get("workspaceRun", {})
+            if "asks" in options or "forwardQuestions" in binding:
+                raise ValueError("Conflicting question transports")
+            params = dict(options)
+            if route.origin == "workspace":
+                if binding.get("author") != "model":
+                    raise ValueError("Expected a model workspace binding")
+                params["workspaceRun"] = dict(binding, forwardQuestions=True)
             if route.responder is not None:
-                options.update(asks="host", askTimeoutMs=route.timeout_ms)
-            req = live.request("execute", **options)
+                params.update(asks="host", askTimeoutMs=route.timeout_ms)
+            req = live.request("execute", **params)
             self._active[req] = route
             return req
 
@@ -62,12 +71,18 @@ class Questions:
         key = ask.get("askId")
         # Reviews use the same wire method. Even presenting one would expose operation arguments.
         if (type(frame.get("requestId")) is not int or frame["requestId"] != req.id
-                or not isinstance(key, str) or not key or ask.get("source") != "person" or "origin" in ask):
+                or not isinstance(key, str) or not key or ask.get("source") != "person"):
             raise ValueError("Unexpected native question")
         with self._lock:
             if self._closed:
                 return
             route = self._active[req]
+            if route.origin == "workspace":
+                if (ask.get("origin") != "workspace" or ask.get("menu") != "agent"
+                        or not all(item.get("agentWritten") is True for item in ask["question"] + ask["options"])):
+                    raise ValueError("Unexpected workspace question")
+            elif "origin" in ask:
+                raise ValueError("Unexpected question origin")
             ref = QuestionRef(self.session, self.instance, route.origin, req.id, key)
             if route.responder is None or ref in self._pending:
                 raise ValueError("Unexpected native question")

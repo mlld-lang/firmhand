@@ -223,6 +223,24 @@ the host omits `asks: "host"` and mlld refuses the question. A timeout expires t
 the refusal. Cancellation or instance close invalidates pending replies. Close the owner before switching; resuming
 creates a new instance with no waits. Never retry a lost answer or replay a request. Only the asker can ask again.
 
+### Workspace question routing (private owners)
+
+The [workspace tests](../tests/agent/test_workspace_questions.py) bind the real governed terminal exchange and
+expose the live pipes of a disposable, credential-free Fray launcher to the same question transport. The launcher
+still owns the writer lock, checks and storage replies. The shipped standalone launcher still refuses projects.
+
+The owner selects the reserved `workspace` origin for a model-authored binding to set `workspaceRun.forwardQuestions`
+and binds a responder to set `asks: "host"`. The transport rejects prefilled grants. Neither model arguments nor
+saved session data can opt in. With either option missing, mlld returns `HOST_ASK_UNAVAILABLE` to the child.
+Protected prompts and options fail before presentation. Policy reviews stay separate.
+
+The pinned runtime marks forwarded asks `source: "person"`, `origin: "workspace"`, `menu: "agent"` and marks
+every question piece and option as agent-written. Check these before presenting. Route the answer to the enclosing
+live request and its exact ask ID, not the provider call ID or a new child. Both a choice and typed text are
+influenced script input without proof of intent. A choice labelled “Approve” cannot authorize a protected write.
+Timeout, cancellation and close discard pending answers. Resume does not replay the script. Overlap tests use
+independent policy sessions, not parallel tools in one conversation.
+
 ### Bounded commands (private owners)
 
 [Interaction state](../agent/app/interaction.mld) belongs to the lock holder, not the editor or provider.
@@ -324,7 +342,7 @@ Run both directions and the non-project controls with `uv run pytest -q --real-m
 
 ## Remaining Firmhand work
 
-- Verify child `ask` forwarding and non-blocking delivery. The feature-gated state waits from
+- Evaluate non-blocking delivery beyond the private owners. The feature-gated state waits from
   [#743](https://github.com/mlld-lang/mlld/pull/743) landed in #747. They are optional coordination, not durable
   receipts or a prerequisite for the first headless interaction.
 - Decide where to wrap [workspace.mld](../agent/workspace.mld), how a host binds continuations and how it records
