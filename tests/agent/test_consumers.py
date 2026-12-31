@@ -1,6 +1,7 @@
 """A fourth consumer on the private, bounded application. No plugin configuration."""
 import json
 import re
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -62,9 +63,26 @@ def quiet_history(session, observer, server, expected):
 
 
 def input_items(request):
-    # Only elapsed times are run-specific. Keep the actual input bodies, denial and skip reasons intact.
-    items = json.dumps(request["input"], sort_keys=True)
-    return re.sub(r"\d+\.\d min elapsed", "<elapsed>", items)
+    # Only the clocks in the tool footer and harness status vary between otherwise identical runs.
+    items = deepcopy(request["input"])
+    for item in items:
+        if item.get("type") == "function_call_output":
+            item["output"] = re.sub(r"(\n\[exit -?\d+, )\d+\.\ds(?=[,\]][^\n]*$)", r"\1<duration>", item["output"])
+        elif item.get("role") == "developer":
+            for part in item["content"]:
+                if part.get("text", "").startswith("[harness]"):
+                    part["text"] = re.sub(r"\d+\.\d min elapsed$", "<elapsed>", part["text"])
+    return items
+
+
+def test_comparison_preserves_tool_body_and_exit_code():
+    def result(duration, code=1, body="policy denied"):
+        output = f"{body}\n[exit {code}, {duration}s]"
+        return input_items(dict(input=[dict(type="function_call_output", output=output)]))
+
+    assert result("0.0") == result("0.1")
+    assert result("0.0") != result("0.1", code=0)
+    assert result("0.0") != result("0.1", body="different refusal")
 
 
 def durable_order(session):
