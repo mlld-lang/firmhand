@@ -3,9 +3,9 @@
 Two palettes: dark (the default) and light. `"theme": "light"` in ~/.firmhand/config.json (or /theme) picks one;
 without a setting the terminal is asked for its background colour (OSC 11), and COLORFGBG is the fallback.
 
-The roles follow the logo (logo/script-f-sunset), sparingly: its sunset spectrum is drawn once, on the f in the
-welcome; what a person acts on, the context bar and the working dot are violet; the shell's `$` and `!` are pink;
-green, red and amber mean ok, error and warning and nothing else. The rest is ink on paper, in greys.
+The sunset spectrum appears only on the welcome monogram. What a person acts on, the context bar and the working
+dot are violet; the shell's `$` and `!` are pink; green, red and amber mean ok, error and warning and nothing else.
+The rest is ink on paper, in greys.
 """
 from __future__ import annotations
 
