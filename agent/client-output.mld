@@ -1,0 +1,18 @@
+>> Only the result of the private clientUpdates process goes to this pipe, never the writer's output.
+const @reply = @input.stdin
+if @reply.error || !@reply.result.output [ bail "Application view unavailable" ]
+const @parsed = try @reply.result.output | @parse.strict
+const @view = @parsed.value
+if @view.status == "denied" [ bail "Application view denied" ]
+if @view.status != "ok" || !@view.frames.isArray() [ bail "Application view unavailable" ]
+for @row in @view.frames [
+  if @view.client == "terminal" [
+    let @text = @row.text
+    output @text to stdout
+  ] else [
+    >> show would pretty-print a string containing JSON again, splitting the event across lines.
+    let @encoded = @row | @pretty
+    let @line = @encoded.replaceAll(/\n/g, "")
+    output @line to stdout
+  ]
+]
