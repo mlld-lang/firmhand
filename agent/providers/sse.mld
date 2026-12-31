@@ -59,7 +59,10 @@ exe @streamResult(opened, cfg, reader, buffered = false) = [
          body: @parsed.ok ? @parsed.value : @raw.value }
   ]
   if @cfg.display [ @progress(@cfg.display, "starting", 0) ]
-  let @events = try @reader(@stream, null, @cfg.diagnostic, @cfg.display)
+  let @events = match [
+    @cfg.report => try @reader(@stream, null, @cfg.diagnostic, @cfg.display, @cfg.report)
+    * => try @reader(@stream, null, @cfg.diagnostic, @cfg.display)
+  ]
   >> A terminal event is not proof of a complete framed body. Check the remaining framing without
   >> accepting any more events. A close-delimited provider may keep the connection open indefinitely.
   if @events.ok && (@stream.headers["content-length"] || @stream.headers["transfer-encoding"]) [

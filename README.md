@@ -45,6 +45,7 @@ firmhand -p "Explain this repository"  # one headless task
 firmhand -c                           # continue the latest session here
 firmhand --sessions                   # list sessions for this directory
 firmhand --resume SESSION_ID          # resume a specific session
+firmhand sessions diagnostics ID      # inspect private provider rejections offline
 ```
 
 ## How it works

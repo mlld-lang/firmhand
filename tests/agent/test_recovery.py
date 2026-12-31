@@ -1,4 +1,5 @@
 import json
+import os
 import secrets
 import time
 from unittest.mock import Mock
@@ -7,7 +8,7 @@ import pytest
 
 import fakes
 from firmhand.host import driver as run
-from .support import chat, history_events, replay_screen, terminal_client
+from .support import chat, configure_api, history_events, replay_screen, terminal_client
 
 
 def test_empty_retries_preserve_history_and_reset_after_tool(launch, tmp_path, monkeypatch):
@@ -117,6 +118,159 @@ def test_provider_errors_are_sanitized(launch, tmp_path, monkeypatch, capsys, ki
     out, err = capsys.readouterr()
     assert marker not in out + err
     assert all(marker.encode() not in path.read_bytes() for path in directory.rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("stage, message, path", [
+    (400, "Missing required parameter.", "input[0].content[0].type"),
+    ("response.failed", "The request violates our safety policy.", None),
+    ("error", None, None),
+])
+def test_private_rejection_report(launch, tmp_path, monkeypatch, capsys, stage, message, path):
+    server, _ = launch
+    error = {"code": "invalid_prompt", "message": message, "param": path, "request_id": "req_123abc"}
+    if stage != "error":
+        error["type"] = "invalid_request_error"
+    reject_request(server, monkeypatch, 1, stage, error)
+    server.script = [[fakes.call("mlld", 1, source="show 1")]]
+    execute = Mock(side_effect=AssertionError("ran a tool from a failed response"))
+    monkeypatch.setattr(run.Driver, "tool_mlld", execute)
+    assert run.main() == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    summary = fakes.meta(directory)["finish_summary"]
+    assert f"firmhand sessions diagnostics {directory.name}" in summary
+    out, err = capsys.readouterr()
+    assert "req_123abc" not in out + err
+    assert all(b"req_123abc" not in path.read_bytes() for path in directory.rglob("*") if path.is_file())
+    monkeypatch.setenv("FIRMHAND_MLLD_BIN", "not-installed")
+    assert run.sessions_command(["diagnostics", directory.name]) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert row["stage"] == ("http" if stage == 400 else stage)
+    assert row["http"] == (400 if stage == 400 else 200)
+    assert row["turn"] == 1 and row["code"] == "invalid_prompt"
+    assert row["message"] == message and row["param"] == path and row["request_id"] == "req_123abc"
+    if path:
+        assert row["type"] == "invalid_request_error" and row["wire_type"] == "string"
+        assert row["input"] == {"index": 0, "transcript_index": 0, "kind": "message"}
+    assert len(server.requests) == 1
+    execute.assert_not_called()
+
+
+def test_rejection_points_to_filtered_wire_item(launch, tmp_path, monkeypatch, capsys):
+    server, _ = launch
+    configure_api(tmp_path, monkeypatch, run.providers.RESPONSES, server.url + "/v1")
+    server.script = [[fakes.call("mlld", 1, source="show 1")], []]
+    original = fakes.send_sse
+
+    def send(handler, events):
+        if len(server.requests) == 1:
+            return original(handler, events)
+        error = {"code": "invalid_prompt", "message": "Expected a string at input[0].content[0].text"}
+        fakes.send_json(handler, 422, {"error": error}, {"X-Request-ID": "req_abc123"})
+
+    def edit(self, args, number):
+        items = fakes.transcript(self.host.h)
+        items[0]["content"][0].pop("text")
+        items.insert(0, {"type": "reasoning", "summary": []})
+        (self.host.h / "transcript.json").write_text(json.dumps(items))
+        return "done"
+
+    monkeypatch.setattr(fakes, "send_sse", send)
+    monkeypatch.setattr(run.Driver, "tool_mlld", edit)
+    assert run.main() == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    report, = run.diagnostics.read(directory)
+    assert report["request_id"] == "req_abc123" and report["turn"] == 2
+    assert report["param"] == "input[0].content[0].text" and report["wire_type"] == "missing"
+    assert report["input"] == {"index": 0, "transcript_index": 1, "kind": "message"}
+    assert len(server.requests) == 2
+    assert "text" not in server.requests[1]["input"][0]["content"][0]
+    assert report["input_count"] == len(server.requests[1]["input"])
+    capsys.readouterr()
+    assert run.sessions_command(["export", directory.name]) == 0
+    assert "req_abc123" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("detail", ["Authorization: Bearer untrusted", "bad\x1b[31m", "Rejected: Compute a number.",
+                                    "x" * 1000])
+def test_rejection_withholds_unsafe_detail(launch, tmp_path, monkeypatch, detail):
+    server, _ = launch
+    server.script = [[]]
+    reject_request(server, monkeypatch, 1, "response.failed", {
+        "code": "invalid_prompt", "type": "private-marker", "message": detail,
+        "param": "input[0].private-marker", "request_id": "private-marker",
+    })
+    assert run.main() == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    report, = run.diagnostics.read(directory)
+    assert report["code"] == "invalid_prompt"
+    assert all(report[key] == "withheld" for key in ("type", "message", "param", "request_id"))
+    assert "private-marker" not in json.dumps(report)
+
+
+def test_rejection_does_not_copy_unquoted_input(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    server.script = [[]]
+    reject_request(server, monkeypatch, 1, 400, {"message": "Problem with marigolds in submitted data"})
+    assert run.main(["-p", "Some marigolds."]) == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    report, = run.diagnostics.read(directory)
+    assert "marigolds" not in report["message"] and "[withheld]" in report["message"]
+
+
+def test_rejection_reports_private_bounded_and_deleted(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    server.script = [[]]
+    reject_request(server, monkeypatch, 1, 400, {"code": "invalid_prompt"})
+    assert run.main() == 1
+    home = tmp_path / ".firmhand"
+    directory, = (home / "sessions").iterdir()
+    path = home / "trace" / directory.name / "rejections.json"
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o077 == 0
+    for turn in range(2, 20):
+        assert run.diagnostics.save(directory, turn, '{}', None)
+    rows = run.diagnostics.read(directory)
+    assert len(rows) == run.diagnostics.LIMIT and rows[0]["turn"] == 1 and rows[-1]["turn"] == 19
+    assert rows[0]["message"] is None and rows[0]["code"] == "invalid_prompt"
+    assert run.sessions_command(["rm", directory.name, "-y"]) == 0
+    assert not path.exists()
+
+
+def test_local_validation_is_not_a_provider_rejection(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    server.script = [[fakes.call("mlld", 1, source="show 1")], []]
+    monkeypatch.setattr(run.Driver, "tool_mlld", Mock(return_value="done"))
+    reject_request(server, monkeypatch, 2, 400, {"code": "invalid_prompt"})
+    assert run.main() == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    first, = run.diagnostics.read(directory)
+    with pytest.raises(run.Stop, match="effort") as exc:
+        run.main(["--resume", directory.name, "--effort", "impossible", "-p", "Try again."])
+    assert "invalid_prompt" not in str(exc.value) and "sessions diagnostics" not in str(exc.value)
+    assert run.diagnostics.read(directory) == [first] and len(server.requests) == 2
+
+
+def test_rejection_report_refuses_linked_trace(tmp_path):
+    home = tmp_path / "home"
+    directory = home / "sessions" / "example"
+    directory.mkdir(parents=True)
+    (home / "trace").symlink_to(tmp_path, target_is_directory=True)
+    assert not run.diagnostics.save(directory, 1, '{}', None)
+    assert not (tmp_path / directory.name).exists()
+    with pytest.raises(OSError):
+        run.diagnostics.read(directory)
+
+
+def test_report_storage_failure_does_not_retry(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    server.script = [[]]
+    reject_request(server, monkeypatch, 1, 400, {"code": "invalid_prompt"})
+    monkeypatch.setattr(run.diagnostics, "_path", Mock(side_effect=OSError("private reason")))
+    assert run.main() == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    summary = fakes.meta(directory)["finish_summary"]
+    assert "invalid_prompt" in summary and "Could not save" in summary and "private reason" not in summary
+    assert len(server.requests) == 1
 
 
 def reject_request(server, monkeypatch, at, status, error):

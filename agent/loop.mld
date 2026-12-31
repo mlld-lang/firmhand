@@ -7,7 +7,7 @@ import { @dispatch } from "./dispatch.mld"
 import { @images } from "./images.mld"
 import { @repairEdit } from "./session-edits.mld"
 import { @persist, @batchMeta, @beginBatch, @endBatch } from "./session.mld"
-import { @sdkBody, @sdkReply } from "./providers/copilot.mld"
+import { @sdkBody, @sdkReply, @sdkRejection } from "./providers/copilot.mld"
 import { @complete, @digest, @failure, @tokenUsage } from "./providers/openai.mld"
 import { @apiComplete } from "./providers/completion.mld"
 import { @settings } from "./settings.mld"
@@ -38,7 +38,11 @@ exe @copilot(cfg, items, services) = [
   let @sdkResult = @services.sdk_request(@body)
   let @end = @now.parseTime()
   let @elapsed = @end.seconds - @startTime.seconds + (@end.nanos - @startTime.nanos) / 1000000000
-  let @reply = @sdkReply(@sdkResult)
+  >> SDK error text must never influence the decision to repair or retry.
+  if @cfg.report && @sdkResult._rejection [
+    let @attempted = try @sdkRejection(@cfg, @items, @body, @sdkResult._rejection)
+  ]
+  let @reply = @sdkReply(@sdkResult.http ? { http: @sdkResult.http } : @sdkResult)
   => { ...@reply, _latency_s: @elapsed > 0 ? @elapsed : 0 }
 ]
 
@@ -154,9 +158,10 @@ exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
     => @received(@cfg, @receipt, @prior)
   ]
   let @display = @cfg.interactive ? { turn: @turn } : null
-  let @options = { ...@cfg, no_options: @prior.no_options, display: @display }
+  let @report = !@cfg.auxiliary && !@cfg.diagnostic && !@start.standalone ? @services.report : null
+  let @options = { ...@cfg, no_options: @prior.no_options, display: @display, report: @report }
   let @reply = match [
-    @cfg.provider == "copilot" => @copilot(@cfg, @items, @services)
+    @cfg.provider == "copilot" => @copilot(@options, @items, @services)
     @harness != null => @apiComplete(@options, @images(@items, @start.image, true, null))
     @cfg.provider => @apiComplete(@options, @items)
     * => @complete(@options, @items)

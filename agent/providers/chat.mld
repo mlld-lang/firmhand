@@ -1,7 +1,8 @@
+import { @messageSource } from "./diagnostics.mld"
 import { @display, @event, @readBlock, @progress } from "./sse.mld"
 import { @mlldTool } from "../tools.mld"
 import { @chatOptions, @chatExtra } from "./chat_options.mld"
-import { @failure, @deployment, @inputText, @messageText, @pick } from "./openai.mld"
+import { @rejected, @failure, @deployment, @inputText, @messageText, @pick } from "./openai.mld"
 
 exe @part(block) = [
   if @block.type == "input_image" [ => { type: "image_url", image_url: { url: @block.image_url } } ]
@@ -65,6 +66,14 @@ exe @add(messages, it, opt, mapping) = [
     ? @parts.map(@part(@item)) : @inputText(@parts)
   let @gap = @opt.mistral && @last.role == "tool" ? [{ role: "assistant", content: "Done." }] : []
   => [...@messages, ...@gap, { role: "user", content: @content }]
+]
+
+>> ID remapping changes values, not positions. Only the Chat API prepends a system message.
+exe @chatSource(report, index, parts) = [
+  let @sdk = @report.provider == "copilot"
+  let @target = @sdk ? @index : @index - 1
+  let @opt = @sdk ? { send: true } : @chatOptions(@report.cfg, @report.items)
+  => @messageSource(@report.items, @target, @parts, "tool_calls", @add, @opt, {})
 ]
 
 exe @chatMessages(items, opt) = [
@@ -295,7 +304,7 @@ exe @finishChat(state, done, diagnostic, live) = [
 ]
 
 >> Usage and errors may follow finish_reason. Keep reducing until [DONE] or clean EOF, not the last choice.
-exe @readChat(stream, blocks, diagnostic, live) = [
+exe @readChat(stream, blocks, diagnostic, live, report = null) = [
   let @reply = loop(endless) [
     let @prior = @input ?? { index: 0, count: 0, text: "", reason: "", details: [], slots: {},
                              refused: false }
@@ -305,7 +314,7 @@ exe @readChat(stream, blocks, diagnostic, live) = [
     let @frame = @event(@block, @prior.index, { type: "invalid" })
     if !@frame => continue { ...@prior, index: @prior.index + 1 }
     if @frame.type == "[DONE]" => done @finishChat(@prior, true, @diagnostic, @live)
-    if @frame.error || @frame.type == "error" => done @failure(@frame, null, null)
+    if @frame.error || @frame.type == "error" => done @rejected(@frame, null, null, "error", @stream, @report)
     if @frame.type == "invalid" => done { status: "interrupted" }
     let @choice = @frame.choices[0]
     let @delta = @choice.delta ?? {}
@@ -353,4 +362,4 @@ exe @assembleChat(body, diagnostic = false, wire = false) = [
   => @readChat(null, @blocks, @diagnostic, null)
 ]
 
-export { @chatIds, @chatBody, @assembleChat, @readChat, @chatMessages, @chatOutput }
+export { @chatSource, @chatIds, @chatBody, @assembleChat, @readChat, @chatMessages, @chatOutput }

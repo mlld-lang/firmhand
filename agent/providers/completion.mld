@@ -1,13 +1,18 @@
+import { @recordRejection } from "./diagnostics.mld"
 import { @send, @route } from "./transport.mld"
-import { @streamRequest, @markedBody, @anthropicBody, @assembleAnthropic, @readAnthropic } from "./anthropic.mld"
-import { @chatBody, @assembleChat, @readChat } from "./chat.mld"
+import { @streamRequest, @markedBody, @anthropicSource, @anthropicBody, @assembleAnthropic,
+         @readAnthropic } from "./anthropic.mld"
+import { @chatSource, @chatBody, @assembleChat, @readChat } from "./chat.mld"
 import { @retryAfter, @transportFailure } from "../retry.mld"
-import { @body, @assemble, @failure, @readEvents } from "./openai.mld"
+import { @body, @assemble, @failure, @readEvents, @reporter, @rejected } from "./openai.mld"
 
 exe @decoded(cfg, r) = [
   if @r.reply [ => @r.reply ]
   let @wire = @cfg.provider_history
   if @wire && !@r.body.isObject() [ => { status: "interrupted" } ]
+  if @cfg.report && @r.body.error && ["anthropic", "openai-chat"].includes(@cfg.provider) [
+    => @rejected(@r.body, null, null, "json", @r, @cfg.report)
+  ]
   if @cfg.provider == "anthropic" [ => @assembleAnthropic(@r.body, @cfg.diagnostic, @wire) ]
   if @cfg.provider == "openai-chat" [ => @assembleChat(@r.body, @cfg.diagnostic, @wire) ]
   if @wire && @r.body.error [ => @failure(@r.body, null, null) ]
@@ -15,7 +20,7 @@ exe @decoded(cfg, r) = [
     let @finished = @r.body.status == "completed" || @r.body.status == "incomplete"
     if !@finished || !(@r.body.output ?? []).isArray() [ => { status: "interrupted" } ]
   ]
-  => @assemble(@r.body, @cfg.diagnostic)
+  => @assemble(@r.body, @cfg.diagnostic, @r, @cfg.report)
 ]
 
 exe @apiComplete(cfg, items, trace = null) = [
@@ -43,19 +48,26 @@ exe @apiComplete(cfg, items, trace = null) = [
     * => @readEvents
   ]
   let @start = @now.parseTime()
-  let @sent = try @send(@cfg, @url, @options, @reader)
+  let @source = match [ @claude => @anthropicSource; @chat => @chatSource; * => null ]
+  let @owner = @reporter(@cfg, @items, @post, @source)
+  let @sent = try @send(@owner, @url, @options, @reader)
   let @end = @now.parseTime()
   let @r = @sent.ok ? @sent.value : { ok: true, reply: @transportFailure(@sent.error) }
   if @chat && @r.status == 400 && @post.stream_options && !@cfg.no_options [
     let @error = @r.body | @pretty
-    if @error.includes("stream_options") [ => { status: "unsupported_options", http: 400 } ]
+    if @error.includes("stream_options") [
+      if @owner.report [
+        let @logged = try @recordRejection(@owner.report, @r.body, "http", @r.status, @r.headers)
+      ]
+      => { status: "unsupported_options", http: 400 }
+    ]
   ]
   let @after = @retryAfter(@r.retryAfter ?? @r.headers["retry-after"], @end)
   if !@r.ok [
     if @cfg.provider_history [ => { http: @r.status, body: @r.body, after: @after } ]
-    => @failure(@r.body, @r.status, @after)
+    => @rejected(@r.body, @r.status, @after, "http", @r, @owner.report)
   ]
-  let @reply = @decoded(@cfg, @r)
+  let @reply = @decoded(@owner, @r)
   if @cfg.provider_history [
     let @freeze = @claude && @cfg.cache_keepalive_s && @reply.stop_reason == "tool_use"
     let @ends = @claude ? @cfg.request_ends.concat([@post.messages.length]).slice(-3) : null

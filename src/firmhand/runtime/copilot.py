@@ -24,9 +24,10 @@ INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3
 
 
 class CopilotError(Exception):
-    def __init__(self, message: str, status: int = 400):
+    def __init__(self, message: str, status: int = 400, *, rejection: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.rejection = rejection
 
 
 def available() -> bool:
@@ -162,7 +163,8 @@ class Bridge:
                     if not isinstance(message, dict):
                         raise CopilotError("The Copilot adapter sent an invalid response.")
                     if "error" in message:
-                        raise CopilotError(str(message["error"]), int(message.get("status") or 400))
+                        raise CopilotError(str(message["error"]), int(message.get("status") or 400),
+                                           rejection=message.get("rejection"))
                     if "result" in message:
                         self.idle = threading.Timer(IDLE_SECONDS, self._idle_close)
                         self.idle.daemon = True

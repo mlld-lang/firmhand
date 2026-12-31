@@ -1,0 +1,142 @@
+import { @providerCode } from "../retry.mld"
+
+>> A gateway can echo rejected values even in a field name. Keep only protocol paths, never arbitrary keys.
+exe @field(value) = [
+  if @value == null [ => null ]
+  if !@value.isString() || @value.length > 128 [ => "withheld" ]
+  let @rootName = @value.split(".")[0].split("[")[0]
+  let @roots = ["input", "tools", "model", "instructions", "reasoning", "include", "stream", "max_output_tokens",
+                "messages", "system", "max_tokens", "max_completion_tokens", "stream_options", "tool_choice",
+                "temperature", "reasoning_effort", "thinking", "output_config", "events", "prompt", "effort"]
+  let @keys = ["content", "type", "role", "name", "id", "text", "image_url", "call_id", "encrypted_content",
+               "summary", "arguments", "output", "effort", "parameters", "description", "strict", "detail",
+               "tool_calls", "tool_call_id", "function", "url", "reasoning_content", "reasoning_details", "input",
+               "tool_use_id", "signature", "thinking", "source", "data", "media_type", "cache_control", "input_schema",
+               "include_usage", "attachments", "toolCallId", "toolRequests", "toolName", "result", "mimeType"]
+  let @path = @value.replaceAll(/\[([0-9]{1,7})\]/, ".$1").split(".")
+  if !@roots.includes(@rootName) || @path[0] != @rootName [ => "withheld" ]
+  if @path.slice(1).some(!@keys.includes(@item) && !@item.match(/^\d{1,7}$/)) [ => "withheld" ]
+  => @value
+]
+
+>> Report shape, not values. An omitted field is different from a field sent as null.
+exe @wireType(body, path) = [
+  if !@path || @path == "withheld" [ => null ]
+  let @parts = @path.replaceAll(/\[([0-9]+)\]/, ".$1").split(".")
+  let @result = loop(endless) [
+    let @cur = @input ?? { value: @body, next: 0 }
+    if @cur.next == @parts.length => done @typeof(@cur.value)
+    let @key = @parts[@cur.next]
+    let @item = @cur.value
+    if @item.isArray() [
+      if !@key.match(/^\d+$/) || @key * 1 >= @item.length => done "missing"
+      let @n = @key * 1
+      continue { value: @item[@n], next: @cur.next + 1 }
+    ]
+    if !@item.isObject() || !@item.mx.keys.includes(@key) => done "missing"
+    continue { value: @item[@key], next: @cur.next + 1 }
+  ]
+  => @result
+]
+
+>> The message is for local inspection, not classification. Avoid storing quoted values, authorization
+>> data or echoed input. Keep the explanation even when a provider appends a support URL or opaque ID.
+exe @explanation(text, wire, path) = [
+  if @text == null || @text == "" [ => null ]
+  if !@text.isString() || @text.length > 768 || @text.match(/[^ -~]/) [ => "withheld" ]
+  let @lower = @text.toLowerCase()
+  if @lower.match(/authorization|bearer|access.token|api[ _-]?key|password|secret|cookie|credential|sk-/) [
+    => "withheld"
+  ]
+  if @lower.match(/gh[pousr]_|github_pat_/) [ => "withheld" ]
+  let @plain = @path && @path != "withheld" ? @text.replaceAll(@path, "<field>") : @text
+  let @masked = @plain.replaceAll(/['"`][^'"`]*['"`]|https?:\S+|[a-zA-Z0-9_-]{24,}/, "[withheld]")
+  if @masked.match(/[^a-zA-Z0-9 .,;:!?()_<>\[\]-]|\d{7,}/) [ => "withheld" ]
+  let @words = @masked.toLowerCase().replaceAll(/[^a-z0-9_-]+/, " ").trim().split(" ")
+  if @words.length > 100 || @wire.includes(@lower) [ => "withheld" ]
+  let @phrases = for @word in @words => @words.slice(@word.mx.index, @word.mx.index + 3).join(" ")
+  if @phrases.some(@item.length >= 10 && @wire.includes(@item)) [ => "withheld" ]
+  >> A single unquoted identifier or word can still be a private prompt fragment. Shared schema words
+  >> are useful to retain even if the request happens to contain them too.
+  let @terms = ["missing", "required", "parameter", "data", "request", "message", "item", "field", "input", "text",
+                "type", "content", "array", "user", "assistant", "image", "tool", "call", "output", "number", "invalid",
+                "prompt", "model", "object", "string", "role", "withheld", "expected", "value", "index",
+                "policy", "safety"]
+  let @echoes = @words.unique().filter(@item.length >= 5 && !@terms.includes(@item) && @wire.includes(@item))
+  if !@echoes.length [ => @masked ]
+  >> In a long conversation even an ordinary word might overlap. Don't throw away the remaining explanation.
+  => @echoes.reduce(@acc.replaceAll(@item, "[withheld]"), @masked.toLowerCase())
+]
+
+>> Private protocol names need not influence the retry catalog. Never retain arbitrary gateway codes.
+exe @protocolCode(value) = [
+  if @value == null [ => null ]
+  if @value.isNumber() && @value >= 400 && @value <= 599 && @value % 1 == 0 [ => @value ]
+  let @known = ["api_error", "not_found_error", "request_too_large", "billing_error", "timeout_error",
+                "service", "max_tool_turns", "authentication", "authorization", "quota", "rate_limit",
+                "missing_required_parameter", "invalid_type", "unsupported_value"]
+  => @known.includes(@value) ? @value : (@providerCode(@value).code ?? "withheld")
+]
+
+>> On rejection only, use the serializer's own append step to find the first prefix that emitted
+>> this message or nested slot. Synthetic gaps have no transcript source.
+exe @messageSource(items, index, parts, fieldName, addOne, options, extra) = [
+  if @index < 0 [ => null ]
+  let @subscript = `${@parts[1] ?? ""}`
+  let @nested = @parts[0] == @fieldName && @subscript.match(/^\d+$/)
+  let @slot = @nested ? @parts[1] * 1 : null
+  let @source = loop(endless) [
+    let @prev = @input ?? { next: 0, messages: [] }
+    let @n = @prev.next
+    if @n >= @items.length => done null
+    let @messages = @addOne(@prev.messages, @items[@n], @options, @extra)
+    if @messages.length > @index + 1 => done null
+    if @messages.length > @index && (@slot == null || @messages[@index][@fieldName].length > @slot) => done @n
+    continue { next: @n + 1, messages: @messages }
+  ]
+  => @source
+]
+
+exe @location(report, rootName, path) = [
+  if !@path [ => null ]
+  let @parts = @path.replaceAll(/\[([0-9]+)\]/, ".$1").split(".")
+  if @parts[0] != @rootName || @parts[1] == null || !@parts[1].match(/^\d+$/) [ => null ]
+  let @index = @parts[1] * 1
+  let @rows = @report.body[@rootName]
+  if @index >= @rows.length [ => { index: @index, out_of_range: true } ]
+  let @row = @rows[@index]
+  let @kind = @rootName == "messages" ? @row.role : @row.type
+  let @known = ["message", "function_call", "function_call_output", "reasoning", "user", "assistant", "tool", "system",
+                "user.message", "assistant.message", "tool.execution_start", "tool.execution_complete"]
+  let @source = try @report.source(@report, @index, @parts.slice(2))
+  => { index: @index, transcript_index: @source.ok ? @source.value : null,
+       kind: @known.includes(@kind) ? @kind : "other" }
+]
+
+exe @recordRejection(report, body, stage, http, headers) = [
+  let @error = @body.isObject() ? (@body.error ?? @body) : @body
+  let @fields = @error.isObject() ? @error : {}
+  let @raw = @error.isString() ? @error : @fields.message
+  let @shortCode = @error.isString() ? @providerCode(@error).code : null
+  let @msg = @raw.isString() ? @raw.slice(0, 768) : ""
+  let @embedded = @msg.match(/\b(?:input|messages|events)(?:\[\d+\]|\.\d+)(?:\.\w+|\[\d+\])*/)
+  let @hint = @msg == "stream_options" ? @msg : @embedded[0]
+  let @path = @field(@fields.param ?? @fields.path ?? @hint)
+  let @wire = @report.body | @pretty
+  let @lower = @wire.toLowerCase()
+  let @message = @shortCode ? null : @explanation(@raw, @lower, @path)
+  let @id = @headers["x-request-id"] ?? @headers["request-id"] ?? @fields.request_id ?? @body.request_id
+  let @valid = @id.isString() && @id.match(/^(req[_-][a-zA-Z0-9_-]{1,80}|[0-9a-fA-F-]{32,36})$/)
+  let @request = @valid && !@lower.includes(@id.toLowerCase()) ? @id : (@id == null ? null : "withheld")
+  let @code = @protocolCode(@fields.code ?? @shortCode)
+  let @type = @fields.type == "error" && @stage == "error" ? null : @protocolCode(@fields.type)
+  let @sent = @wireType(@report.body, @path)
+  let @rootName = @stage == "sdk" ? "events" : (@report.body.messages.isArray() ? "messages" : "input")
+  let @origin = @location(@report, @rootName, @path)
+  let @record = { provider: @report.provider, stage: @stage, http: @http, code: @code, type: @type,
+                  message: @message, param: @path, wire_type: @sent, input_count: @report.body[@rootName].length,
+                  input: @origin, request_id: @request } | @pretty
+  => @report.save(@record)
+]
+
+export { @messageSource, @recordRejection }

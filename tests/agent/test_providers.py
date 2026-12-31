@@ -11,7 +11,7 @@ import fakes
 import fake_providers as fake
 from firmhand import copilot_bridge
 from firmhand.host import driver as run
-from .support import configure_api, history_events, replay_screen
+from .support import chat, configure_api, history_events, replay_screen
 
 
 @pytest.mark.parametrize("stream", [True, False])
@@ -315,6 +315,82 @@ def test_legacy_gateway_requires_one_confirmation(launch, tmp_path, monkeypatch,
     assert "unlisted-team" not in json.dumps(history_events(folder))
 
 
+@pytest.mark.parametrize("provider", [run.providers.CHAT, run.providers.ANTHROPIC])
+@pytest.mark.parametrize("stage", ["http", "json", "error"])
+def test_message_rejection_report(launch, tmp_path, monkeypatch, capsys, provider, stage):
+    claude = provider == run.providers.ANTHROPIC
+    path = "messages.0.content.0.text" if claude else "messages[1].content"
+    message = f"{path}: Expected a string."
+    error = {"type": "invalid_request_error", "message": message}
+    if not claude:
+        error.update(code=400, param=path)
+    rejected = {"type": "error", "error": error}
+
+    def respond(handler, k, body):
+        if stage == "error":
+            fake._sse(handler, [("error", dict(rejected, request_id="req_fixture"))])
+        else:
+            header = "Request-ID" if claude else "X-Request-ID"
+            fakes.send_json(handler, 400 if stage == "http" else 200, rejected, {header: "req_fixture"})
+
+    execute = Mock(side_effect=AssertionError("ran a tool on a rejected message"))
+    monkeypatch.setattr(run.Driver, "tool_mlld", execute)
+    with contextlib.closing(fake._Server(respond)) as api:
+        configure_api(tmp_path, monkeypatch, provider, api.url, model="fixture", stream=stage != "json")
+        assert run.main() == 1
+        directory, = (tmp_path / ".firmhand/sessions").iterdir()
+        assert f"firmhand sessions diagnostics {directory.name}" in fakes.meta(directory)["finish_summary"]
+        assert "req_fixture" not in "".join(capsys.readouterr())
+        assert all(b"req_fixture" not in p.read_bytes() for p in directory.rglob("*") if p.is_file())
+        assert run.sessions_command(["diagnostics", directory.name]) == 0
+        report, = json.loads(capsys.readouterr().out)
+        body, = api.requests
+    execute.assert_not_called()
+    assert report["provider"] == provider and report["stage"] == stage
+    assert report["request_id"] == "req_fixture" and report["http"] == (400 if stage == "http" else 200)
+    assert report["type"] == error["type"] and report["code"] == error.get("code")
+    assert report["message"] == "<field>: Expected a string."
+    assert report["param"] == path and report["wire_type"] == "string"
+    assert report["input_count"] == len(body["messages"])
+    assert report["input"] == {"index": 0 if claude else 1, "transcript_index": 0, "kind": "user"}
+
+
+@pytest.mark.parametrize("claude", [False, True])
+def test_message_rejection_merged_tool(launch, tmp_path, monkeypatch, claude):
+    path = "messages[1].content[1].input" if claude else "messages[2].tool_calls[0].function.arguments"
+    failure = ("error", 400, {"error": {"param": path, "message": "Rejected: Compute a number."}})
+    if claude:
+        script = [[fake.text("Checking"), fake.tool_use("mlld", 1, source="show 1")], failure]
+        server, provider = fake.FakeAnthropic(script), run.providers.ANTHROPIC
+    else:
+        first = {"content": "Checking", "tool_calls": [("mlld", {"source": "show 1"})]}
+        server, provider = fake.FakeChat([first, failure]), run.providers.CHAT
+    monkeypatch.setattr(run.Driver, "tool_mlld", Mock(return_value="ok"))
+    with contextlib.closing(server) as api:
+        configure_api(tmp_path, monkeypatch, provider, api.url, model="fixture")
+        assert run.main() == 1
+        assert len(api.requests) == 2
+    directory, = (tmp_path / ".firmhand/sessions").iterdir()
+    report, = run.diagnostics.read(directory)
+    assert report["param"] == path and report["message"] == "withheld"
+    assert report["wire_type"] == ("object" if claude else "string")
+    assert report["input"] == {"index": 1 if claude else 2, "transcript_index": 2, "kind": "assistant"}
+
+
+def test_chat_rejection_line_chat(launch, tmp_path, monkeypatch, capsys):
+    error = {"message": "Invalid role.", "param": "messages[0].role", "request_id": "req_linechat"}
+    with contextlib.closing(fake.FakeChat([("error", 400, {"error": error})])) as api:
+        configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="fixture")
+        chat(monkeypatch, "Hello.\n")
+        assert len(api.requests) == 1
+    directory, = (tmp_path / ".firmhand/sessions").iterdir()
+    display = "".join(capsys.readouterr())
+    assert f"firmhand sessions diagnostics {directory.name}" in display and "req_linechat" not in display
+    report, = run.diagnostics.read(directory)
+    assert report["request_id"] == "req_linechat"
+    assert report["input"] == {"index": 0, "transcript_index": None, "kind": "system"}
+
+
 def test_chat_gateway_fallback_without_key(launch, tmp_path, monkeypatch):
     with contextlib.closing(fake.FakeChat([("error", 400, {"error": "stream_options"}), {"content": "OK"}])) as api:
         home = tmp_path / ".firmhand"
@@ -325,6 +401,9 @@ def test_chat_gateway_fallback_without_key(launch, tmp_path, monkeypatch):
         assert run.main() == 0
         first, second = api.requests
         assert all(first[key] == value for key, value in cfg["request_extra"].items())
+        directory, = (home / "sessions").iterdir()
+        report, = run.diagnostics.read(directory)
+        assert report["param"] == "stream_options" and report["wire_type"] == "object"
         assert first.pop("stream_options") and first == second and first["max_tokens"] == 100
         assert all("authorization" not in h for h in api.headers)
 
@@ -487,6 +566,48 @@ def setup_sdk(tmp_path, monkeypatch, **options):
     return bridge
 
 
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_copilot_private_rejection(launch, tmp_path, monkeypatch, capsys, unsafe):
+    bridge = setup_sdk(tmp_path, monkeypatch)
+    calls = []
+    path = "events[2].data.arguments"
+
+    def sdk(operation, body=None):
+        if operation == "status":
+            return {"authenticated": True, "login": "fixture-user"}
+        assert body["private_report"]
+        calls.append(body)
+        if len(calls) == 1:
+            tool = {"toolCallId": "one", "name": "mlld", "arguments": {"source": "show 1"}}
+            return {"messages": [{"content": "Check", "toolRequests": [tool]}], "usage": {}}
+        data = {"message": "Rejected: Compute a number." if unsafe else "Expected an object.",
+                "errorType": "service", "errorCode": "invalid_tool_arguments", "param": path,
+                "requestId": "req_sdk", "headers": {"other": "private-marker"}}
+        if not unsafe:
+            data["statusCode"] = 422
+        raise copilot_bridge.service_error(data)
+
+    bridge.request.side_effect = sdk
+    execute = Mock(return_value="ok")
+    monkeypatch.setattr(run.Driver, "tool_mlld", execute)
+    assert run.main() == 1
+    directory, = (tmp_path / ".firmhand/sessions").iterdir()
+    assert f"firmhand sessions diagnostics {directory.name}" in fakes.meta(directory)["finish_summary"]
+    assert "req_sdk" not in "".join(capsys.readouterr())
+    assert all(b"req_sdk" not in p.read_bytes() for p in directory.rglob("*") if p.is_file())
+    assert run.sessions_command(["diagnostics", directory.name]) == 0
+    report, = json.loads(capsys.readouterr().out)
+    assert report["stage"] == "sdk" and report["provider"] == "copilot"
+    assert report["http"] == (None if unsafe else 422) and report["request_id"] == "req_sdk"
+    assert report["type"] == "service" and report["code"] == "invalid_tool_arguments"
+    assert report["message"] == ("withheld" if unsafe else "Expected an object.")
+    assert "private-marker" not in json.dumps(report)
+    assert report["param"] == path and report["wire_type"] == "object"
+    assert report["input"] == {"index": 2, "transcript_index": 2, "kind": "tool.execution_start"}
+    assert len(calls) == 2 and report["input_count"] == len(calls[1]["events"])
+    execute.assert_called_once()
+
+
 def test_copilot_host_protocol(launch, tmp_path, monkeypatch):
     from firmhand.runtime import copilot
 
@@ -617,6 +738,7 @@ def test_copilot_rejects_invalid_edit_before_import(launch, tmp_path, monkeypatc
     assert run.main(["--resume", directory.name, "-p", "Continue."]) == 0
     assert len(imports) == 2 and "example.org" not in json.dumps(imports)
     assert "last accepted transcript was restored" in json.dumps(imports[1])
+    assert not run.diagnostics.read(directory)
     assert fakes.meta(directory)["model_calls"] == 2
 
 

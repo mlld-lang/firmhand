@@ -354,6 +354,20 @@ def test_adapter_protocol_reuses_process_and_scrubs_byok_environment(monkeypatch
     assert process.poll() is not None
 
 
+def test_adapter_keeps_service_details_out_of_public_exception(monkeypatch):
+    error = copilot_bridge.service_error({"statusCode": 403, "message": "Access denied.", "errorType": "service",
+                                          "requestId": "req_fixture", "exception": "omitted"})
+    assert "omitted" not in json.dumps(error.rejection)
+    payload = json.dumps({"error": str(error), "status": error.status, "rejection": error.rejection})
+    fake_process(monkeypatch, f"import sys\nsys.stdin.readline()\nprint({payload!r}, flush=True)")
+    bridge = copilot.Bridge()
+    with pytest.raises(copilot.CopilotError) as exc:
+        bridge.request("call", {"private_report": True})
+    assert exc.value.status == 403 and exc.value.rejection["error"]["request_id"] == "req_fixture"
+    assert "req_fixture" not in repr(exc.value) and "Access denied" not in str(exc.value)
+    assert bridge.process is None
+
+
 def test_adapter_timeout_cancels_child_and_does_not_log_stderr(monkeypatch):
     fake_process(monkeypatch, 'import sys,time\nprint("sensitive diagnostics",file=sys.stderr)\ntime.sleep(30)')
     bridge = copilot.Bridge()

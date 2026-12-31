@@ -604,7 +604,8 @@ def parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespac
 
 
 def session_arguments(p: argparse.ArgumentParser) -> None:
-    p.add_argument("action", nargs="?", choices=["list", "export", "rm"], default="list")
+    p.add_argument("action", nargs="?", choices=["list", "export", "rm", "diagnostics"], default="list",
+                   help="diagnostics: inspect private provider rejections offline")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix is enough)")
     p.add_argument("--all", action="store_true", help="list sessions from every directory")
     p.add_argument("--limit", type=int, default=30)
@@ -615,6 +616,9 @@ def session_arguments(p: argparse.ArgumentParser) -> None:
 
 def cmd_sessions(args: argparse.Namespace) -> int:
     from firmhand import session
+    if args.action == "diagnostics":
+        from firmhand.host.driver import sessions_command
+        return sessions_command(["diagnostics", args.id] if args.id else ["diagnostics"])
     if args.action in ("rm", "export"):
         d = session.find(args.id) if args.id else None
         if d is None:

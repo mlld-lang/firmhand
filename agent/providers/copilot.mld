@@ -1,5 +1,6 @@
-import { @chatMessages, @chatOutput } from "./chat.mld"
-import { @failure } from "./openai.mld"
+import { @chatMessages, @chatOutput, @chatSource } from "./chat.mld"
+import { @failure, @reporter } from "./openai.mld"
+import { @recordRejection } from "./diagnostics.mld"
 import { @mlldTool } from "../tools.mld"
 
 >> The SDK must never resolve a path or download a URL from an editable transcript.
@@ -58,6 +59,26 @@ exe @sdkBody(cfg, items) = [
     model: @cfg.model, prompt: @cfg.prompt, events: @groups.flat(),
     tools: @cfg.auxiliary ? [] : [@mlldTool(@cfg.user)], effort: @cfg.effort
   }
+]
+
+>> Each tool start immediately follows its assistant message in the SDK import, not in Chat history.
+exe @sdkSource(report, index, parts) = [
+  let @prefix = @report.body.events.slice(0, @index + 1)
+  let @messages = for @e in @prefix if @e.type != "tool.execution_start" => @e.mx.index
+  let @n = @messages.length - 1
+  if @prefix[@index].type == "tool.execution_start" [
+    let @slot = @index - @messages[@n] - 1
+    => @chatSource(@report, @n, ["tool_calls", @slot])
+  ]
+  if @parts[0] == "data" && @parts[1] == "toolRequests" [
+    => @chatSource(@report, @n, ["tool_calls", @parts[2]])
+  ]
+  => @chatSource(@report, @n, [])
+]
+
+exe @sdkRejection(cfg, items, body, rejection) = [
+  let @owner = @reporter(@cfg, @items, @body, @sdkSource)
+  => @recordRejection(@owner.report, @rejection, "sdk", @rejection.http, {})
 ]
 
 exe @measurement(value) = [ => @value.isNumber() && @value > 0 && @value % 1 == 0 ]
@@ -149,4 +170,4 @@ exe @decode(result, chat) = [
 exe @sdkReply(result) = @decode(@result, false)
 exe @sdkStreamReply(result) = @decode(@result, true)
 
-export { @sdkBody, @sdkReply, @sdkStreamReply, @sdkWindow, @streamWindow }
+export { @sdkBody, @sdkReply, @sdkRejection, @sdkStreamReply, @sdkWindow, @streamWindow }
