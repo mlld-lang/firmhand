@@ -54,8 +54,11 @@ exe @outcome(id, skip, error, status, output, security, withheld) = [
   let @extra = @flags.filter(!@labels.includes(@item))
   let @item = { type: "function_call_output", call_id: @id, output: @text }
   let @records = @resultRecord(@id, [...@labels, ...@extra], @failed, @text)
+  let @codes = @security.command_failures
+  let @annotate = !@withheld && @codes.length > 0
+  let @saved = @annotate ? [{ ...@records[0], hostFields: { command_failures: @codes } }] : @records
   let @event = @resultEvent(@id, @failed, @text, @skip)
-  => { item: @item, failed: @failed, records: @records, event: @event }
+  => { item: @item, failed: @failed, records: @saved, event: @event }
 ]
 
 exe @toolOutcome(id, skip, action, facts) = [

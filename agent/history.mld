@@ -1,6 +1,7 @@
 import { @editMarker, @replayAssistant, @scriptEvent, @resultEvent } from "./events.mld"
 import { @userItem } from "./transcript.mld"
 import { @branchInfo } from "./titles.mld"
+import { @paired, @toolItem, @slot } from "./batch-evidence.mld"
 import { @rounded } from "./usage.mld"
 >> Rebuild a committed working context. Never execute recorded tools or trust edits as host events.
 tape @history = { name: "history" }
@@ -20,12 +21,7 @@ exe @items(event, replies, next) = [
     => @message | @parse.strict
   ]
   if @event.type == "tool_result" || @event.type == "tool_failed" [
-    let @text = match [
-      @entry.result_withheld == "secret" => "[withheld: secret]"
-      @event.type == "tool_failed" => @entry.error
-      * => @entry.raw_value.data
-    ]
-    => [{ type: "function_call_output", call_id: @entry.tool_use_id, output: @text }]
+    => [@toolItem(@event)]
   ]
   if @event.type == "firmhand.context" [ => @entry.data.notes ]
   => []
@@ -75,68 +71,6 @@ exe @pendingBatch(query, latest) = [
     bail "Conflicting pending batch"
   ]
   => @open[0]
-]
-
->> Each binding is appended in the same owner write as the preceding record.
-exe @paired(left, right) = [
-  => @left.session_id == @right.session_id && @right.seq == @left.seq + 1
-]
-
-exe @checkIntent(record, call) = [
-  if @record.tool_use_id != @call.call_id || @record.tool != "harness:firmhand/mlld" [
-    bail "Unexpected pending tool slot"
-  ]
-  >> Rejected calls have no prepared arguments. Never re-run validation or evaluate the recorded source.
-  if @record.args [
-    let @parsed = @call.arguments | @parse.strict
-    if @call.name != "mlld" || @record.args != @parsed [ bail "Conflicting tool arguments" ]
-  ]
-  => true
-]
-
->> Consume one slot at a time: intent and outcome each carry an adjacent binding on modern tapes.
-exe @slot(events, start, key, bound, hidden, call) = [
-  let @first = @events[@start]
-  let @intent = @first.type == "tool_call"
-  if @intent [ @checkIntent(@first.payload, @call) ]
-  let @second = @start + 1
-  let @token = @events[@second]
-  let @attempt = @token.payload.data
-  if @intent && @bound [
-    if @token.type != "firmhand.attempt" || !@paired(@first, @token) || !@attempt.id.isString() || !@attempt.id [
-      bail "Missing tool attempt"
-    ]
-    if @attempt != { ...@key, id: @attempt.id } [ bail "Unexpected tool attempt" ]
-  ]
-  let @index = @start + (@intent ? (@bound ? 2 : 1) : 0)
-  let @result = @events[@index]
-  let @id = @key.call_id
-  if !@result [
-    let @text = match [
-      @intent => "Agent stopped. Outcome unknown; the script may still be running or have changed files."
-      * => "Not started: the agent stopped before dispatch."
-    ]
-    => { next: @index, item: { type: "function_call_output", call_id: @id, output: @text } }
-  ]
-  if !["tool_result", "tool_failed"].includes(@result.type) [ bail "Missing tool outcome" ]
-  if @result.type == "tool_result" && @result.payload.tool != "harness:firmhand/mlld" [ bail "Unexpected tool" ]
-  let @item = @items(@result, [], null)[0]
-  if @item.call_id != @id || !@item.output.isString() [ bail "Unexpected tool outcome" ]
-  if @hidden.includes(@id) && @result.payload.result_withheld != "secret" [ bail "Unmasked tool result" ]
-  if !@intent [
-    >> Steering and interruption record an explicit failure without dispatching. A reused protected ID
-    >> can only carry its withheld marker, even for a skipped slot.
-    let @skips = ["Not started: the user redirected this batch.", "Not started: the user interrupted this batch."]
-    let @masked = @hidden.includes(@id) && @result.payload.result_withheld == "secret"
-    if !@masked && (@result.type != "tool_failed" || !@skips.includes(@item.output)) [ bail "Orphan tool result" ]
-  ] else if @bound [
-    let @next = @index + 1
-    let @receipt = @events[@next]
-    if @receipt.type != "firmhand.receipt" || !@paired(@result, @receipt) || @receipt.payload.data != @attempt [
-      bail "Unexpected tool receipt"
-    ]
-  ]
-  => { next: @index + (@intent && @bound ? 2 : 1), item: @item }
 ]
 
 exe @recover(query, opening, reply, tail, restored) = [

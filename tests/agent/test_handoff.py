@@ -16,7 +16,7 @@ from firmhand.host import driver
 
 from . import handoff_project
 from .handoff_project import bind_fray_project, checkpoint, influence_rules, policy_files, snapshot, writer_command
-from .support import history_events, replay_screen
+from .support import history_events, read_history, replay_screen
 
 project = handoff_project.project
 
@@ -317,6 +317,13 @@ def test_reused_call_and_source_get_new_attempts(handoff, fray, host):
         fray(TASK)
     session, = sessions.iterdir()
     assert attempt_trace(session, history_events(session)) == (2, 2)
+    first, second = read_history(session)["calls"]
+    assert first["ref"]["call_id"] == second["ref"]["call_id"] and first["ref"] != second["ref"]
+    assert first["attempt"] != second["attempt"] and first["receipt"] != second["receipt"]
+    for call in (first, second):
+        exchange = read_history(session, dict(op="exchange", ref=call["ref"]))["exchange"]
+        assert exchange["attempt"] == call["attempt"]
+        assert exchange["source"] == json.loads(BATCH[1]["arguments"])["source"]
     assert len(server.requests) == 3
     assert Path("ledger.txt").read_bytes() == b"initial\nentry\nentry\n"
 
@@ -682,6 +689,23 @@ show "after"''')
     compare_projection(handoff, prepared, "tool_result")
 
 
+def test_offline_command_diagnostics(governed, handoff, monkeypatch):
+    # Match the Fray fixture for the fixed `false` command; a nested workspace box cannot start it on macOS.
+    overrides = driver.Connection.overrides
+    monkeypatch.setattr(driver.Connection, "overrides", lambda *a: dict(overrides(*a), mlld_box="off"))
+    Path("mlld-config.json").write_text("{}")
+    outputs = governed('run cmd { false }\nshow "continued"', 'bail "failed"',
+                       'show "mlld: command failed (exit 2): false"', view="effects")
+    assert "continued" in outputs[0], outputs
+    session, = handoff[1].iterdir()
+    view = read_history(session)
+    assert view["status"] == "ok", view
+    continued, failed, printed = view["calls"]
+    assert continued["status"] == "completed" and continued["command_failures"] == [1]
+    assert failed["status"] == "failed" and failed["command_failures"] is None
+    assert printed["status"] == "completed" and printed["command_failures"] is None
+
+
 def test_withheld_result(governed, handoff):
     Path("mlld-config.json").write_text("{}")
     output, = governed('''append "one" to "counter"
@@ -695,6 +719,12 @@ if @decision [ show "hidden branch" ]''')
     assert not any(e["type"] == "tool_failed" for e in tape)
     saved, = [e["payload"] for e in tape if e["type"] == "tool_result"]
     assert saved["result_withheld"] == "secret" and saved["raw_value"]["data"] == output
+    call, = read_history(session)["calls"]
+    assert call["status"] == "withheld"
+    assert read_history(session, role="progress", attempts=[call["attempt"]]) == dict(status="ok", calls=[])
+    exchange = read_history(session, dict(op="exchange", ref=call["ref"]))
+    assert exchange["exchange"] == dict(call, source=None, result=None, delivery=None)
+    assert "hidden branch" not in json.dumps(exchange)
 
 
 def test_timeout_result(governed, handoff, tmp_path):
@@ -891,6 +921,19 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
     key = meta["mlld_session"]
     old = policy_files(root, key)
     read = check_project_stop(session, before, old)
+    offline = snapshot(sessions), snapshot(root / ".llm/tapes")
+    view = read_history(session)
+    assert view["status"] == "ok", view
+    done, unknown, untouched_slot = view["calls"]
+    assert [row["status"] for row in view["calls"]] == ["completed", "unknown", "not_started"]
+    assert done["receipt"] and done["attempt"] != unknown["attempt"] and "receipt" not in unknown
+    assert "attempt" not in untouched_slot and "receipt" not in untouched_slot
+    detail = read_history(session, dict(op="exchange", ref=done["ref"]))["exchange"]
+    assert detail["result"] == read and detail["delivery"] is None
+    limited = read_history(session, role="progress", attempts=[unknown["attempt"]])
+    assert limited == dict(status="ok", calls=[dict(attempt=unknown["attempt"], status="unknown")])
+    assert offline == (snapshot(sessions), snapshot(root / ".llm/tapes"))
+    assert len(server.requests) == 1
     prior = checkpoint(agent_mlld, session)
     assert prior["account_tag"] and prior["recovery"]["turn"] == 1
     assert prior["project"]["binding"] == dict(id=session.name, history=session.name, cache=meta["session_id"],
@@ -921,6 +964,15 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
 
     assert project(writer, "Continue.", session) == session
     check_project_requests(server.requests, session, decoy, read, tail)
+    offline = snapshot(sessions), snapshot(root / ".llm/tapes")
+    assert read_history(session)["calls"][:3] == view["calls"]
+    assert read_history(session, role="progress", attempts=[unknown["attempt"]]) == limited
+    assert read_history(session, dict(op="exchange", ref=done["ref"]))["exchange"] == detail
+    usage = read_history(session, dict(op="usage"))["usage"]
+    assert [row["turn"] for row in usage] == [1, 2, 3, 4]
+    assert all(row["tokens"]["input_tokens"] > 0 for row in usage)
+    assert offline == (snapshot(sessions), snapshot(root / ".llm/tapes"))
+    assert len(server.requests) == 6
     check_effects()
     assert Path("allowed").read_text() == "yes\n"
     assert policy_files(root, key) == policy

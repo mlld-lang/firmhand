@@ -176,6 +176,53 @@ the host omits `asks: "host"` and mlld refuses the question. A timeout expires t
 the refusal. Cancellation or instance close invalidates pending replies. Close the owner before switching; resuming
 creates a new instance with no waits. Never retry a lost answer or replay a request. Only the asker can ask again.
 
+### Offline history
+
+Import `@readHistory` from the installed `agent/offline.mld` in a **trusted** application script. Use a fresh
+`serve live` `process` with `tape: false`, a virtual `filePath` in the authorized session directory and an absolute
+module import pinned to the installation. No provider, workspace runner or callback is needed. See
+[`read_history`](../tests/agent/support.py) for a working example with disposable sessions.
+
+The application checks access first and supplies `payload.recipient` out of band. Bind `session` to the selected
+session ID, `cache` to its verified owner ID (the 32 hex digits used in attempt bindings), and `role` to `owner`
+or `progress`. The history key defaults to `session`; only the host can bind a separate `history` key. Use on
+attempt-aware histories with one owner binding. Never take a grant, root or import path from a client, the model
+or a tape. The SDK payload is private to the application, **not** a sandbox for untrusted scripts with filesystem
+access. Send consumers only the returned view. Import, a reference, and a query alone confer no access.
+
+```mlld
+import { @readHistory } from "/installed/agent/offline.mld"
+const @session = @input.sdk.session
+const @list = @readHistory(@session, { op: "calls" })
+const @usage = @readHistory(@session, { op: "usage", turn: 1 })
+if @list.calls.length [
+  let @detail = @readHistory(@session, { op: "exchange", ref: @list.calls[0].ref })
+  => { detail: @detail, usage: @usage }
+]
+=> @list
+```
+
+- `calls` lists outcomes in batch order. An owner's `ref` identifies the session, the batch by its `run/event`
+  tape address, and the unique `call_id` **within that batch**. A repeated ID on another turn is a different
+  exchange. `not_started` has no attempt. `unknown` has an attempt but no conversation receipt, even after a
+  repair. Neither the project policy marker nor a context edit confirms a result.
+- `completed` and `failed` describe the outer tool outcome. `command_failures` lists exit codes **reported by
+  released mlld stderr diagnostics** on the governed path, before clipping. A completed script may have `[1]`
+  here. These are diagnostics, not authenticated process events: script stderr can imitate them, and caught
+  failures, older records and other runners may provide none. `null` means no evidence, not zero failures.
+- `exchange` returns the original requested `source`, recorded conversation `result`, and `delivery` when an
+  explicit shown record identifies that dispatch. The two handoff writers record prepared results, not proof
+  of provider receipt. Missing, pruned or uncheckable bodies are `null` (unavailable); withheld exchanges
+  return no bodies. Stored bodies are resolved by mlld. Spilled source uses the verified assistant request.
+- `context` returns only tool outputs in the last committed working checkpoint. These can be edited or removed;
+  they are never used as evidence of execution or delivery. Unsaved edits and pending repairs are not included.
+- `usage` returns per-request tokens and cost, once per assistant turn. Omit `turn` for all turns.
+- A `progress` grant must name an `attempts` allowlist. Only `calls` is permitted, with just `attempt` and
+  `status` for visible attempts. No withheld entries, provider IDs, global counts, positions or tape cursors.
+
+A missing or mismatched grant returns `denied`. An unknown exchange or unreadable tape returns `unavailable`.
+Conflicting bindings stop the read. Treat host errors as unavailable; never forward raw errors or storage records.
+
 ### Activity within a tool call
 
 When the runtime reports nested work, link each activity to its parent call and show its last reported milestone
