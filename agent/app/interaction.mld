@@ -29,7 +29,7 @@ exe @reject(state, cmd, point) = match [
   @cmd.op == "resume" && @state.phase != "opening" => "not_opening"
   @cmd.op == "submit" && @state.phase != "idle" => "not_idle"
   ["interrupt", "steer"].includes(@cmd.op) && @state.phase != "running" => "not_running"
-  @cmd.op == "steer" && @point != "batch" => "not_steerable"
+  @cmd.op == "steer" && !["batch", "stream"].includes(@point) => "not_steerable"
   ["submit", "steer"].includes(@cmd.op) && (!@cmd.text.isString() || !@cmd.text.trim()) => "empty_input"
   ["submit", "steer"].includes(@cmd.op) && !@snapshots(@cmd.images) => "invalid_images"
   * => null
@@ -52,6 +52,8 @@ exe @command(state, cmd, point = null) = [
   let @message = { text: @cmd.text, images: @cmd.images ?? [] }
   let @next = match [
     @cmd.op == "submit" => { ...@updated, interaction: @uuid(), phase: "running", submission: @id, steering: [] }
+    >> The streaming inbox already owns ordering and withdrawal, including deferred follow-ups.
+    @point == "stream" => @updated
     * => { ...@updated, steering: [...@state.steering, @message] }
   ]
   let @accepted = { ...@base, interaction: @next.interaction, status: "accepted", input_id: @id }
@@ -65,12 +67,16 @@ exe @lifecycle(state, fields) = [
   => { kind: "event", type: "firmhand.lifecycle", data: @data }
 ]
 
-exe @beginInteraction(control, prior) = [
-  let @active = @acceptInput(@control, @control)
+exe @openingRecords(active) = [
   let @open = @lifecycle(@active, { kind: @active.opening, turn: @active.turn })
   let @accepted = @lifecycle(@active, { kind: "input_accepted", op: "submit", interaction: @active.interaction,
                                        input_id: @active.submission })
-  @persist(@control.save, { records: @active.opening ? [@open, @accepted] : [@accepted] })
+  => @active.opening ? [@open, @accepted] : [@accepted]
+]
+
+exe @beginInteraction(control, prior) = [
+  let @active = @acceptInput(@control, @control)
+  @persist(@control.save, { records: @openingRecords(@active) })
 
   if @control.resume [
     let @view = @prior.account_tag == @control.account ? @prior.view : null
@@ -80,20 +86,24 @@ exe @beginInteraction(control, prior) = [
   => @active
 ]
 
-exe @recordDecision(control, receipt, gate) = [
+exe @decisionRecord(state, receipt, gate) = [
   if @receipt.status == "rejected" [ => null ]
   let @inputEvent = @receipt.op == "steer"
   let @position = @gate.slot == null ? {} : { slot: @gate.slot }
   let @fields = { kind: @inputEvent ? "input_accepted" : "interrupt_requested", op: @receipt.op,
                   interaction: @gate.interaction, turn: @gate.turn, ...@position, "input_id"?: @receipt.input_id }
 
-  => @persist(@control.save, { records: [@lifecycle(@control.state, @fields)] })
+  => @lifecycle(@state, @fields)
+]
+
+exe @outcomeRecord(outcome) = [
+  let @fields = { kind: "final", interaction: @outcome.interaction, submission: @outcome.submission,
+                  turn: @outcome.turn, status: @outcome.status, reason: @outcome.reason }
+  => @lifecycle(@outcome, @fields)
 ]
 
 exe @recordOutcome(save, outcome) = [
-  let @fields = { kind: "final", interaction: @outcome.interaction, submission: @outcome.submission,
-                  turn: @outcome.turn, status: @outcome.status, reason: @outcome.reason }
-  => @persist(@save, { records: [@lifecycle(@outcome, @fields)] })
+  => @persist(@save, { records: [@outcomeRecord(@outcome)] })
 ]
 
 >> Poll only the trusted owner's transport. Never send it prompts, tool arguments or provider material.
@@ -109,7 +119,8 @@ exe @poll(control, state, point, turn, slot = null) = [
     if @prior.index == @commands.length => done @prior.state
     let @step = @command(@prior.state, @commands[@prior.index], @point)
     let @saved = @acceptInput(@control, @step)
-    @recordDecision(@control, @step.receipt, @gate)
+    let @record = @decisionRecord(@prior.state, @step.receipt, @gate)
+    if @record [ @persist(@control.save, { records: [@record] }) ]
     @control.report(@step.receipt)
     continue { state: @saved, index: @prior.index + 1 }
   ]
@@ -137,30 +148,34 @@ exe @finishInteraction(state, turn, result) = [
   => { ...@result, owner: @idle, outcome: @outcome }
 ]
 
+exe @closingRecord(state) = [
+  => @lifecycle(@state, { kind: "session_ended", turn: @state.turn })
+]
+
 exe @closeOwner(state, save = null) = [
   if ["running", "stopping"].includes(@state.phase) [ bail "Interaction still active" ]
   if @save && @state.phase == "idle" [
-    let @end = @lifecycle(@state, { kind: "session_ended", turn: @state.turn })
+    let @end = @closingRecord(@state)
     @persist(@save, { records: [@end] })
   ]
   => { ...@state, phase: "closed" }
 ]
 
 >> Bind the editor only after the host has verified the exact directory, account and cache under lock.
-exe @openConsole(session, cache, turn, resume, account, recovery) = [
+exe @openOwner(session, cache, turn, resume, account, recovery) = [
   let @fresh = @owner(@session, @cache, @turn, @resume)
   if !@resume [ => { state: @fresh } ]
   let @step = @command(@fresh, { session: @session, instance: @fresh.instance, id: 1, op: "resume" })
-  if @step.receipt.status != "resumed" [ bail "Cannot resume console" ]
+  if @step.receipt.status != "resumed" [ bail "Cannot resume owner" ]
   let @delivery = @recovery.account_tag == @account ? @recovery.view : null
   => { state: @step.state, receipt: { ...@step.receipt, "delivery"?: @delivery } }
 ]
 
-exe @submitConsole(state, text, images) = [
+exe @submitOwner(state, text, images) = [
   let @cmd = { session: @state.session, instance: @state.instance, id: @state.last + 1,
                op: "submit", text: @text, images: @images }
   => @command(@state, @cmd)
 ]
 
-export { @openConsole, @submitConsole, @owner, @command, @beginInteraction, @poll, @finishInteraction,
-         @recordOutcome, @closeOwner }
+export { @openingRecords, @decisionRecord, @outcomeRecord, @closingRecord, @openOwner, @submitOwner,
+         @owner, @command, @beginInteraction, @poll, @finishInteraction, @recordOutcome, @closeOwner }

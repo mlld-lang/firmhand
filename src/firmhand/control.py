@@ -75,6 +75,10 @@ class ControlError(Exception):
         self.detail = detail
 
 
+class SessionTaken(ControlError):
+    """Another writer won before admission. No input was accepted."""
+
+
 def clip(text: str, limit: int = OUTPUT_MAX) -> str:
     if len(text) <= limit:
         return text
@@ -214,6 +218,7 @@ class Draft:
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path, *, client: str = "web") -> None:
         self.client = client
+        self.outcome = None
         self.rules = stream_lifecycle(client)
         self.phase = self.rules["states"][self.rules["initial"]]
         self.generation = 0
@@ -232,7 +237,7 @@ class Controller:
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
         self.lock = threading.RLock()
         self._interrupted_event: dict[str, Any] | None = None
-        self._failed_event: dict[str, Any] | None = None
+        self._turn_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
         self.waiting: list[Draft] = []
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
@@ -592,7 +597,7 @@ class Controller:
                 raise ControlError("Invalid message transition.")
             if self.locked_elsewhere():
                 self.elsewhere = True
-                raise ControlError("The model is working on this session in another Firmhand window or terminal. "
+                raise SessionTaken("The model is working on this session in another Firmhand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
             problem = session.credentials_problem(self.agent.cfg)
             if problem:
@@ -600,16 +605,34 @@ class Controller:
             try:
                 self.agent.destination.authorize(self.agent, confirmation)
                 self.agent.begin_inputs(Draft(text, mode, images or [], []), self.client)
-            except (auth.AuthError, providers.RequestConfigError, HistoryError, SessionBusy) as exc:
+            except SessionBusy as exc:
+                raise SessionTaken(str(exc)) from None
+            except (auth.AuthError, providers.RequestConfigError, HistoryError) as exc:
                 raise ControlError(str(exc)) from None
             self.invalidate_suggestion()
             self.agent.reset_cancel()
+            self.outcome = None
             self._advance("send")
             self.asked_at = time.time()
-        self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
-        self.worker = threading.Thread(target=self.work, args=(text, images or []), name="firmhand-turn", daemon=True)
-        self.worker.start()
+        try:
+            self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+            self.worker = threading.Thread(target=self.work, args=(text, images or []),
+                                           name="firmhand-turn", daemon=True)
+            self.worker.start()
+        except BaseException:
+            with self.lock:
+                notice = self._settle(self.phase["after"]["failed"])
+            self._publish_idle(notice)
+            raise
         return "started"
+
+    def application_snapshot(self):
+        if self.busy or self.locked_elsewhere():
+            return None
+        try:
+            return self.agent.application_snapshot()
+        except (HistoryError, auth.AuthError, ValueError, OSError):
+            return None
 
     def recovered_inputs(self):
         # Session-open recovery is private, not part of public history or shared session summaries.
@@ -708,6 +731,9 @@ class Controller:
                     if entry is None:
                         notice = self._settle(plan)
                         break
+                    if self._turn_event:
+                        self.emit(self._turn_event)
+                        self._turn_event = None
                     if entry.id and self.agent.inputs:
                         self.agent.inputs.staged.append(entry.id)
                     text, images = entry.text, entry.images
@@ -731,13 +757,17 @@ class Controller:
         self.mine()
         # Only unclaimed drafts go back to the composer. Shell output is never editable input.
         pending = self.agent.take_queued()
+        stopped, self._interrupted_event = self._interrupted_event, None
+        if self.agent.inputs:
+            # The inbox is not evidence. Only the acknowledged delivery view can return editable input.
+            self.waiting.clear()
+            return stopped
         outstanding = {row.queue_id for row in pending}
         drafts = [d for d in self.waiting if d.mode == "queue" or d.id in outstanding]
         self.waiting.clear()
         texts = [d.text for d in drafts]
         images = [{"name": name, "data": base64.b64encode(data).decode("ascii"),
                    "url": (image_part(data) or {}).get("image_url")} for d in drafts for name, data in d.images]
-        stopped, self._interrupted_event = self._interrupted_event, None
         if receipt == "interrupted" and stopped is not None:
             dropped = [row.text for row in pending] + [d.text for d in drafts if d.mode == "queue"]
             return {**stopped, "not_sent": dropped, "give_back": texts, "returned_images": images}
@@ -746,18 +776,23 @@ class Controller:
         return None
 
     def _return_inputs(self, notice):
-        # The applying phase excludes new admissions. Don't hold the controller lock during replay.
+        # The applying phase excludes new admissions. Don't hold the controller lock during finalization.
         inputs, self.agent.inputs = self.agent.inputs, None
-        if (not inputs or self.client != "web" or self.elsewhere
-                or not (notice or inputs.staged or inputs.live)):
+        if not inputs:
             return notice
         try:
-            recovery = inputs.recovery()
+            status = self._turn_event["status"] if self._turn_event else "error"
+            recovery, self.outcome = inputs.finish(status)
             self.agent.input_recovery = recovery
-            view = recovery["view"]
+            if self.client != "web":
+                return notice
+            view = self.agent.recover_inputs()
+            if not view:
+                return notice
             drafts = self._drafts(view, inputs.names)
-        except (HistoryError, ValueError, OSError):
-            return notice
+        except (HistoryError, auth.AuthError, ValueError, OSError):
+            self._turn_event = {"type": "turn_end", "status": "error", "summary": "Cannot verify session outcome."}
+            return None
         if inputs.request and view["uncertain"]:
             self.emit({"type": "input_uncertain", "count": len(view["uncertain"])})
         texts = [row["text"] for row in drafts]
@@ -777,14 +812,16 @@ class Controller:
                     self._advance("ready")
                     if not announce:
                         return
-                    state = self.state()
                     # Both Stopped and Try again promise that rewind is safe, including after draft recovery.
-                    failed, self._failed_event = self._failed_event, None
-                    if failed:
-                        self.emit({**failed, "state": state})
+                    event, self._turn_event = self._turn_event, None
+                    if event:
+                        self.emit({**event, "state": self.state()} if event["status"] == "error" else event)
+                    # turn_end creates the suggestion ID the idle browser must receive.
+                    state = self.state()
                     if notice:
                         self.emit({**notice, "state": state})
-                    self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+                    self.emit({"type": "idle", "state": state, "outcome": self.outcome,
+                               **({"problem": problem} if problem else {})})
                     return
             # Converting an API view can call mlld. Keep the controller responsive during that work.
             announce = True
@@ -876,7 +913,9 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.report_changes(snap.get("commit"))
-            self._failed_event = {"type": "turn_end", "status": "error", "summary": repr(exc)}
+            if self.agent.inputs and isinstance(exc, HistoryError):
+                self.agent.inputs.broken = True
+            self._turn_event = {"type": "turn_end", "status": "error", "summary": repr(exc)}
             return False
         finally:
             self.agent.tools_gate = None
@@ -888,10 +927,7 @@ class Controller:
         elapsed_s = round(time.time() - t0, 1)
         event = {"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
                  "elapsed_s": elapsed_s}
-        if status == "error":
-            self._failed_event = event
-        else:
-            self.emit(event)
+        self._turn_event = event
 
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
@@ -934,7 +970,11 @@ class Controller:
                 return
             self._advance("interrupt")
             self.emit({"type": "stopping"})
-            self.agent.cancel()
+            try:
+                if self.agent.inputs:
+                    self.agent.inputs.command("interrupt")
+            finally:
+                self.agent.cancel()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap

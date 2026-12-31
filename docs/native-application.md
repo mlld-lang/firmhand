@@ -576,6 +576,24 @@ This only copies the text and ordered images into the editor. It never sends the
 uncertain inputs produce a separate notice. The session-open view is not part of public history, the waiting
 queue, or the provider request. The private owner can read the same evidence on an authorized exact-ID handoff.
 
+#### Web and ACP owners
+
+[StreamInputs](../src/firmhand/host/stream_history.py) keeps one verified writer open from admission through
+final acknowledgement. A new idle submission opens a fresh instance, even in the same browser tab or ACP
+conversation. The [stream adapter](../agent/app/stream-owner.mld) uses the bounded command transitions and
+input reducer. The accepted input ID is also the browser queue ID. Additional inputs in that interaction
+are `steer` admissions, including deferred messages. Their inbox mode still decides when they can be offered;
+acceptance does not send them. ACP rejects a second concurrent prompt in the same session.
+
+An interrupt requests a stop; only a recorded final confirms it. The browser `idle.outcome` and ACP stop
+reason use a separate read of the owner's final for that instance and submission, not the last provider delta.
+On browser reconnect, `application` is the authorized snapshot or null. Only the private `delivery` view can
+restore editable drafts. An unconfirmed write does not publish success or return input from the in-memory
+queue. Reopen the session to check durable evidence; do not automatically repeat the submission.
+
+Provider previews and transport receipts stay local. The prepared governed adapter uses the verified workspace
+binding; the production script executor and incremental child output switch remain separate (#125 and #126).
+
 ### Headless output
 
 The **private Phase 4 binding** uses the [ordered application views](#ordered-application-views) directly.

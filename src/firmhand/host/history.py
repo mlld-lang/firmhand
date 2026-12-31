@@ -90,13 +90,13 @@ class History:
             raise HistoryError(f"Cannot access session history ({method})")
         return frame["result"]
 
-    def console_final(self, cache, client, receipt):
+    def client_final(self, cache, client, receipt):
         # This process has no writer or provider callbacks. Forks can have a distinct history key.
         session = self.directory.name
         grant = dict(role="owner", session=session, cache=cache, history=self.session)
         module = json.dumps(str(project() / "app/clients.mld"))
-        script = (f'import {{ @consoleFinal }} from {module}\n'
-                  '=> @consoleFinal(@input.sdk.session, @input.sdk.client, @input.sdk.receipt)')
+        script = (f'import {{ @clientFinal }} from {module}\n'
+                  '=> @clientFinal(@input.sdk.session, @input.sdk.client, @input.sdk.receipt)')
         payload = dict(session=session, recipient=grant, client=client, receipt=receipt)
         result = self.request("process", timeout_s=REPLAY_TIMEOUT_S, script=script, payload=payload,
                               filePath=str(self.directory / "reader.mld"), tape=False)

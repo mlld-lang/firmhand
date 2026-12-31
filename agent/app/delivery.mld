@@ -36,15 +36,21 @@ exe @advanceInputs(rows, fact) = [
   ]
 ]
 
-exe @recordInput(control, state, change) = [
+exe @inputStep(state, change, account) = [
   let @fact = { ...@change, session: @state.session, cache: @state.cache, instance: @state.instance,
-                interaction: @state.interaction, account_tag: @control.account }
+                interaction: @state.interaction, account_tag: @account }
   let @rows = @advanceInputs(@state.inputs ?? [], @fact)
   let @event = { kind: "event", type: "firmhand.input", data: @fact }
-  let @packet = { records: [@event] } | @pretty
+  => { state: { ...@state, inputs: @rows }, event: @event }
+]
+
+exe @recordInput(control, state, change) = [
+  let @step = @inputStep(@state, @change, @control.account)
+  let @packet = { records: [@step.event] } | @pretty
+
   let @ack = @control.write(@packet)
-  if @ack != @event [ bail "Missing durable input receipt" ]
-  => { ...@state, inputs: @rows }
+  if @ack != @step.event [ bail "Missing durable input receipt" ]
+  => @step.state
 ]
 
 exe @acceptInput(control, step) = [
@@ -84,4 +90,4 @@ exe @restoreInputs(events, session, cache) = [
   => { account_tag: @last.account_tag, "recipient"?: @last.recipient, view: @inputView(@rows) }
 ]
 
-export { @acceptInput, @sendInputs, @inputView, @restoreInputs }
+export { @inputStep, @acceptInput, @sendInputs, @inputView, @restoreInputs }

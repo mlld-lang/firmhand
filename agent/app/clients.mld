@@ -61,7 +61,7 @@ exe @clientUpdates(session, client, options = {}) = [
 
 >> A warm console instance can complete many interactions. Require exactly one durable final for this
 >> submission, not just a plausible last row. The answer body stays on the private response channel.
-exe @consoleFinal(session, client, receipt) = [
+exe @clientFinal(session, client, receipt) = [
   if @receipt.session != @session || !@receipt.instance || !@receipt.interaction || !@receipt.input_id [
     => { status: "denied" }
   ]
@@ -74,4 +74,4 @@ exe @consoleFinal(session, client, receipt) = [
   => { status: "ok", frame: @render(@client, @finals[0]) }
 ]
 
-export { @clientEvents, @clientUpdates, @clientSnapshot, @clientProgress, @consoleFinal }
+export { @clientEvents, @clientUpdates, @clientSnapshot, @clientProgress, @clientFinal }

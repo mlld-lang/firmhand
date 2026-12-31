@@ -562,7 +562,7 @@ class Driver(WorkspaceTools):
         raise Stop("Unexpected host request from agent.mld")
 
     def open_console(self, cache, turn, *, resume=False):
-        opened = self.history.pure("app/interaction.mld", "openConsole", session=self.host.h.name,
+        opened = self.history.pure("app/interaction.mld", "openOwner", session=self.host.h.name,
                                    cache=cache, turn=turn, resume=resume, account=self.bound_tag,
                                    recovery=self.input_recovery)
         self.owner = opened["state"]
@@ -595,7 +595,7 @@ class Driver(WorkspaceTools):
             entry = self.entry["receipt"]
             client = "json" if self.printing and self.printing.json else "terminal"
             with conversation(self.host.cfg["mlld_bin"], self.host.h) as reader:
-                final = reader.console_final(self.owner["cache"], client, entry)
+                final = reader.client_final(self.owner["cache"], client, entry)
             if any(final[key] != outcome[key] for key in ("instance", "interaction", "submission",
                                                           "turn", "status", "reason")):
                 raise Stop("Inconsistent console outcome.")
@@ -808,7 +808,7 @@ class Driver(WorkspaceTools):
             entries.append({"text": message.shared or message.text, "before": message.context_before, "images": images})
         if self.owner and (initial or followup or self.entry is None):
             text = messages[0].text.removesuffix("\n") if initial else messages[0].text
-            self.entry = self.history.pure("app/interaction.mld", "submitConsole", state=self.owner,
+            self.entry = self.history.pure("app/interaction.mld", "submitOwner", state=self.owner,
                                            text=text, images=entries[0]["images"])
             receipt = self.entry["receipt"]
             if receipt["status"] != "accepted":

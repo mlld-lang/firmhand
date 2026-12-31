@@ -670,9 +670,12 @@ def test_project_branch_omits_private_input_and_inherits_policy(shared_session, 
         web = owner.agent
         web.destination.authorize(web, None)
         inputs = StreamInputs(web, web.destination.history, "web")
+        inputs.begin(Draft("first", "steer", [], []))
         inputs.accept(Draft("private draft", "queue", [("one", b"\x89PNG\r\n\x1a\nprivate bytes")], []))
         web.inputs = inputs
         assert web.submit("first")[0] == "replied"
+        _, outcome = inputs.finish("replied")
+        assert outcome["status"] == "completed"
         web.inputs = None
         assert replay_screen(folder)["delivery"]["view"]["drafts"]
         if route == "terminal":
