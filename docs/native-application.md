@@ -156,6 +156,26 @@ asker and support both waiting for an answer and continuing unrelated work. The 
 on resume. A model question never grants authority; policy reviews remain separate. If a headless host cannot
 answer a blocking question, return it unresolved or stop safely. Never assume consent or replay the operation.
 
+### Parent question routing (private binding)
+
+The [live question tests](../tests/agent/test_questions.py) run a parent `match ask` and an explicitly imported
+synthetic asker on one mlld server in separate requests. The host creates [Questions](../src/firmhand/host/questions.py)
+for the session and supplies a `QuestionRoute` to `Exchange.execute` for each known asker. The host binds the origin
+before dispatch; neither prompt text nor an event subscriber identifies the asker. This binding accepts only parent
+`source: "person"` asks. A review stops the request without presenting it. Chat's narrow `Next message` handler and
+its state acknowledgement cannot be combined with this route.
+
+`pending(recipient)` returns only that recipient's questions, including menu, authorship markers and references
+(session, fresh instance, origin, enclosing request ID, ask ID). The host supplies local recipient handles, not names
+from a reply. Only the separately bound responder can answer. A displayed copy confers no rights. Validate the entire
+reference and exactly one offered choice ID or permitted text before sending: an invalid wire answer can terminate
+an ask. Claim the wait once and send only `ask:answer`, never a principal, storage receipt or user message.
+
+The asking request waits; the host can answer during its wait or continue unrelated requests. With no responder,
+the host omits `asks: "host"` and mlld refuses the question. A timeout expires the reference even if the asker catches
+the refusal. Cancellation or instance close invalidates pending replies. Close the owner before switching; resuming
+creates a new instance with no waits. Never retry a lost answer or replay a request. Only the asker can ask again.
+
 ### Activity within a tool call
 
 When the runtime reports nested work, link each activity to its parent call and show its last reported milestone
