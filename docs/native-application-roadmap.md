@@ -1,8 +1,19 @@
 # Native Firmhand roadmap
 
-The [native application](native-application.md) and [plugin architecture](plugins.md) share one roadmap. Prove
-execution and handoff first. Test plugins as consumers of the application interface before building the registry.
-Handoff and ordinary lifecycle hooks do not require child operation guards or source attribution.
+The [native application](native-application.md) and [plugin architecture](plugins.md) share one roadmap.
+Execution and handoff come first. Test the application interface with a synthetic callback, then move the
+shipped clients onto that interface **before** building plugin configuration or a registry. Neither handoff nor
+ordinary lifecycle hooks require child operation guards or source attribution.
+
+## One application, replaceable hosts
+
+The Firmhand application must run in mlld without a Python installation. Keep the Python TUI and host.
+Another host must be able to supply the
+[same capabilities](native-application.md#who-owns-what) without importing Python or reimplementing agent decisions.
+
+**Migration includes removal.** Private fixtures prove behavior, not adoption. For each replacement, name the
+production callers, verify them through their shipped entry points and delete the superseded implementation.
+Give any temporary parallel path an explicit removal point. Build new behavior once on the shared path.
 
 See the [native board](https://github.com/orgs/mlld-lang/projects/1/views/2) and milestone issues for current work.
 Follow the [tracking workflow](../CONTRIBUTING.md#breaking-down-a-phase) to split and estimate each upcoming phase.
@@ -55,12 +66,39 @@ callback see permitted views of the same ordered events, with matching durable i
 Reading history never invokes the callback. Correlate answers to authorized recipients, handle unavailable answers
 safely and distinguish delivered, undelivered and uncertain inputs without automatic resubmission.
 
+## Production convergence and retirement
+
+Complete this work after phase 4 and before phase 5. Start the
+[convergence investigation](https://github.com/mlld-lang/firmhand/issues/108) alongside phase 4. Use its findings
+to split and estimate the work:
+
+- Specify the commands, events, grants and acknowledgments a host must provide or consume. Identify decisions
+  that still depend on Python and move them into the application.
+- Compare the hosted executor with the native governor. Account for hooks, snapshot ordering, cancellation,
+  diagnostics, protected output, timeouts and usage. For each gap, identify host I/O to keep, behavior to move
+  into Firmhand, or a missing mlld capability demonstrated by a minimal test. Call out intentional removals.
+- Run a project from the standalone launcher without Python. Verify an authorized root distinct from the invocation
+  directory, policy continuity, forks and handoff. Report blockers and refuse unsupported launches rather than
+  bypassing policy. Exercise non-project workspaces too.
+- Resume existing sessions where current readers and verification suffice. Document unsupported histories and
+  refuse them without modifying the originals. Do not build a one-time migration, reset policy or keep an old
+  executor for compatibility. New sessions must still pass the phase 3 recovery tests.
+
+**Exit:** Exercise terminal, chat, headless, web, ACP and standalone (including Harbor staging) through shipped
+entry points. Run the handoff and lost-reply cases without swapping executor classes or rewriting launcher files.
+Demonstrate a second host with no Python dependency. Remove the old hosted script runner, duplicate policy and
+recovery decisions, and fallback switches. Keep host-specific I/O, transports and rendering. A blocked path is
+not evidence of convergence.
+
+Implement [session scratch](https://github.com/mlld-lang/firmhand/issues/26) once the shared executor is in use.
+Keep scratch optional for handoff and independent of the retirement criteria.
+
 ## 5. Configuration, plugins and lifecycle hooks
 
-Implement [personal configuration and composition](plugins.md#configuration-and-composition) in mlld. Dispatch
-inline, local and registry callbacks on both hosts. Support named actions, skills and attributed context, subject
-to separate review of model-visible changes. Exercise the same interface with a shipped default such as skill
-discovery. Do not require Opgate or a new runtime guard to use a turn hook.
+Implement [personal configuration and composition](plugins.md#configuration-and-composition) in the shared
+application. Dispatch inline, local and registry callbacks on both hosts. Support named actions, skills and
+attributed context, subject to separate review of model-visible changes. Exercise the same interface with a
+shipped default such as skill discovery. Do not require Opgate or a new runtime guard to use a turn hook.
 
 **Exit:** Verify registration order, settings and disabled defaults. Invalid configuration fails startup with a
 useful diagnostic. An optional service outage is reported; a required outage pauses affected work. Verify private

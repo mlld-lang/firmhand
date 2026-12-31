@@ -5,10 +5,13 @@
 covers both designs. Prove handoff without plugins, then test the event interface with a synthetic callback
 before implementing personal configuration or runtime guards.
 
-A second host should be able to run and resume a project-aware session without importing the Firmhand Python
-application or reimplementing the agent. The first test pairs the terminal host with a minimal Fray host.
-Fray is a consumer, not a dependency. Use mlld primitives wherever they fit, including for execution, policy,
-questions and tapes. Agree on observable behavior before freezing an API.
+The Python host supplies the TUI and local capabilities. The application must also work without Python. Define the
+host contract in terms of capabilities, commands, events and acknowledgments, not Python objects. A replacement
+host supplies its own credentials, transport, storage and locks. It must be able to run and resume the same project
+conversation without deciding which tool to run, which results to retain or how to recover after a crash.
+
+Test this with the terminal and a minimal Fray host. Fray is a consumer, not a dependency. Agree on observable
+behavior before freezing an API.
 
 ## Who owns what
 
@@ -394,8 +397,13 @@ Run both directions and the non-project controls with `uv run pytest -q --real-m
 - Evaluate non-blocking delivery beyond the private owners. The feature-gated state waits from
   [#743](https://github.com/mlld-lang/mlld/pull/743) landed in #747. They are optional coordination, not durable
   receipts or a prerequisite for the first headless interaction.
-- Decide where to wrap [workspace.mld](../agent/workspace.mld), how a host binds continuations and how it records
-  attempts across crashes. Compare traces before publishing the interface or retiring either working path.
+- [Converge production execution](native-application-roadmap.md#production-convergence-and-retirement). Replace
+  the hosted `Project.execute` path with the shared governor for project and non-project sessions. Keep host
+  checks on grants and storage. Exercise the shipped standalone launcher with owner-authorized project bindings
+  before lifting its refusal. Do not retry a failed launch through another executor.
+- Verify that all clients use the same application decisions for submission, steering, interruption, resume and
+  forks. Preserve verified history where existing readers suffice. Reject unsupported histories without replay,
+  resetting policy or maintaining a second execution path.
 
 Use the same [lifecycle hooks](plugins.md#application-lifecycle-hooks) in interactive and callable instances.
 A full UI API, a TUI rewrite and removing all Python code are not prerequisites for handoff. See the
