@@ -512,7 +512,16 @@ class Controller:
                        "status": status + export.command_warning(failures), "command_failures": failures})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
+        elif kind == "steering_uncertain":
+            with self.lock:
+                key = data.get("queue_id")
+                for entry in self.waiting:
+                    if key and entry.mode == "steer" and entry.id == key:
+                        self.waiting.remove(entry)
+                        self.emit({"type": kind, "queue_id": key, "text": entry.text})
+                        break
         elif kind == "delivered":
+
             text = str(data.get("text", ""))
             with self.lock:
                 queue_id = data.get("queue_id", "")

@@ -1756,7 +1756,12 @@ function showEvent(ev) {
       notice("Queued messages were not sent; they are back in the input.");
       break;
     }
+    case "steering_uncertain":
+      removeWaiting(ev);
+      add(el("div", "receipt err", "Steering delivery uncertain. Not resent: " + ev.text));
+      break;
     case "queue_changed":
+
       if (!view.replaying) setState(ev.state);
       break;
     case "unqueued":

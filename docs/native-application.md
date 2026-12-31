@@ -381,6 +381,26 @@ failure or handoff, report what the owner can establish:
 - **Uncertain:** delivery may have occurred. Surface the uncertainty; never infer non-delivery from a lost reply
   or automatically resubmit the input.
 
+#### Live steering evidence
+
+The [WebSocket API](https://developers.openai.com/api/reference/resources/responses/websocket-events#response.steer)
+assigns IDs at acceptance. Send one unacknowledged steer at a time per connection. After acceptance, another
+can be sent without waiting for the continuation. Bind the provider ID to that specific local submission and
+parent, never to the text. A duplicate receipt cannot acknowledge the next submission.
+
+| Evidence | Live steering state |
+| --- | --- |
+| Waiting locally, no send attempted | Pending; known unsent on stop |
+| Send attempted, including a possible partial write | Pending; uncertain if interrupted |
+| `response.steer.accepted` or `response.steer.pending` | Provider queued; still uncertain on disconnect |
+| Correlated `response.steer.failed` | Not committed; eligible for the normal follow-up path |
+| Matching successor `response.created` | Committed, even if the rest of that response is lost |
+
+For a tool call, send the saved outputs on the same socket with the parent response ID. The provider adds its
+queued input; do not include it again. A missing commitment ends the interaction without replaying the steer
+through HTTP fallback, the next turn or the draft editor. The browser identifies uncertain submissions separately.
+Ordinary retries after commitment still use conversation history, not a new steering submission.
+
 ### Headless output
 
 The **private Phase 4 binding** uses the [ordered application views](#ordered-application-views) directly.

@@ -432,7 +432,7 @@ class StreamingClient(agent.StreamHost):
                            effort=cfg.get("reasoning_effort"))
         return options, items
 
-    def provider_request(self, kind):
+    def provider_request(self, kind, *, start=0):
         # SDKs and WebSocket steering still need a body for their own transport.
         options, items = self.request_inputs(kind)
         module, function = {
@@ -443,7 +443,7 @@ class StreamingClient(agent.StreamHost):
         }[self.provider.name]
         with self.private_planner() as planner:
             planner.on_wait = lambda *_: self._check_cancel()
-            body = planner.pure(module, function, cfg=options, items=items)
+            body = planner.pure(module, function, cfg=options, items=items[start:])
         self._check_cancel()
         points = None
         if self.provider.name == providers.ANTHROPIC:
@@ -626,7 +626,27 @@ class StreamingClient(agent.StreamHost):
                 raise
             return 1
 
+    def claim_steers(self, rows):
+        # A stop can arrive before the parent checkpoint. Neither committed nor uncertain rows are drafts.
+        with self._inbox_lock:
+            self._inbox[:] = [row for row in self._inbox if not any(row is sent for sent in rows)]
+
+    def uncertain_steers(self, rows):
+        self.steering_uncertain = True
+        self.claim_steers(rows)
+
+        for row in rows:
+            self.journal("steering_uncertain", queue_id=row.queue_id)
+            self.observe("steering_uncertain", queue_id=row.queue_id)
+
+    def tool_steered(self, rows):
+        # The parent batch has already checkpointed its results. Extend local context only at commit.
+        for row in rows:
+            self.append_prompt(row.text, row.images)
+        self.steered(rows)
+
     def run_turn(self, interactive=False):
+        self.steering_uncertain = False
         if not self.destination.tag:
             self.before_submit()
         with pinned_project(AGENT_DIR), contextlib.closing(History(interpreter(), project())) as planner:
@@ -651,17 +671,26 @@ class StreamTurn(WorkspaceTools):
         self.failure = None
         self.serial = 0
         self.chain = None
+        self.tool_parent = None
         self.steers = []
         self.results_at = None
         self.progress = progress.Reminder() if host.cfg.get("progress_updates") is True else None
 
     def read_ws(self, chain):
+        delta = None
+        if self.tool_parent:
+            body, _ = self.host.provider_request(self.host.meta["auth"], start=self.delta_start)
+            delta = body["input"]
+            results = [item.get("call_id") for item in delta if item.get("type") == "function_call_output"]
+            if results != [call["call_id"] for call in self.calls]:
+                raise HistoryError("Missing WebSocket continuation results")
+            self.host.sending(dict(body, previous_response_id=self.tool_parent), "input")
         self.chain = None
         try:
-            response, self.steers = next(chain)
+            response, self.steers, self.tool_parent = chain.send(delta)
         except StopIteration:
             raise providers.StreamInterrupted("Missing WebSocket continuation") from None
-        if self.steers:
+        if self.steers or self.tool_parent:
             self.chain = chain
         else:
             chain.close()
@@ -923,6 +952,8 @@ class StreamTurn(WorkspaceTools):
                 self.response = host._send_once(*self.credentials)
         except (agent.ModelError, providers.HTTPStatusError, providers.StreamFailure, providers.StreamInterrupted,
                 json.JSONDecodeError, *agent.NETWORK_ERRORS) as exc:
+            if host.steering_uncertain:
+                return {"failed": True}
             return self.failed_attempt(exc)
         self.credentials = None
         self.phase = "received"
@@ -1066,6 +1097,7 @@ class StreamTurn(WorkspaceTools):
             host.items.extend(self.items)
         else:
             self.results_at = len(host.items) + len(self.items)
+            self.delta_start = self.results_at
             self.start = host.accept_stream(self.response, self.items, self.text, self.progress, self.notices)
         return {"opened": host.meta["turn"]}
 
@@ -1102,7 +1134,7 @@ class StreamTurn(WorkspaceTools):
             if self.disposition != "empty":
                 host.prepare_stream_checkpoint(self.start, self.calls)
             return dict(status=status_facts(host), state=dict(edited=host.edited_pending),
-                        notices=[], interrupted=False)
+                        notices=[], interrupted=False, steering_uncertain=host.steering_uncertain)
         if name == "commit":
             return self.commit(packet)
         if name == "pause" and self.phase == "stream" and type(packet) in (float, int) and 0 <= packet < 3600:
@@ -1177,6 +1209,8 @@ class StreamTurn(WorkspaceTools):
         status = outcome["status"]
         if outcome["discard"]:
             host.discard_prompts(self.planner)
+        if host.steering_uncertain:
+            return "error", "Steering delivery uncertain. Input was not resubmitted."
         if self.failure and status in ("unaccepted", "refused", "empty"):
             return self.failure
         if status in ("stopped_max_turns", "stopped_max_cost"):

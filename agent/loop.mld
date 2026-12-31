@@ -239,7 +239,7 @@ exe @hostCommit(batch, cfg, services, owner) = [
   >> Read edit flags only after every tool result is durable. The host retains the rollback buffer.
   let @facts = @services.turn_facts(@turn)
   if @facts.status.turn != @turn => bail "Unexpected checkpoint facts"
-  let @stopping = @owner.phase == "stopping" || @facts.interrupted
+  let @stopping = @owner.phase == "stopping" || @facts.interrupted || @facts.steering_uncertain == true
   let @plan = @commitPlan(@batch, @cfg.model, null, @facts.state, @facts.notices, @facts.status,
                           @cfg.chat, @stopping, null)
   let @redirect = !@stopping && @owner.steering.length

@@ -45,7 +45,21 @@ def test_failed_request_returns_both_queues_without_replaying_steering(controlle
     assert image["name"] == "screen.png" and base64.b64decode(image["data"]) == png
 
 
+def test_uncertain_steer_is_not_returned_with_identical_unsent_draft(controller):
+    controller.busy = True
+    controller.send("same")
+    controller.send("same")
+    first, second = controller.state()["queued_messages"]
+    client = controller.agent
+    client.uncertain_steers([client._inbox[0]])
+    event = controller.buffer[-1]
+    assert event["type"] == "steering_uncertain" and event["queue_id"] == first["id"]
+    assert controller.state()["queued_messages"] == [second]
+    assert [row.queue_id for row in client.take_queued()] == [second["id"]]
+
+
 def test_duplicate_steers_withdraw_and_acknowledge_by_id(controller):
+
     controller.busy = True
     controller.send("same", [("one.png", b"\x89PNG\r\n\x1a\none")])
     controller.send("same", [("two.png", b"\x89PNG\r\n\x1a\ntwo")])
