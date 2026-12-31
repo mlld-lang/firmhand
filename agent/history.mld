@@ -42,26 +42,47 @@ exe @counters(usage) = [
        cache_keepalive_cost_usd: @usage.totals.cache_keepalive_cost_usd }
 ]
 
->> Native forks preserve event addresses and assistant payloads. Only count work through the selected checkpoint.
-exe @branch(query, end, name, source, totals) = [
+>> A tape fork is byte-for-byte. If it would copy private draft text or attachments, seed a
+>> context-only branch instead, just like a browser branch. Never rewrite the parent's events.
+exe @branchPrefix(query, end, name, items) = [
+  let @range = { ...@query, before: `${@end.session_id}/${@end.id}` }
+  if @history.select({ ...@range, type: "firmhand.input" }).length [
+    let @marks = [...@history.select({ ...@range, type: "firmhand.context" }), @end]
+    let @data = @end.payload.data
+    let @hidden = @history.select(@range).filter(@item.payload.result_withheld == "secret")
+    let @ids = @marks.map(@item.payload.data.withheld ?? []).flat()
+    let @withheld = [...@ids, ...@hidden.map(@item.payload.tool_use_id)]
+    let @snapshot = { turn: @data.turn, usage: @data.usage, selection: @data.selection,
+                      account_tag: @data.account_tag, replace: @items, notes: [], withheld: @withheld.unique() }
+    let @seed = { kind: "event", type: "firmhand.context", data: @snapshot }
+    => { marks: @marks, tools: @history.select({ ...@range, type: "tool_call" }).length,
+         attached: [], seed: @seed }
+  ]
   let @copy = @history.fork(@end, { ...@query, name: @name })
-  let @marks = @copy.select({ ...@query, type: "firmhand.context" })
+  => { marks: @copy.select({ ...@query, type: "firmhand.context" }),
+       tools: @copy.select({ ...@query, type: "tool_call" }).length,
+       attached: @copy.select({ ...@query, type: "firmhand.images" }).map(@item.payload.data.parts).flat() }
+]
+
+exe @branch(query, end, name, source, totals, items) = [
+  let @prefix = @branchPrefix(@query, @end, @name, @items)
+  let @marks = @prefix.marks
   let @costs = @marks.map(@item.payload.data.usage.cost)
-  let @tools = @copy.select({ ...@query, type: "tool_call" })
   >> Keep images from earlier edits too, so a branch can itself be rewound.
   let @snapshots = @marks.map(@item.payload.data.replace ?? []).flat()
   let @fallbacks = @marks.map(@item.payload.data.rollback ?? []).flat()
   let @parts = [...@snapshots, ...@fallbacks].filter(@item.role == "user").map(@item.content).flat()
-  let @attached = @copy.select({ ...@query, type: "firmhand.images" }).map(@item.payload.data.parts).flat()
-  let @urls = [...@parts, ...@attached].filter(@item.type == "input_image").map(@item.image_url)
+  let @attached = @prefix.seed ? @items.filter(@item.role == "user").map(@item.content).flat() : @prefix.attached
+  let @all = @prefix.seed ? @attached : [...@parts, ...@attached]
+  let @urls = @all.filter(@item.type == "input_image").map(@item.image_url)
   let @turn = @end.payload.data.turn
   let @info = @branchInfo(@query.session, @source, @turn)
   let @totalCost = @costs.reduce(@acc + (@item ?? 0), 0)
   let @meta = {
-    ...@totals, turn: @turn, status: "idle", tool_calls: @tools.length,
+    ...@totals, turn: @turn, status: "idle", tool_calls: @prefix.tools,
     cost_known: @costs.every(@item != null), cost_usd: @rounded(@totalCost, 1000000)
   }
-  => { images: @urls, info: @info, meta: @meta }
+  => { images: @urls, info: @info, meta: @meta, "seed"?: @prefix.seed }
 ]
 
 >> Only one opening can follow the last committed context. Never select a winner by turn number.
@@ -184,7 +205,7 @@ exe @restore(session, turn, branchName, recovering, source) = [
   let @data = @end.payload.data
   let @result = { turn: @data.turn, items: @rebuilt }
   if @branchName [
-    let @fork = @branch(@query, @end, @branchName, @source, @counters(@data.usage))
+    let @fork = @branch(@query, @end, @branchName, @source, @counters(@data.usage), @rebuilt)
     => { ...@result, branch: @fork }
   ]
   if !@recovering [ => @result ]
@@ -277,7 +298,11 @@ const @owners = @args.recover || @args.branch ? @history.select({
   host: "firmhand", session: @args.session, type: "firmhand.project"
 }) : []
 const @evidence = @owners.length ? @owners.at(-1).payload.data : null
-const @restored = { ...@saved, "window"?: @opening, "project"?: @evidence, "delivery"?: @delivery }
+const @bindings = @args.recover || @args.branch ? @history.select({
+  host: "firmhand", session: @args.session, type: "firmhand.owner"
+}) : []
+const @identity = @bindings.length ? @bindings.at(-1).payload.data : null
+const @restored = { ...@saved, "window"?: @opening, "owner"?: @identity, "project"?: @evidence, "delivery"?: @delivery }
 
 if @args.timeline && @restored.status != "missing" [
   => { ...@restored, timeline: @timeline(@args.session) }

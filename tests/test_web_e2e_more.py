@@ -79,7 +79,7 @@ def test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_st
     try:
         send(page, "hello")
         page.wait_for(f"{IDLE} && view.sent.length === 1")
-        other = Agent(session.sessions_dir() / page.eval("view.session"))       # the terminal, on this session
+        other = Agent(session.sessions_dir() / page.eval("view.session"), cwd=hub.cwd)  # the terminal, on this session
         other.log_to_stderr = False
         other.start()
         threading.Thread(target=other.submit, args=("asked in the terminal",), daemon=True).start()

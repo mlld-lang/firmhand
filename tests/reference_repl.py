@@ -105,7 +105,7 @@ class Interactive(PasteBuffer):
 
     def open(self, session_dir: Path) -> None:
         self.dir = session_dir
-        self.agent = StreamingClient(session_dir)
+        self.agent = StreamingClient(session_dir, cwd=self.cwd)
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
@@ -1602,7 +1602,7 @@ class Interactive(PasteBuffer):
             self.say("Nothing to fork yet: send a message first.", "dim")
             return
         before = self.dir.name
-        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
+        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages(), cwd=self.cwd)
         self.open(d)
         self.forget_inputs()
         self.start_over()

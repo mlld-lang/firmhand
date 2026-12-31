@@ -1743,16 +1743,17 @@ def test_rejected_edit_after_rewind_or_branch_respects_selected_reply(project, m
     from firmhand.runtime import agent, providers
 
     d = session.create(project.hub.cwd, interactive=True)
-    writer = StreamingClient(d)
+    writer = StreamingClient(d, cwd=project.hub.cwd)
     writer.start()
-    writer.before_submit()
+    # Establish a verified account on the parent; an editable transcript alone cannot authorize a fork.
+    monkeypatch.setattr(writer.provider, "send", lambda *_: {"status": "completed", "output": [say("original answer")]})
+    assert writer.submit("first question")[0] == "replied"
     first = {"role": "user", "content": "first question"}
+
     second = {"role": "user", "content": "later question"}
     writer.items = [first, say("original answer"), writer.provider.note("status"), second, say("later answer")]
-    writer.journal("user", text="first question")
     writer.journal("user", text="later question")
-    writer.save_transcript()
-    writer.save_meta()
+    writer.save_prefix(writer.items, None, None)
     # The accepted copy and the offline edit no longer have the same message offsets.
     edited = [first, say("edited answer"), second, say("later answer")]
     agent.write_json(d / "transcript.json", {"items": edited})
@@ -1764,7 +1765,7 @@ def test_rejected_edit_after_rewind_or_branch_respects_selected_reply(project, m
     else:
         target = controller.branch(1 if operation == "whole" else 0)
         assert agent.read_json(d / "transcript.json", {})["items"] == edited
-    fresh = StreamingClient(target)
+    fresh = StreamingClient(target, cwd=project.hub.cwd)
     fresh.start()
     sent = []
 

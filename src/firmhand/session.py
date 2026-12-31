@@ -24,7 +24,7 @@ except ImportError:
 from firmhand import modelmetadata
 from firmhand.host import models
 from firmhand.runtime import auth, imagefiles, providers
-from firmhand.runtime.agent import CATALOG, DEFAULT_CONFIG, base_model
+from firmhand.runtime.agent import CATALOG, DEFAULT_CONFIG, base_model, read_json
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODELS = CATALOG["models"]
@@ -541,6 +541,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
+    # Anchor every conversation here, even below another mlld project.
+    (d / "mlld-config.json").write_text("{}", encoding="utf-8")
     if cwd is None:
         project = False
         # Outside the session: trashing its conversation must not remove files a branch still works on.
@@ -668,17 +670,44 @@ def fork_mlld(meta: dict[str, Any], source: Path, target: Path) -> None:
 
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
-         rewind_users: int | None = None) -> Path:
+         rewind_users: int | None = None, *, cwd: Path | None = None) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
+    from firmhand.host.sessions import has_history
+    from firmhand.host.stream import StreamingClient
+
+    src = info(d)
+    if has_history(d):
+        cwd = cwd or Path.cwd()
+        if project_path(src) is None:
+            # Private workspaces are allocated under the owner's home, not arbitrary saved workdirs.
+            cwd = Path(src["cwd"]).resolve(strict=True)
+            if cwd.parent != (auth.home() / "workspaces").resolve():
+                raise ValueError("Invalid private workspace")
+        with contextlib.closing(StreamingClient(d, cwd=cwd)) as parent:
+            parent.start()
+            with parent._session_lock():
+                prefix = (parent.items if items is None else items, parent.rollback, parent.offline_notice)
+                return fork_view(parent, prefix, messages, rewind_users)
+    if read_json(d / ".state/meta.json", {}).get("native_owner"):
+        raise ValueError("Missing verified conversation history")
+    if items is None:
+        items = _transcript_items(d)
+    return _copy_view(d, src, items, messages, rewind_users)
+
+
+def fork_view(parent, prefix, messages, rewind_users):
+    """Seed a fresh tape from the authorized view while the parent writer is locked."""
+    return _copy_view(parent.h, info(parent.h), prefix[0], messages, rewind_users, parent=parent, prefix=prefix)
+
+
+def _copy_view(d, src, items, messages, rewind_users, *, parent=None, prefix=None):
     import shutil
 
     from firmhand.host.stream import StreamingClient
-    if items is None:
-        items = _transcript_items(d)
-    src = info(d)
+
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)
     for name in ("config.json", "prompt.md", "snapshots.json"):
@@ -686,7 +715,14 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             shutil.copy2(d / name, new / name)
     for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
         if (d / name).is_dir():
-            shutil.copytree(d / name, new / name)
+            if parent and name == imagefiles.DIRECTORY:
+                # Uploads are frozen before delivery. Only copy snapshots in the selected context.
+                selected = json.dumps(prefix[:2])
+                for digest in set(re.findall(re.escape(imagefiles.PREFIX) + "([0-9a-f]{64})", selected)):
+                    imagefiles.store(new, imagefiles.snapshot_bytes(d, imagefiles.PREFIX + digest))
+            else:
+                shutil.copytree(d / name, new / name)
+
     (new / "log").mkdir(exist_ok=True)
     if (d / "log" / "journal.jsonl").exists():
         shutil.copy2(d / "log" / "journal.jsonl", new / "log" / "journal.jsonl")
@@ -707,8 +743,18 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
+    meta.pop("native_owner", None)
+    meta.update(transcript_sha="", session_id=uuid.uuid4().hex, stream_account=None)
     fork_mlld(meta, d, new)
     _atomic_write_json(new / ".state" / "meta.json", meta)
+    if parent:
+        try:
+            parent.seed_branch(new, src.get("title") or "Untitled", prefix)
+            return new
+        except BaseException:
+            shutil.rmtree(new, ignore_errors=True)
+            raise
+
     with contextlib.closing(StreamingClient(new)) as copy:
         copy.log_to_stderr = False
         copy.start()

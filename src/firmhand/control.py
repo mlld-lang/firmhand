@@ -11,7 +11,6 @@ import base64
 import codecs
 import json
 import os
-import shutil
 import threading
 import time
 import uuid
@@ -219,7 +218,7 @@ class Controller:
         self.phase = self.rules["states"][self.rules["initial"]]
         self.generation = 0
         self.dir, self.cwd = session_dir, cwd
-        self.agent = StreamingClient(session_dir)
+        self.agent = StreamingClient(session_dir, cwd=cwd)
         self.agent.log_to_stderr = False
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, cwd)
@@ -1177,6 +1176,13 @@ class Controller:
         if self.busy:
             raise ControlError("This waits until the model is done.")
         self._wait_snapshot()
+        try:
+            with self.agent._session_lock():
+                return self._branch(n)
+        except (SessionBusy, HistoryError) as exc:
+            raise ControlError(str(exc)) from None
+
+    def _branch(self, n: int) -> Path:
         shown = self.asked()
         if not 0 <= n < len(shown):
             raise ControlError("There is no such reply to branch from.")
@@ -1189,31 +1195,8 @@ class Controller:
         if prefix is None:
             raise ControlError("A context edit took the next message out of the transcript, so the conversation "
                                "cannot be cut after this reply.")
-        d = session.create(self.cwd, interactive=True, project=session.project_path(session.info(self.dir)) is not None)
-        for name in ("config.json", "prompt.md", "snapshots.json"):
-            if (self.dir / name).exists():
-                shutil.copy2(self.dir / name, d / name)
-        for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
-            if (self.dir / name).is_dir():
-                shutil.copytree(self.dir / name, d / name)
-        (d / "log").mkdir(exist_ok=True)
-        journal = self.dir / "log" / "journal.jsonl"
-        if journal.exists():
-            shutil.copy2(journal, d / "log" / "journal.jsonl")
-        if n + 1 < len(shown):                             # what came after, taken back as a rewind takes it back
-            with open(d / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps({"ts": round(time.time(), 3), "turn": self.agent.meta.get("turn", 0),
-                                    "kind": "rewind", "users": n + 1}) + "\n")
-        session._atomic_write_json(d / "messages.json", kept)
-        (d / ".state").mkdir(exist_ok=True)
-        meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
-        # Even a full projection has no saved working file or native checkpoint in the new directory.
-        meta["transcript_sha"] = ""
-        session.fork_mlld(meta, self.dir, d)
-        session._atomic_write_json(d / ".state" / "meta.json", meta)
-        title = session.info(self.dir).get("title") or "Untitled"
-        self.agent.seed_branch(d, title, prefix)
-        return d
+        rewind = n + 1 if n + 1 < len(shown) else None
+        return session.fork_view(self.agent, prefix, kept, rewind)
 
     IMAGE_FILE_MAX = 20_000_000
 

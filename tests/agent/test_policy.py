@@ -1,6 +1,5 @@
 import json
 import secrets
-import shutil
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -11,6 +10,7 @@ import fakes
 from legacy_fixtures import PrivatePolicyFixture
 from firmhand.host import driver as run
 from firmhand.host.workspace import Project
+from .handoff_project import snapshot
 from .support import history_events
 
 
@@ -41,7 +41,7 @@ export { @rules }
     assert all("Compute a number." not in f.read_text() for f in files)
 
 
-def test_legacy_policy_store_is_migrated_once_without_resetting_influence(launch, tmp_path, monkeypatch):
+def test_unverifiable_private_policy_store_is_not_imported(launch, tmp_path, monkeypatch):
     server, _ = launch
     Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
     Path("rules.mld").write_text("""policy @rules = {
@@ -59,15 +59,11 @@ export { @rules }
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert fakes.meta(directory)["mlld_store"]
     monkeypatch.setattr(sys, "argv", ["firmhand", "--resume", directory.name, "-p", "Continue."])
-    assert run.main() == 0
-    assert not fakes.meta(directory)["mlld_store"]
-    assert "project policy denied" in server.requests[-1]["input"][-2]["output"]
-    for file in Path(".llm/tapes/firmhand").glob("*.tape.jsonl"):
-        assert "orchid" not in file.read_text()
-    shutil.rmtree(".llm/tapes/firmhand")
-    server.script.append([fakes.call("mlld", 3, source="show 3")])
-    assert run.main() == 1
-    assert "policy history" in fakes.meta(directory)["finish_summary"]
+    before = snapshot(directory), snapshot(Path(".llm/tapes"))
+    with pytest.raises(run.HistoryError):
+        run.main()
+    assert before == (snapshot(directory), snapshot(Path(".llm/tapes")))
+    assert len(server.requests) == 2
 
 
 def test_branch_across_runs_preserves_workspace_policy_parent(launch, tmp_path, monkeypatch, capsys):

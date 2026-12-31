@@ -88,8 +88,13 @@ def test_resume_checks_saved_turn_before_changing_history(launch, tmp_path, monk
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     before = history_events(directory)
     meta = fakes.meta(directory)
+    run.agent.write_json(directory / ".state/meta.json", {**meta, "session_id": "0" * 32})
+    with pytest.raises(run.HistoryError):
+        run.main(["--resume", directory.name, "-p", "Never sent."])
+    assert history_events(directory) == before and len(server.requests) == 1
     meta["turn"] += 1
     run.agent.write_json(directory / ".state" / "meta.json", meta)
+
     store.reset_mock()
     monkeypatch.setattr(sys, "argv", ["firmhand", "--resume", directory.name, "-p", "Not sent."])
     with pytest.raises(run.Stop, match="disagree"):

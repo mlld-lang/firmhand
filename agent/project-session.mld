@@ -1,11 +1,24 @@
 >> The owner grants canonical paths and supplies private metadata under the conversation lock.
 >> A copied conversation keeps its history key, not its directory, cache identity or policy session.
-exe @projectBinding(id, history, workspace, invocation, info, meta, resume) = [
+exe @sessionBinding(id, history, workspace, invocation, info, meta, resume) = [
   let @parent = @meta.mlld_parent_session ?? null
   let @source = @info.forked_from ?? null
   let @turn = @info.fork_turn ?? null
   if @id != @info.id || @invocation != @info.cwd || !@meta.session_id.match(/^[0-9a-f]{32}$/) [
     bail "Invalid project conversation"
+  ]
+  if @workspace == null [
+    if @meta.mlld_session || @parent || @meta.mlld_store || @resume.project [
+      bail "This session requires a governed project owner"
+    ]
+    if @source == null [
+      if @history != @id || @turn != null [ bail "Invalid conversation origin" ]
+    ] else if !@source || @source == @id || !@turn [ bail "Invalid conversation fork" ]
+    let @owner = { id: @id, history: @history, invocation: @invocation, cache: @meta.session_id,
+                   source: @source, turn: @turn }
+    >> Older non-project checkpoints have no owner record. Never invent one when resuming them.
+    if @resume.owner && @resume.owner != @owner [ bail "Conversation owner mismatch" ]
+    => @owner
   ]
   if !@meta.mlld_session.isString() || !@meta.mlld_session.match(/^[0-9a-f]{32}$/) || @meta.mlld_store [
     bail "Missing project session"
@@ -21,11 +34,20 @@ exe @projectBinding(id, history, workspace, invocation, info, meta, resume) = [
     session: @meta.mlld_session, parent: @parent, source: @source, turn: @turn
   }
   >> Compare before using the key even for a read-only project lookup.
-  if @resume != null && @resume.binding != @binding [ bail "Project binding does not match the conversation" ]
+  if @resume != null && @resume.project.binding != @binding [ bail "Project binding does not match the conversation" ]
+
   => @binding
 ]
 
+exe @projectBinding(id, history, workspace, invocation, info, meta, resume) = [
+  if !@workspace [ bail "Missing authorized project root" ]
+  let @prior = @resume == null ? null : { project: @resume }
+  => @sessionBinding(@id, @history, @workspace, @invocation, @info, @meta, @prior)
+]
+
 exe @projectRecord(binding, opened) = [
+  if !@binding.workspace [ => { kind: "event", type: "firmhand.owner", data: @binding } ]
+
   if !@opened.tape || (@binding.parent && @opened.parentRecorded != true) [ bail "Cannot open project lineage" ]
   => { kind: "event", type: "firmhand.project", data: { binding: @binding, run: @opened.tape } }
 ]
@@ -51,4 +73,13 @@ exe @verifyProject(recorded, checked) = [
   => { kind: "event", type: "firmhand.project", data: { ...@recorded, runs: @runs } }
 ]
 
-export { @projectBinding, @projectRecord, @verifyProject }
+>> A witness belongs immediately before the context it protects, never after the commit point.
+exe @witnessed(records, evidence) = [
+  if !@evidence [ => @records ]
+  if @records.at(-1).type != "firmhand.context" || @evidence.type != "firmhand.project" [
+    bail "Invalid project checkpoint"
+  ]
+  => [...@records.slice(0, -1), @evidence, @records.at(-1)]
+]
+
+export { @sessionBinding, @projectBinding, @projectRecord, @verifyProject, @witnessed }

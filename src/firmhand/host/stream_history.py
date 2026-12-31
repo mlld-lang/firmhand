@@ -5,11 +5,13 @@ import contextlib
 import json
 import threading
 import uuid
+from pathlib import Path
 
 from firmhand.runtime import agent, imagefiles
 
 from .history import HistoryError, interpreter
-from .sessions import conversation, pending_prefix, resume
+from .sessions import conversation, has_history, pending_prefix, resume
+from .workspace import bind_session, witness_checkpoint
 
 
 def restore(host, binary, raw):
@@ -19,6 +21,9 @@ def restore(host, binary, raw):
         meta = host.meta
         provider = host.cfg.get("provider") or "openai-responses"
         saved = resume(history, meta, provider=provider, raw=raw)
+        info = agent.read_json(host.h / "session.json", {})
+        host.project_evidence = bind_session(history, host.invocation, info, meta, restored=saved)
+        host.verified = True
         host.withheld.update(history.withheld)
         host.last_account = saved.get("account_tag")
         host.input_recovery = saved.get("delivery")
@@ -50,6 +55,34 @@ def restore(host, binary, raw):
             host.recovery = (host.recovery, saved["items"], host.last_account)
 
 
+def verify_writer(host, history, *, create=False):
+    """Repeat the read-only checks on every writer acquisition, including admission before the worker."""
+    info = agent.read_json(host.h / "session.json", {})
+    disk = agent.read_json(host.state_dir / "meta.json", None)
+    if history.session != host.history_key:
+        raise HistoryError("Invalid history destination")
+    fields = ("session_id", "turn", "mlld_session", "mlld_parent_session", "mlld_store", "stream_account")
+    if disk is not None and any(disk.get(k) != host.meta.get(k) for k in fields):
+        raise HistoryError("Session changed before input acceptance")
+    if has_history(host.h):
+        if not disk:
+            raise HistoryError("Missing session metadata")
+        saved = resume(history, disk)
+        if saved.get("account_tag") != host.last_account:
+            raise HistoryError("Session account changed before input acceptance")
+        host.project_evidence = bind_session(history, host.invocation, info, disk, restored=saved)
+    elif host.verified or host.meta.get("native_owner"):
+        raise HistoryError("Missing verified conversation history")
+    elif create:
+        if host.meta.get("mlld_store") or host.meta.get("mlld_session"):
+            raise HistoryError("Missing verified conversation history")
+        if not host.granted and Path(host.cfg.get("workdir") or host.invocation).resolve() != host.invocation:
+            raise HistoryError("Session workspace does not match the invocation")
+        host.project_evidence = bind_session(history, host.invocation, info, host.meta)
+        host.save_meta()
+        host.verified = True
+
+
 class StreamInputs:
     """Append private transport evidence under the same lock and tape as the active conversation."""
 
@@ -79,7 +112,9 @@ class StreamInputs:
                         config.write("{}")
 
                 tape = stack.enter_context(conversation(interpreter(), self.host.h))
-                tape.open()
+                verify_writer(self.host, tape, create=True)
+                if not tape.tape:
+                    tape.open()
                 self.history = tape
             yield
         finally:
@@ -87,18 +122,20 @@ class StreamInputs:
                 self.history = None
                 stack.close()
 
-    def record(self, phase, **fields):
+    def record(self, phase, *, uploads=None, **fields):
         with self.lock, contextlib.ExitStack() as stack:
             if not self.history:
                 stack.enter_context(self.hold(agent.StreamHost._session_lock(self.host)))
-                meta = agent.read_json(self.host.state_dir / "meta.json", None)
-                if not meta:
-                    self.host.save_meta()
-                elif meta.get("session_id") != self.scope["cache"] or meta.get("turn") != self.host.meta["turn"]:
-                    raise HistoryError("Session changed before input acceptance")
+            if uploads is not None:
+                fields["images"] = [dict(type="input_image", image_url=imagefiles.store(self.host.h, data),
+                                         detail="auto") for _, data in uploads]
             fact = dict(self.scope, phase=phase, **fields)
             self.history.record([dict(kind="event", type="firmhand.input", data=fact)])
             self.events.append(dict(producer="host", payload=dict(data=fact)))
+            # Before turn one delivery is the only durable account witness, even if the worker stops.
+            if phase == "accepted" and not self.host.meta["turn"]:
+                self.host.last_account = self.scope["account_tag"]
+
 
     def recovery(self):
         # Project only acknowledged facts, with exactly the same reducer as a fresh owner.
@@ -107,9 +144,7 @@ class StreamInputs:
                                 session=self.scope["session"], cache=self.scope["cache"])
 
     def accept(self, draft):
-        parts = [dict(type="input_image", image_url=imagefiles.store(self.host.h, data), detail="auto")
-                 for _, data in draft.images]
-        self.record("accepted", input_id=draft.id, text=draft.text, images=parts)
+        self.record("accepted", input_id=draft.id, text=draft.text, uploads=draft.images)
         self.names[draft.id] = [name for name, _ in draft.images]
 
     def sending(self):
@@ -199,6 +234,8 @@ class Recorder:
         if not records or records[-1].get("type") != kind or records[-1]["data"].get("turn") != meta["turn"]:
             raise HistoryError("Invalid session checkpoint")
         self.open()
+        if host.project_evidence and closing:
+            host.project_evidence = witness_checkpoint(self.history, host.project_evidence, records)
         self.history.record(records)
         host.last_account = self.account
         if not pending:

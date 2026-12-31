@@ -13,6 +13,7 @@ from firmhand import session
 from firmhand.host import driver, sessions, stream
 from firmhand.host.workspace import Project
 
+from .handoff_project import policy_files, snapshot
 from .support import configure_api, replay_screen
 
 
@@ -460,10 +461,13 @@ def test_missing_workspace_policy_history_stops_stream_batch(shared_session):
         web.start()
         assert web.submit("first")[0] == "replied"
         shutil.rmtree(".llm/tapes/firmhand")
-        with pytest.raises(driver.Stop, match="policy history"):
+        before = snapshot(folder)
+        with pytest.raises(stream.HistoryError):
             web.submit("second")
-    assert not Path("unexpected").exists() and len(server.requests) == 3
-    assert web.meta["tool_calls"] == 2
+        assert snapshot(folder) == before
+    assert not Path("unexpected").exists() and len(server.requests) == 2
+    assert web.meta["tool_calls"] == 1
+
 
 
 @pytest.mark.parametrize("failure", ["author", "record"])
@@ -494,7 +498,7 @@ def test_workspace_protocol_failure_stops_before_next_slot(shared_session, monke
     assert calls == [("show 1", "model")] and len(server.requests) == 1
 
 
-def test_web_migrates_existing_policy_influence(shared_session, monkeypatch):
+def test_web_refuses_private_policy_store_without_import(shared_session, monkeypatch):
     server, folder = shared_session
     policy_workspace(".op:cmd")
     server.script = [[fakes.call("mlld", 1, source='const .untrusted @x = "orchid"\nshow @x')],
@@ -506,11 +510,12 @@ def test_web_migrates_existing_policy_influence(shared_session, monkeypatch):
         patch.setattr(Project, "execute", PrivatePolicyFixture._run_mlld)
         assert web.submit("first")[0] == "replied"
     assert fakes.meta(folder)["mlld_store"]
-    with contextlib.closing(stream.StreamingClient(folder)) as web:
+    before = snapshot(folder), snapshot(Path(".llm/tapes"))
+    with contextlib.closing(stream.StreamingClient(folder)) as web, pytest.raises(stream.HistoryError):
         web.start()
-        assert web.submit("second")[0] == "replied"
-    assert not fakes.meta(folder)["mlld_store"] and not Path("unexpected").exists()
-    assert ".influenced" in str(server.requests[-1]["input"])
+    assert before == (snapshot(folder), snapshot(Path(".llm/tapes")))
+    assert len(server.requests) == 2 and not Path("unexpected").exists()
+
 
 
 def test_stream_cancellation_releases_project_session(shared_session, monkeypatch):
@@ -539,3 +544,128 @@ def test_stream_cancellation_releases_project_session(shared_session, monkeypatc
         assert web.submit("continue") == ("replied", "Done")
         assert web.meta["mlld_session"] == key
     assert "resumed" in str(server.requests[-1]["input"]) and not Path("unexpected").exists()
+
+
+def test_browser_cannot_grant_a_saved_workspace_or_recreate_missing_history(shared_session, tmp_path):
+    from firmhand.server import Hub, ApiError
+
+    server, folder = shared_session
+    server.script = [[fakes.say("First")]]
+    with contextlib.closing(stream.StreamingClient(folder)) as web:
+        web.start()
+        assert web.submit("original")[0] == "replied"
+    other = tmp_path / "unselected"
+    other.mkdir()
+    info = folder / "session.json"
+    original = info.read_bytes()
+    info.write_text(json.dumps({**json.loads(original), "cwd": str(other), "project": str(other)}))
+    with pytest.raises(ApiError, match="session folder"):
+        Hub(Path.cwd()).controller(folder.name)
+    info.write_bytes(original)
+    shutil.rmtree(folder / ".llm/tapes/history")
+    saved = snapshot(folder)
+    with contextlib.closing(stream.StreamingClient(folder)) as web, pytest.raises(stream.HistoryError):
+        web.start()
+    with pytest.raises(ValueError):
+        session.fork(folder)
+    assert snapshot(folder) == saved and len(server.requests) == 1
+
+
+def test_stream_checks_owner_before_accepting_input_or_switching(shared_session):
+
+    from firmhand.control import ControlError, Controller
+    from firmhand.host.transfer import Confirmation
+
+    server, folder = shared_session
+    policy_workspace(".op:tool:w")
+    call = fakes.call("mlld", 1, source='const .untrusted @x = "checked"\nshow @x')
+    server.script = [[call], [fakes.say("Done")], [fakes.say("Other")]]
+    with contextlib.closing(stream.StreamingClient(folder)) as web:
+        web.start()
+        assert web.submit("original")[0] == "replied"
+    other = session.create(Path.cwd(), interactive=True)
+    with contextlib.closing(stream.StreamingClient(other)) as web:
+        web.start()
+        assert web.submit("decoy")[0] == "replied"
+
+    owner = Controller(folder, Path.cwd())
+    meta = folder / ".state/meta.json"
+    original = meta.read_bytes()
+    before = lambda: (snapshot(folder.parent), snapshot(Path(".llm/tapes")))
+
+    def reject(error=ControlError):
+        saved = before()
+        with pytest.raises(error):
+            owner.send("never send", [("draft.png", b"private draft")])
+        assert before() == saved and len(server.requests) == 3
+
+    try:
+        with driver.agent.SessionHost(folder)._session_lock():
+            reject()
+        owner.agent.cfg["api_base"] += "/other"
+        reject(Confirmation)
+        owner.agent.cfg["api_base"] = server.url
+        for field in ("mlld_session", "session_id"):
+            meta.write_text(json.dumps({**json.loads(original), field: fakes.meta(other)[field]}))
+            reject()
+            with contextlib.closing(stream.StreamingClient(folder)) as fresh, pytest.raises(stream.HistoryError):
+                fresh.start()
+        meta.write_bytes(original)
+        files = policy_files(Path.cwd(), fakes.meta(folder)["mlld_session"])
+        child, = [p for p, raw in files.items() if json.loads(raw.splitlines()[0])["payload"]["host"].get("author")]
+        child.unlink()
+        reject()
+        saved = before()
+        with pytest.raises(ValueError):
+            owner.agent.switch_api("local", "openai-responses")
+        with pytest.raises(ControlError):
+            owner.branch(0)
+        with pytest.raises(driver.HistoryError):
+            driver.main(["--resume", folder.name, "-p", "never send"])
+        assert before() == saved and len(server.requests) == 3
+    finally:
+        owner.closed = True
+        owner.agent.close()
+
+
+@pytest.mark.parametrize("route", ["terminal", "browser", "session"])
+def test_project_branch_omits_private_input_and_inherits_policy(shared_session, agent_mlld, route):
+    from firmhand.control import Controller, Draft
+    from firmhand.host.stream_history import StreamInputs
+
+    server, folder = shared_session
+    policy_workspace(".op:tool:w")
+    (folder.parent / "mlld-config.json").write_text("{}")
+    server.script = [[fakes.call("mlld", 1, source='const .untrusted @x = "orchid"\nshow @x')],
+                     [fakes.say("First")], [fakes.call("mlld", 2, source="run cmd { touch unexpected }")],
+                     [fakes.say("Second")]]
+    owner = Controller(folder, Path.cwd())
+    try:
+        web = owner.agent
+        web.destination.authorize(web, None)
+        inputs = StreamInputs(web, web.destination.history, "web")
+        inputs.accept(Draft("private draft", "queue", [("one", b"\x89PNG\r\n\x1a\nprivate bytes")], []))
+        web.inputs = inputs
+        assert web.submit("first")[0] == "replied"
+        web.inputs = None
+        assert replay_screen(folder)["delivery"]["view"]["drafts"]
+        if route == "terminal":
+            child = driver.fork_session(agent_mlld, folder, None)
+        elif route == "session":
+            child = session.fork(folder)
+        else:
+            child = owner.branch(0)
+    finally:
+        owner.closed = True
+        owner.agent.close()
+    assert (child / "mlld-config.json").is_file() and not (folder.parent / ".llm/tapes/history").exists()
+    assert not replay_screen(child).get("delivery")
+    assert all(b"private draft" not in data and b"private bytes" not in data for data in snapshot(child).values())
+    source, fork = fakes.meta(folder), fakes.meta(child)
+    assert source["session_id"] != fork["session_id"]
+    assert source["mlld_session"] == fork["mlld_parent_session"] != fork["mlld_session"]
+    original = snapshot(folder), policy_files(Path.cwd(), source["mlld_session"])
+    assert driver.main(["--resume", child.name, "-p", "second"]) == 0
+    assert not Path("unexpected").exists() and "project policy denied" in str(server.requests[-1]["input"])
+    assert "private draft" not in str(server.requests) and len(server.requests) == 4
+    assert original == (snapshot(folder), policy_files(Path.cwd(), source["mlld_session"]))

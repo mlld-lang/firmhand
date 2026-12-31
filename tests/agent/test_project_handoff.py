@@ -30,7 +30,10 @@ def test_exact_project_resume(project, handoff, first, next_host, agent_mlld):
     server, _ = handoff
     root = Path.cwd().parent
     influenced(server)
+    (handoff[1].parent / "mlld-config.json").write_text("{}")
     original = project(first, "Begin.")
+    assert (original / "mlld-config.json").is_file()
+    assert not (handoff[1].parent / ".llm/tapes/history").exists()
     prior = checkpoint(agent_mlld, original)
     key = fakes.meta(original)["mlld_session"]
     assert prior["turn"] == 2 and prior["project"]["binding"]["session"] == key

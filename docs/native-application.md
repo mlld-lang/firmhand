@@ -125,7 +125,18 @@ verifying only the remaining files would miss a removed run. These checks assume
 project's configured tape verification; they do not protect against replacement of both stores. Extra policy
 runs are not proof that an interrupted tool succeeded.
 
-An offline fork keeps the copied prefix's history key and account tags. It gets a new directory, cache ID and
+The terminal, web and ACP writers and standalone planner use [the same binding checks](../agent/project-session.mld).
+The standalone launcher still refuses projects. New plain sessions record `firmhand.owner` without a policy key.
+Older plain sessions can resume when their existing history, identity, working directory, turn and account checks
+pass; resuming does not backfill owner records. Project sessions require a matching `firmhand.project` binding,
+verified ancestry and every witnessed run. Do not infer a binding from saved settings or import private policy deltas.
+
+Each session directory anchors its own history even when storage is inside an unrelated mlld project. The
+streaming writer checks ownership under lock before admitting input and again when the worker takes over.
+Before the first completed turn, input receipts identify the account but do not establish an accepted conversation.
+Restore unsent drafts only for the intended recipient, with attachments in order. Never resend uncertain input.
+
+An offline fork keeps the source history key and account tags. It gets a new directory, cache ID and
 policy key, with the source's policy history at fork time even when the conversation was rewound. The minimal
 consumer can resume that branch without opening the source for writing. This control covers completed sessions,
 not batch recovery or the [lost-reply test](#first-acceptance-test-hand-off-a-session-after-a-lost-reply).
