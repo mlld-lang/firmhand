@@ -376,9 +376,11 @@ set of environment variables to the script process. Editing the session's `mlld_
   In the terminal and headless CLI, the tool process uses the workspace box and core environment. This is not isolation
   from all files readable by your account. The driver requests no run tape.
 
-The hosted runner still uses live `process` to capture stderr and output before errors. Native `@mlld/run`
-in the minimum supported build loses those effects ([mlld #726](https://github.com/mlld-lang/mlld/issues/726)).
-Replaying a script for missing diagnostics could repeat writes.
+The hosted runner uses live `process` to stream output while a script runs. Native `@mlld/run` can return
+ordered effects including stderr and output before errors, but only at completion on the minimum build. Its
+redacted view can also withhold timeout status. See the
+[production switch requirements](../docs/native-application-roadmap.md#requirements-for-the-production-switch).
+Never replay a script for missing diagnostics: it may already have changed files.
 
 All hosted clients use `Project.execute` in `host/workspace.py`. In an mlld project, the normal write gate
 and the workspace script share a file-backed policy session, even when resuming through a different client.

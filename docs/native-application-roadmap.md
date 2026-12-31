@@ -7,9 +7,9 @@ ordinary lifecycle hooks require child operation guards or source attribution.
 
 ## One application, replaceable hosts
 
-The Firmhand application must run in mlld without a Python installation. Keep the Python TUI and host.
-Require a [host](native-application.md#replaceable-host-contract) to supply capabilities missing from mlld,
-not a specific implementation. Another host must not need to import Python or reimplement agent decisions.
+Firmhand requires a [host](native-application.md#replaceable-host-contract), not the Python host specifically.
+Keep the Python TUI. A different host must be able to run the same mlld application without installing Python
+or reimplementing agent decisions.
 
 **Migration includes removal.** Private fixtures prove behavior, not adoption. For each replacement, name the
 production callers, verify them through their shipped entry points and delete the superseded implementation.
@@ -36,13 +36,14 @@ and provider input for comparison. Do not relax standalone project refusal to ma
 
 ## [2. Governed execution](https://github.com/mlld-lang/firmhand/milestone/2) · 8–16 hours
 
-Use [one execution path](native-application.md#one-governed-execution-path) for both hosts. Persist the batch and
-attempt before dispatch. Check, run a model-authored child and record the outcome on the same project policy session.
-Keep the conversation writer lock throughout. Require durable acknowledgement before advancing.
+Prove [one execution path](native-application.md#one-governed-execution-path) in private fixtures for both hosts.
+Persist the batch and attempt before dispatch. Check, run a model-authored child and record the outcome on the
+same project policy session. Keep the conversation writer lock throughout. Require durable acknowledgement
+before advancing.
 
 **Exit:** Compare hosted and native traces for clean and untrusted data, denied then allowed work, directory binding,
 child isolation, ordered diagnostics, mixed protected/public output, timeout and cancellation. No diagnostic retries.
-Resolve [diagnostic influence](https://github.com/mlld-lang/mlld/issues/749) before claiming parity. Distinguish
+Verify [diagnostic influence](https://github.com/mlld-lang/mlld/issues/749) before claiming parity. Distinguish
 project classifications from parent restrictions and from the bytes actually sent to a provider.
 
 ## [3. Session handoff](https://github.com/mlld-lang/firmhand/milestone/3) · 6–12 hours
@@ -68,37 +69,40 @@ safely and distinguish delivered, undelivered and uncertain inputs without autom
 
 ## Production convergence and retirement
 
-Complete this work after phase 4 and before phase 5. Start the
-[convergence investigation](https://github.com/mlld-lang/firmhand/issues/108) alongside phase 4. Use its findings
-to split and estimate the work:
+After phase 4, move every shipped client onto the same mlld application before starting phase 5. The
+[convergence research](https://github.com/mlld-lang/firmhand/issues/108) showed that a second host can supply
+project policy and tape operations with the workspace box enabled. Turn that experiment into a permanent test
+of the [host contract](native-application.md#replaceable-host-contract).
 
-- Specify the commands, events, grants and acknowledgments a host must provide or consume. Identify decisions
-  that still depend on Python and move them into the application.
-- Compare the hosted executor with the native governor. Account for hooks, snapshot ordering, cancellation,
-  diagnostics, protected output, timeouts and usage. For each gap, identify host I/O to keep, behavior to move
-  into Firmhand, or a missing mlld capability demonstrated by a minimal test. Call out intentional removals.
-- Run a project from the standalone launcher without Python. Verify an authorized root distinct from the invocation
-  directory, policy continuity, forks and handoff. Report blockers and refuse unsupported launches rather than
-  bypassing policy. Exercise non-project workspaces too.
-- Resume existing sessions where current readers and verification suffice. Document unsupported histories and
-  refuse them without modifying the originals. Do not build a one-time migration, reset policy or keep an old
-  executor for compatibility. New sessions must still pass the phase 3 recovery tests.
+**Start without waiting for mlld.** Unify session ownership, recovery and governed execution. Integrate clients
+against the same commands and permitted event views. Verify project and non-project workspaces, including a
+standalone launch from a subdirectory with an independently authorized policy root. Refuse unsupported launches
+until the owner can enforce the required grants.
 
-Before switching callers, compare what users see **during** a tool call as well as the final result. The hosted
-runner streams permitted output to a log the web client follows. The native child returns effects at completion.
-Its redacted view can release mixed output but withhold the cause of failure, including a timeout. Decide whether
-to require runtime support for these behaviors or explicitly change the client contract. Never replay a call,
-expose withheld metadata or infer a timeout from elapsed time.
+- Anchor conversation storage independently of any enclosing project, including for web and ACP. Resume existing
+  sessions where current readers and verification suffice. Document unsupported histories and refuse them without
+  changing the originals. Do not build a one-time migration, reset policy or retain a legacy executor.
+- Preserve snapshot and hook ordering, cancellation, output clipping and cache accounting. Keep permitted policy
+  denials and command diagnostics in journals, not just provider text.
 
-Preserve structured policy denials and released command diagnostics in journals, not just provider text. Verify
-snapshot and hook ordering, cancellation, clipping and cache charges through the final adapters. Bind conversation
-storage independently of any enclosing project for streaming clients as well as terminal and standalone.
+### Requirements for the production switch
 
-**Exit:** Exercise terminal, chat, headless, web, ACP and standalone (including Harbor staging) through shipped
-entry points. Run the handoff and lost-reply cases without swapping executor classes or rewriting launcher files.
-Demonstrate a second host with no Python dependency. Remove the old hosted script runner, duplicate policy and
-recovery decisions, and fallback switches. Keep host-specific I/O, transports and rendering. A blocked path is
-not evidence of convergence.
+**Both upstream capabilities block the production switch and retirement, not the start of convergence.** Verify
+both on a supported mlld build before replacing the hosted runner:
+
+- [Incremental child output (mlld #763)](https://github.com/mlld-lang/mlld/issues/763). An authorized web client
+  sees a public progress line while the child is still running, without duplicate output at completion.
+- [Execution status with redaction (mlld #764)](https://github.com/mlld-lang/mlld/issues/764). A client can
+  distinguish a permitted timeout from an undisclosed outcome while still receiving permitted parts of mixed
+  output. If the status itself is protected, it stays withheld.
+
+If either capability is missing, wait. Do not replay a script, infer a timeout from elapsed time, weaken
+redaction or ship a second execution path to compensate.
+
+**Exit:** Run terminal, chat, headless, web, ACP and standalone (including Harbor staging) through shipped entry
+points. Repeat the two-way handoff and lost-reply tests with a non-Python host, without swapping executor
+classes or rewriting launchers. Delete the superseded hosted script runner, duplicate policy and recovery
+decisions, and fallback switches. Keep host-specific I/O, transports and rendering.
 
 Implement [session scratch](https://github.com/mlld-lang/firmhand/issues/26) once the shared executor is in use.
 Keep scratch optional for handoff and independent of the retirement criteria.

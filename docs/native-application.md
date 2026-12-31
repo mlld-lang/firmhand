@@ -2,16 +2,12 @@
 
 **Design target, not the current API.** See the [agent guide](../agent/README.md) for what runs today and
 [plugin architecture](plugins.md) for how extensions participate. The [roadmap](native-application-roadmap.md)
-covers both designs. Prove handoff without plugins, then test the event interface with a synthetic callback
-before implementing personal configuration or runtime guards.
+covers both designs. Prove handoff without plugins, test the event interface with a synthetic callback, then
+move shipped clients onto the shared application before implementing personal configuration or runtime guards.
 
-The Python host supplies the TUI and local capabilities. The application must also work without Python. Define the
-host contract in terms of capabilities, commands, events and acknowledgments, not Python objects. A replacement
-host supplies its own credentials, transport, storage and locks. It must be able to run and resume the same project
-conversation without deciding which tool to run, which results to retain or how to recover after a crash.
-
-Test this with the terminal and a minimal Fray host. Fray is a consumer, not a dependency. Agree on observable
-behavior before freezing an API.
+A second host must be able to run and resume the same project conversation without installing Python or
+reimplementing the agent. Test this with the terminal and a minimal Fray host. Fray is a consumer, not a
+dependency. Agree on observable behavior before freezing an API.
 
 ## Who owns what
 
@@ -177,7 +173,9 @@ written only to a file does not by itself influence the next check. The parent c
 - **Working directory:** use `commandCwd: "invocation"` for live requests and `workspaceRun.invocationDirectory`
   for child files and commands. Neither moves the project policy root. The outer setting does not configure the child.
 - **Output:** `@mlld/run` supports `{ effects: true }` for ordered output and stderr, including output before failure,
-  or `{ redacted: true }` for a restricted view. Choose one per launch. A withheld view is not proof of failure.
+  or `{ redacted: true }` for a restricted view. Choose one per launch. Both return at completion, and a withheld
+  view is not proof of failure. This baseline suffices for the private handoff tests, not the
+  [production switch](native-application-roadmap.md#requirements-for-the-production-switch).
 - **Policy:** [#744](https://github.com/mlld-lang/mlld/issues/744) confirms that a constant outcome marker can pair
   a call with a successful child run already accounted for on the same project session. It cannot replace classification
   of actual result data. Test both clean and explicitly `.untrusted` output.
