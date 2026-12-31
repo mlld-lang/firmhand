@@ -83,7 +83,8 @@ exe @batch(grant, log, query, events, turn, end, hidden) = [
     let @selected = @view && (@query.op != "exchange" || @query.ref == @view.ref)
     let @next = { ...@prior, next: @step.next, index: @index + 1 }
     if !@selected => continue @next
-    let @detail = @query.op == "exchange" ? @exchange(@log, @call, @step, @view.withheld) : {}
+    let @bodies = @query.op == "exchange" || @query.op == "exchanges"
+    let @detail = @bodies ? @exchange(@log, @call, @step, @view.withheld) : {}
     let @row = match [
       @query.op == "events" => @projectSlot(@grant, @view, @step, @key.number)
       * => { ...@view, ...@detail }
@@ -165,13 +166,14 @@ exe @read(grant, query) = [
     => @projection(@grant, @events, @openings.flat(), @calls)
   ]
   if @query.op == "calls" [ => { status: "ok", calls: @calls } ]
+  if @query.op == "exchanges" [ => { status: "ok", exchanges: @calls } ]
   if @calls.length != 1 [ => { status: "unavailable" } ]
   => { status: "ok", exchange: @calls[0] }
 ]
 
 exe @readHistory(session, query) = [
   let @grant = @recipient(@session)
-  if !@grant || !["calls", "exchange", "usage", "context"].includes(@query.op) [ => { status: "denied" } ]
+  if !@grant || !["calls", "exchange", "exchanges", "usage", "context"].includes(@query.op) [ => { status: "denied" } ]
   if @grant.role != "owner" && @query.op != "calls" [ => { status: "denied" } ]
   >> A native tape error may name a file or an event. Never forward it to a recipient.
   let @result = try @read(@grant, @query)

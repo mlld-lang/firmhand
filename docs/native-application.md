@@ -154,6 +154,8 @@ if @list.calls.length [
   explicit shown record identifies that dispatch. The two handoff writers record prepared results, not proof
   of provider receipt. Missing, pruned or uncheckable bodies are `null` (unavailable); withheld exchanges
   return no bodies. Stored bodies are resolved by mlld. Spilled source uses the verified assistant request.
+- `exchanges` returns the same owner-only exchange rows in batch order with a single history scan. It is for
+  trusted local aggregation, not for forwarding bodies to a recipient.
 - `context` returns only tool outputs in the last committed working checkpoint. These can be edited or removed;
   they are never used as evidence of execution or delivery. Unsaved edits and pending repairs are not included.
 - `usage` returns per-request tokens and cost, once per assistant turn. Omit `turn` for all turns.
@@ -162,6 +164,54 @@ if @list.calls.length [
 
 A missing or mismatched grant returns `denied`. An unknown exchange or unreadable tape returns `unavailable`.
 Conflicting bindings stop the read. Treat host errors as unavailable; never forward raw errors or storage records.
+
+### Offline session report
+
+From the checkout, run the standalone developer utility with the pinned `mlld` on `PATH` (or set
+`FIRMHAND_MLLD_BIN` to its absolute path). Select a **finished** session by its full ID:
+
+```sh
+agent/evaluate.sh 20260101-120000-abc123
+agent/evaluate.sh 20260101-120000-abc123 --json > before.json
+agent/evaluate.sh 20260102-120000-def456 --json > after.json
+diff -u before.json after.json
+```
+
+Compare similar tasks, checking coverage first. For example, compare `definition_reads` per `classified` script
+alongside `whole_reads`, not just the number of commands. A partial token sum isn't a session cost.
+
+The launcher is for the local filesystem owner, **not** a service for untrusted callers. It checks ownership and
+rejects symlinks at the session directory, state directory and metadata files under `$FIRMHAND_HOME/sessions`
+(default `~/.firmhand/sessions`; use an absolute path). It expects the empty session mlld config and a single
+owner binding. Metadata binds the reader; it isn't evidence. An invalid binding or unreadable history fails with
+`Session unavailable`. Don't run against a live writer: calls and usage are separate reads. The evaluator has no
+provider, callback or workspace runner. It neither replays source nor modifies a session.
+
+Text and version 1 JSON reports contain the same measurements. `unknown` (`null`) differs from a measured zero.
+Counts apply only to visible evidence. Reports omit prompts, source, results and session identifiers.
+
+- **Outcomes** are recorded outer tool statuses, not proof a particular command ran. A trusted host may also
+  import `@evaluate(session)` from `agent/evaluator.mld` with the reader binding above. Progress recipients get
+  counts over allowlisted visible attempts only, never global totals, bodies or usage.
+- **Inferred source** counts nonempty released requests with an attempt, including failed and unresolved ones.
+  `command_only` means just `run cmd` blocks; `native` means no detected command or embedded block; everything
+  else is `mixed`, including a lone embedded block. Count `cmd`, embedded `sh`/`js`/`node`/`py`, interpreter
+  patterns like `python3 -c` inside commands or `sh`, common shell edits (`sed -i`, `perl -i`, `patch`,
+  `apply_patch`) and native `patch` targets by occurrence. Native `<…>` reads are grouped by whole file, Markdown
+  section (`#`), symbol listing (`??`), structural search (quoted selector) or other definition selector (`{…}`).
+  Several names in one selector count once. These are patterns, not parsed or executed operations. Simple strings,
+  heredocs and whole-line comments are masked. Escapes, deeper nesting, generated code, imports, examples or invalid
+  syntax can fool the classifier. A loop counts once even if it never ran.
+- **Inferred errors** group failed results by timeout footer, denial, syntax or interruption wording, other and
+  unknown. `repeated_source` counts failures after the first with identical source among `comparable` failures.
+  It doesn't prove a retry. **Command diagnostics** count reported nonzero exits, repeats of the same code after
+  its first occurrence, and completed scripts with at least one such report. No reports means unknown, not success.
+  Neither command attempts nor an exhaustive failure count is available.
+- **Inferred duration** sums seconds from final `[exit …, …s…]` result footers and shows the number of matching
+  scripts. This isn't a structured timer or wall-clock session time. Output can imitate a footer, and a timeout
+  limit isn't elapsed time. **Usage** sums each available token field once per assistant turn and shows measured
+  turns per field. `measured_turns` counts turns with any token data. Cached and reasoning tokens may overlap
+  other fields; don't add the columns together.
 
 ## Runtime baseline
 

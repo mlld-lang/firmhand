@@ -1,0 +1,93 @@
+import { @readHistory } from "./offline.mld"
+import { @patterns } from "./script-patterns.mld"
+
+>> Keep only fixed categories. A released error can include an entire command, path or credential.
+exe @category(text) = match [
+  !@text => "unknown"
+  @text.match(/\[killed after \d+s timeout\]$/) => "timeout"
+  @text.match(/blocked by hook|policy|denied|guard_denial/i) => "denied"
+  @text.match(/parse|syntax|unexpected token/i) => "syntax"
+  @text.match(/interrupted by the user/i) => "interrupted"
+  * => "other"
+]
+
+>> Only the final result footer is a candidate, never a timeout limit or an earlier line of output.
+exe @duration(text) = [
+  if !@text [ => null ]
+  let @tail = @text.match(/(?:^|\n)\[exit -?\d+, ((?:0|[1-9]\d{0,7})(?:\.\d+)?)s(?:, [^\n\]]+)?\]$/)
+  if !@tail [ => null ]
+  => @tail[1] | @parse.strict
+]
+
+exe @counts(keys, values, known) = [
+  let @rows = for @k in @keys => { key: @k, n: @known ? @values.filter(@item == @k).length : null }
+  => @rows.reduce({ ...@acc, [@item.key]: @item.n }, {})
+]
+
+exe @sourceMetrics(calls) = [
+  let @rows = for @call in @calls if @call.source.isString() && @call.source.trim() => @patterns(@call.source)
+  let @kinds = @counts(["command_only", "mixed", "native"], @rows.map(@item.kind), @rows.length)
+  let @keys = ["command_blocks", "embedded_blocks", "indirect_interpreters", "shell_edits", "native_patches",
+               "whole_reads", "section_reads", "definition_reads", "symbol_lists", "structural_searches"]
+  let @totals = for @k in @keys => { key: @k, n: @rows.length ? @rows.reduce(@acc + @item[@k], 0) : null }
+  let @features = @totals.reduce({ ...@acc, [@item.key]: @item.n }, {})
+  => { classified: @rows.length, ...@kinds, ...@features }
+]
+
+exe @failures(calls) = [
+  let @failed = @calls.filter(@item.status == "failed")
+  let @known = @failed.filter(@item.source.isString() && @item.source.trim())
+  let @sources = @known.map(@item.source)
+  let @kinds = ["timeout", "denied", "syntax", "interrupted", "other", "unknown"]
+  let @categories = @counts(@kinds, @failed.map(@category(@item.result)), true)
+  => { ...@categories, comparable: @sources.length,
+       repeated_source: @sources.length ? @sources.length - @sources.unique().length : null }
+]
+
+exe @tokenMetrics(rows) = [
+  let @fields = ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens"]
+  let @metrics = for @field in @fields [
+    let @values = @rows.map(@item.tokens[@field]).filter(@item.isNumber())
+    let @sum = @values.length ? @values.reduce(@acc + @item, 0) : null
+    => { key: @field, total: @sum, turns: @values.length }
+  ]
+  let @totals = @metrics.reduce({ ...@acc, [@item.key]: @item.total }, {})
+  let @coverage = @metrics.reduce({ ...@acc, [@item.key]: @item.turns }, {})
+  => { turns: @rows.length, measured_turns: @rows.filter(@item.tokens != null).length,
+       tokens: @totals, turns_per_field: @coverage }
+]
+
+exe @evaluate(session) = [
+  >> Only the owner can read exchanges. A progress grant can count just its visible statuses.
+  let @history = @readHistory(@session, { op: "exchanges" })
+  let @limited = @history.status == "denied"
+  let @view = @limited ? @readHistory(@session, { op: "calls" }) : @history
+  if @view.status != "ok" [ => { status: @view.status } ]
+  let @calls = @view.exchanges ?? @view.calls
+  let @names = ["completed", "failed", "not_started", "unknown", "withheld"]
+  let @outcomes = @counts(@names, @calls.map(@item.status), true)
+  let @unavailable = @limited ? { not_started: null, withheld: null } : {}
+  let @statuses = { visible_calls: @calls.length, ...@outcomes, ...@unavailable }
+  let @results = @calls.filter(@item.status == "completed" || @item.status == "failed")
+  let @diagnostics = @results.filter(@item.command_failures.length)
+  let @codes = @diagnostics.map(@item.command_failures).flat()
+  let @continued = @diagnostics.filter(@item.status == "completed")
+  let @seconds = @results.map(@duration(@item.result)).filter(@item.isNumber())
+  let @usage = @limited ? null : @readHistory(@session, { op: "usage" })
+  => {
+    status: "ok", version: 1, outcomes: @statuses,
+    inferred_source: @limited ? null : @sourceMetrics(@calls.filter(@item.status != "not_started")),
+    inferred_errors: @limited ? null : @failures(@results),
+    command_diagnostics: {
+      completed_with_exits: @continued.length ? @continued.length : null,
+      reported_exits: @codes.length ? @codes.length : null,
+      repeated_exit_codes: @codes.length ? @codes.length - @codes.unique().length : null,
+      command_attempts: null
+    },
+    inferred_duration: @limited ? null : { measured_scripts: @seconds.length,
+      seconds: @seconds.length ? @seconds.reduce(@acc + @item, 0) : null },
+    usage: @usage.status == "ok" ? @tokenMetrics(@usage.usage) : null
+  }
+]
+
+export { @evaluate }

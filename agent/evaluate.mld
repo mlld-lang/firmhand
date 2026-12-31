@@ -1,0 +1,44 @@
+exe @label(key) = [ => @key.replaceAll("_", " ") ]
+exe @number(value) = [ => @value == null ? "unknown" : @value ]
+
+exe @human(report) = [
+  let @names = ["outcomes", "inferred_source", "inferred_errors", "command_diagnostics", "inferred_duration"]
+  let @groups = for @name in @names [
+    let @group = @report[@name] ?? {}
+    let @rows = for @key, @n in @group => `  ${@label(@key).padEnd(26)} ${@number(@n)}`
+    => @rows.length ? `${@label(@name)}\n${@rows.join("\n")}` : `${@label(@name)}: unknown`
+
+  ]
+  let @usage = @report.usage
+  let @counts = @usage.tokens ?? {}
+  let @tokens = for @key, @n in @counts [
+    => `  ${@label(@key).padEnd(26)} ${@number(@n)} (${@usage.turns_per_field[@key]} turns)`
+  ]
+  let @coverage = @usage ? `${@usage.measured_turns}/${@usage.turns} turns measured` : "unknown"
+  => `Session evaluation\n\n${@groups.join("\n\n")}\n\nusage: ${@coverage}\n${@tokens.join("\n")}`
+]
+
+if @input.cli.render [
+  let @report = @input.stdin.result.output | @parse.strict
+  if @report.status != "ok" [ bail "Session unavailable" ]
+  if @input.cli.render == "json" [ => @report ]
+  => @human(@report)
+]
+
+const @session = @input.cli.session
+const @dir = @input.env.MLLD_FIRMHAND_SESSION
+if !@session.match(/^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$/) || !@dir.startsWith("/") [ bail "Invalid session" ]
+const @info = <@dir/session.json>
+const @meta = <@dir/.state/meta.json>
+const @config = <@dir/mlld-config.json>
+if @info.id != @session || (@info.history_session ?? @session) != @session || @config != {} [
+  bail "Invalid session binding"
+]
+const @grant = { session: @session, role: "owner", cache: @meta.session_id }
+const @module = [`${@root}/evaluator.mld`] | @pretty
+const @path = @module.trim().slice(1, -1).trim()
+const @script = `import { @evaluate } from ${@path}\n=> @evaluate(@input.sdk.session)`
+const @params = { filePath: `${@dir}/evaluate.mld`, script: @script, tape: false,
+                  payload: { session: @session, recipient: @grant } }
+const @request = { method: "process", id: 1, params: @params } | @pretty
+=> @request.replaceAll("\n", "")
