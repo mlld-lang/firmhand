@@ -233,6 +233,7 @@ class Controller:
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
         self.lock = threading.RLock()
         self._interrupted_event: dict[str, Any] | None = None
+        self._failed_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
         self.waiting: list[Draft] = []
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
@@ -778,7 +779,10 @@ class Controller:
                     if not announce:
                         return
                     state = self.state()
-                    # A visible "Stopped" receipt must mean rewind is safe.
+                    # Both Stopped and Try again promise that rewind is safe, including after draft recovery.
+                    failed, self._failed_event = self._failed_event, None
+                    if failed:
+                        self.emit({**failed, "state": state})
                     if notice:
                         self.emit({**notice, "state": state})
                     self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
@@ -873,7 +877,7 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.report_changes(snap.get("commit"))
-            self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
+            self._failed_event = {"type": "turn_end", "status": "error", "summary": repr(exc)}
             return False
         finally:
             self.agent.tools_gate = None
@@ -883,8 +887,13 @@ class Controller:
             self.fresh = True
         self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
-        self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
+        event = {"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
+                 "elapsed_s": elapsed_s}
+        if status == "error":
+            self._failed_event = event
+        else:
+            self.emit(event)
+
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         return status in self.rules["success"]

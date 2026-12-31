@@ -409,8 +409,9 @@ new IDs. Forks do not inherit the original owner's pending inputs.
 
 The streaming controller writes the same `firmhand.input` facts to the session tape. It records the original
 submission before starting the worker, queued drafts before offering them to the socket, and a fresh attempt
-before every live write. An ordinary WebSocket request is witnessed by its `response.created`; a streamed HTTP
-request needs the correlated reply. Neither staging a local message nor recording a transcript is a witness.
+before every live write. An ordinary WebSocket request is witnessed by its `response.created`. For streamed HTTP,
+the first nonempty answer text on that request is a witness even if the user stops the reply. Without text, wait
+for the correlated reply. Transport activity, local staging and a saved transcript alone are not witnesses.
 The WebSocket successor commits the steer independently of saving its parent's assistant turn.
 
 The [WebSocket API](https://developers.openai.com/api/reference/resources/responses/websocket-events#response.steer)

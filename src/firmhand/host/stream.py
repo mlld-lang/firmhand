@@ -157,7 +157,10 @@ class StreamingClient(agent.StreamHost):
         # without a provider completion. The session lock is still held.
         if not self.history_key or not self.transcript_sha:
             return
-        if not self.meta["turn"] or self.meta.get("transcript_sha") != self.transcript_sha:
+        # A first reply stopped mid-sentence has no completed turn, but does have a witnessed prompt.
+        if not self.meta["turn"] and (not self.inputs or self.inputs.staged or not self.items):
+            return
+        if self.meta.get("transcript_sha") != self.transcript_sha:
             return
         # Never bind a local edit to a destination merely proposed by a preflight or cancelled prompt.
         account = self.submission_account or self.last_account
@@ -789,6 +792,9 @@ class StreamTurn(WorkspaceTools):
             _, event, data = display_event(write)
             last = time.monotonic()
             host._response_started = True
+            # Persist the provider's answer before displaying it: a stop can follow the first delta.
+            if sent is not None and host.inputs and event == "response.output_text.delta" and data["delta"]:
+                host.inputs.received()
             if event != "activity":
                 host._on_stream(event, data)
 
