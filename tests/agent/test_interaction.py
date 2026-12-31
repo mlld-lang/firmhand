@@ -338,7 +338,13 @@ def test_resume_after_lost_reply(commands, project, handoff, host_env, tmp_path,
         opened["instance"], again["instance"],
     ]
     turns = [row for row in rows if row["kind"] == "turn_accepted"]
-    assert [row.get("interaction") for row in turns] == [None, accepted["interaction"], submit["interaction"]]
+    original = None
+    if writer == "terminal":
+        first_input, = [row for row in rows if row["kind"] == "input_accepted"
+                        and row["instance"] == rows[0]["instance"]]
+        original = first_input["interaction"]
+        assert original and original not in (accepted["interaction"], submit["interaction"])
+    assert [row.get("interaction") for row in turns] == [original, accepted["interaction"], submit["interaction"]]
     assert [row["submission"] for row in rows if row["kind"] == "final"] == [final["submission"], end["submission"]]
 
     assert rejected["reason"] == "wrong_owner" and end["turn"] == 3

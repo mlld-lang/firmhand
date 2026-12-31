@@ -642,7 +642,8 @@ def test_copilot_host_protocol(launch, tmp_path, monkeypatch):
     directory, = (tmp_path / ".firmhand/sessions").iterdir()
     assert "HTTP 400" in fakes.meta(directory)["finish_summary"]
     assert len(executions) == 1
-    assert len(results) == len(set(results)) == 3
+    # SDK, pause, SDK plus the console gates, input receipts and lifecycle acknowledgements.
+    assert len(results) == len(set(results)) == 13
     assert not receipts
 
 
