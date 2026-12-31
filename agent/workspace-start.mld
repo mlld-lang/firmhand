@@ -1,0 +1,15 @@
+import { @direct, @keyName } from "./bootstrap.mld"
+import { @gatewayKey } from "./gateway.mld"
+
+exe @workspaceStart(data) = [
+  let @args = { ...@data.args, model: @data.plan.model, effort: @data.plan.effort }
+  let @initial = @direct(@args, @data.workspace, @data.prompts, @data.facts)
+  let @connection = @initial.host.connection
+  if @connection.provider != @data.provider || @connection.base != @data.base [ bail "Standalone connection changed" ]
+  let @route = @gatewayKey(@initial.options.model, @initial.options.accounts)
+  if @route != @data.plan.route [ bail "Standalone gateway account changed" ]
+  let @expected = @connection.directKey ? @keyName(@connection.provider) : "none"
+  if @data.credential != @expected [ bail "Standalone credential selection changed during launch" ]
+  => @initial
+]
+export { @workspaceStart }

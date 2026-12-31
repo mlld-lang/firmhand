@@ -1,0 +1,55 @@
+import { @contextFacts } from "./discovery.mld"
+import { @resumeRoute } from "./resume.mld"
+
+exe @sessionFiles(launch, directory) = [
+  let @isResume = @launch.args.session != null
+  let @infoPath = `${@directory}/session.json`
+  let @info = @isResume ? <@infoPath> : null
+  let @key = @info.history_session ?? @launch.id
+  if !@key.isString() || !@key.match(/^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$/) [ bail "Invalid history session key" ]
+  if @isResume && (@info.id != @launch.id || @info.cwd != @launch.workspace) [
+    bail "Resume from the original working directory."
+  ]
+  let @metaPath = `${@directory}/.state/meta.json`
+  let @meta = @isResume ? <@metaPath> : null
+  => { info: @info, key: @key, meta: @meta }
+]
+
+exe @sessionData(launch, files, env) = [
+  let @meta = @files.meta
+  let @directory = @env.MLLD_FIRMHAND_SESSION
+  let @isResume = @launch.args.session != null
+  let @stage = `${@env.MLLD_FIRMHAND_TMP}/context`
+  let @history = @env.MLLD_FIRMHAND_HISTORY
+  if @isResume [
+    let @verifiedPath = `${@env.MLLD_FIRMHAND_TMP}/verified.json`
+    let @check = <@verifiedPath>
+    if @check.verified != true || !@check.files.length [ bail "Missing or invalid session tape" ]
+  ]
+  let @snapshot = @isResume ? <@history> : null
+  if @isResume && !@snapshot.result.output [ bail "Cannot replay verified session history" ]
+  let @encoded = @snapshot.result.output ?? "null"
+  let @restored = @encoded | @parse.strict
+  let @initial = @restored.turn == 0 && @restored.delivery != null
+  if @isResume && ((!@restored.turn && !@initial) || @restored.turn != @meta.turn ||
+                   !@meta.session_id.match(/^[0-9a-f]{32}$/)) [
+    bail "Session metadata and the last completed turn disagree"
+  ]
+  let @base = @env.MLLD_FIRMHAND_ACCOUNT
+  if !@base.match(/^[0-9a-f]{64}$/) [ bail "Missing provider identity" ]
+  let @choice = { model: @launch.args.model, effort: @launch.args.effort, defaultModel: @launch.model }
+  let @destination = { base: @base, previous: @restored.account_tag, accounts: @launch.accounts, fresh: !@isResume }
+  let @plan = @resumeRoute(@restored.selection, {}, @choice, @restored.replace_pending,
+                           @restored.rollback != null, @destination)
+  let @transfer = @plan.transfer
+  if @transfer && @launch.args.allowAccountChange != true [
+    bail "Provider, endpoint, gateway account or credential changed. Use --allow-account-change to send this context."
+  ]
+  let @facts = @isResume ? null : @contextFacts(@stage)
+
+  => { ...@launch, accounts: null, facts: @facts, account: @plan.account, restored: @restored,
+       meta: @meta, plan: @plan, directory: @directory, transfer: @transfer }
+]
+
+const @sessionModule = { save: ["packet"], read: ["draft"], image: ["mode", "source", "limit"] }
+export { @sessionFiles, @sessionData, @sessionModule }

@@ -1,7 +1,6 @@
 """Private project owners for the completed and interrupted handoff tests."""
 import json
-import os
-import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -12,40 +11,25 @@ from firmhand.runtime import agent
 
 
 def bind_fray_project(root):
-    # A disposable, single-project owner, not a flag or environment switch in the shipped launcher.
+    # Stage a separate entry point, never patch direct.sh or a shared application module to bind a host.
     agent = driver.AGENT_DIR
-    script = agent / "direct.sh"
-    code = script.read_text()
-    grant = f'''[ "$dir" = {shlex.quote(str(root))} ] && [ -f "$dir/mlld-config.json" ] || {{
-    echo 'Missing authorized project root' >&2; exit 1
-}}
-'''
-    code = code[:code.index("        echo 'Use firmhand")] + '        break\n' + code[code.index("    fi\n"):]
-    script.write_text(code.replace("umask 077", grant + "umask 077"))
-    owner = Path(__file__).with_name("project-owner.mld").read_text()
-    binary = json.dumps(os.environ["FIRMHAND_MLLD_BIN"])
-    owner = owner.replace("OWNER_BIN", binary)
-    (agent / "project-owner.mld").write_text(owner.replace("ROOT_PATH", json.dumps(str(root))))
-    entry = agent / "workspace.mld"
-    start = 'import { @preflight, @record, @witness } from "./project-owner.mld"\n'
-    start += '''const @evidence = @input.sdk.projectRecord.data
-const @policyKey = @input.sdk.meta.mlld_session
-exe @proof() = @witness(@evidence)
-exe @checkProject(packet) = @preflight(@packet, @policyKey)
-exe @recordProject(packet) = @record(@packet, @policyKey)
-'''
-    bound = '{ ...@start, projectPolicy: { check: @checkProject, record: @recordProject, witness: @proof } }'
-    entry.write_text(start + entry.read_text().replace("@drive(@start,", f"@drive({bound},"))
-    module = "project-request.mld"
-    (agent / module).write_text(Path(__file__).with_name(module).read_text())
-    launch = agent / "session-request.mld"
-    paths = f'{binary}, {json.dumps(str(root))}'
-    prepare = f'const @owner = @prepareProject({paths}, @launch, @key, @info, @meta, @restored)'
-    code = launch.read_text().replace('if @restored.project [ bail "This session requires a governed project owner" ]',
-                                      prepare)
-    code = code.replace('meta: @meta, plan:', 'meta: @owner.meta, projectRecord: @owner.record, plan:')
-    code = code.replace('@workspaceOptions(@launch.workspace, @launch.workspace)', '@owner.options')
-    launch.write_text('import { @prepareProject } from "./project-request.mld"\n' + code)
+    for name in ("project.sh", "project-request.mld", "project-workspace.mld", "project-host.mjs"):
+        shutil.copyfile(Path(__file__).with_name(name), agent / name)
+    (agent / "grant").write_text(f"{root}\n")
+    tools = agent / "host-bin"
+    tools.mkdir()
+    for name in ("node", "od", "wc", "base64",
+                 "dirname", "date", "mkdir", "cp", "mktemp", "tr", "tail", "env", "rm", "mkfifo", "cut",
+                 "mv", "uname", "sw_vers", "git", "realpath", "head", "iconv", "flock", "perl", "sha256sum", "shasum"):
+        if path := shutil.which(name):
+            (tools / name).symlink_to(path)
+    idle = 'exe @enter() = [ => null ]\nexe @transport() = [ => null ]\nexe @leave() = [ => null ]\n'
+    (agent / "command-owner.mld").write_text(idle + 'export { @enter, @transport, @leave }\n')
+
+
+def launcher():
+    project = driver.AGENT_DIR / "project.sh"
+    return project if project.exists() else driver.AGENT_DIR / "direct.sh"
 
 
 def influence_rules(operation):
@@ -63,7 +47,7 @@ def project(request, handoff, fray, host_env, monkeypatch):
     root = Path.cwd()
     influence_rules(getattr(request, "param", ".op:tool:w"))
     bind_fray_project(root)
-    host_env["MLLD_BOX"] = "off"
+    host_env["MLLD_BOX"] = "on"
     monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
     (root / "nested").mkdir()
     monkeypatch.chdir(root / "nested")
@@ -123,4 +107,4 @@ workspace.Project = workspace.GovernedProject
 sys.exit(driver.main(["-p", sys.argv[3]]))
 """
         return [sys.executable, "-I", "-c", writer, Path(driver.__file__).parents[2], driver.AGENT_DIR, task]
-    return ["/bin/sh", driver.AGENT_DIR / "direct.sh", "--config", sessions.parent / "config.json", "--task", task]
+    return ["/bin/sh", launcher(), "--config", sessions.parent / "config.json", "--task", task]

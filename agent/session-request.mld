@@ -1,6 +1,6 @@
 import { @workspaceOptions } from "./workspace-run.mld"
-import { @discovery, @contextFacts } from "./discovery.mld"
-import { @resumeRoute } from "./resume.mld"
+import { @discovery } from "./discovery.mld"
+import { @sessionFiles, @sessionData, @sessionModule } from "./session-plan.mld"
 
 const @launch = @input.stdin
 const @stage = `${@input.env.MLLD_FIRMHAND_TMP}/context`
@@ -10,19 +10,10 @@ if @input.cli.discover == true [
   => @roots.paths.join("\n")
 ]
 const @directory = @input.env.MLLD_FIRMHAND_SESSION
-const @reading = @input.cli.read == true
-const @history = @input.env.MLLD_FIRMHAND_HISTORY
-const @isResume = @launch.args.session != null
-const @infoPath = `${@directory}/session.json`
-const @info = @isResume ? <@infoPath> : null
-const @key = @info.history_session ?? @launch.id
-if !@key.isString() || !@key.match(/^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$/) [ bail "Invalid history session key" ]
-if @isResume && (@info.id != @launch.id || @info.cwd != @launch.workspace) [
-  bail "Resume from the original working directory."
-]
-const @metaPath = `${@directory}/.state/meta.json`
-const @meta = @isResume ? <@metaPath> : null
-if @reading [
+const @files = @sessionFiles(@launch, @directory)
+if @input.cli.read == true [
+  let @key = @files.key
+  let @meta = @files.meta
   >> Use the session as the tape root but never import code from it.
   let @script = <./history.mld>
   let @prefix = `${@root}/`
@@ -36,38 +27,11 @@ if @reading [
   show @key
   => { method: "process", id: 1, params: @readParams }
 ]
-if @isResume [
-  let @verifiedPath = `${@input.env.MLLD_FIRMHAND_TMP}/verified.json`
-  let @check = <@verifiedPath>
-  if @check.verified != true || !@check.files.length [ bail "Missing or invalid session tape" ]
-]
-const @snapshot = @isResume ? <@history> : null
-if @isResume && !@snapshot.result.output [ bail "Cannot replay verified session history" ]
-const @encoded = @snapshot.result.output ?? "null"
-const @restored = @encoded | @parse.strict
-const @initial = @restored.turn == 0 && @restored.delivery != null
-if @isResume && ((!@restored.turn && !@initial) || @restored.turn != @meta.turn ||
-                 !@meta.session_id.match(/^[0-9a-f]{32}$/)) [
-  bail "Session metadata and the last completed turn disagree"
-]
-const @base = @input.env.MLLD_FIRMHAND_ACCOUNT
-if !@base.match(/^[0-9a-f]{64}$/) [ bail "Missing provider identity" ]
-const @choice = { model: @launch.args.model, effort: @launch.args.effort, defaultModel: @launch.model }
-const @destination = { base: @base, previous: @restored.account_tag, accounts: @launch.accounts, fresh: !@isResume }
-const @plan = @resumeRoute(@restored.selection, {}, @choice, @restored.replace_pending,
-                           @restored.rollback != null, @destination)
-const @transfer = @plan.transfer
-if @transfer && @launch.args.allowAccountChange != true [
-  bail "Provider, endpoint, gateway account or credential changed. Use --allow-account-change to send this context."
-]
-if @restored.project [ bail "This session requires a governed project owner" ]
-const @facts = @isResume ? null : @contextFacts(@stage)
-
-const @data = { ...@launch, accounts: null, facts: @facts, account: @plan.account, restored: @restored,
-                meta: @meta, plan: @plan, directory: @directory, transfer: @transfer }
+const @data = @sessionData(@launch, @files, @input.env)
+if @data.restored.project [ bail "This session requires a governed project owner" ]
 >> direct.sh refuses projects, so here the authorized root is the invocation directory itself.
 const @binding = @workspaceOptions(@launch.workspace, @launch.workspace)
-const @modules = { "@firmhand/session": { save: ["packet"], read: ["draft"], image: ["mode", "source", "limit"] } }
+const @modules = { "@firmhand/session": @sessionModule }
 const @params = { filepath: `${@root}/workspace.mld`, payload: @data, ...@binding,
                   hostModules: @modules, tape: false }
 => { method: "execute", id: 1, params: @params }

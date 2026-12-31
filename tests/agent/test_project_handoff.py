@@ -184,3 +184,71 @@ append "end" to "effect"'''
     assert project(opposite, "Take over.", session) == session
     assert checkpoint(agent_mlld, session)["turn"] == 3
     assert len(server.requests) == 4 and "Finished." in str(server.requests[-1]["input"])
+
+
+def test_project_requires_independent_grant(project, handoff):
+    server, sessions = handoff
+    root = Path.cwd().parent
+    before = snapshot(root)
+    grant = driver.AGENT_DIR / "grant"
+    for unauthorized in (None, Path.cwd(), root.parent):
+        if unauthorized is None:
+            grant.unlink()
+        else:
+            grant.write_text(f"{unauthorized}\n")
+        project("fray", "Do not start.", reject="Missing authorized project root")
+        assert not server.requests and not sessions.exists() and before == snapshot(root)
+
+
+@pytest.mark.parametrize("fault", ["module", "request", "scope", "session", "phase", "schema", "duplicate"])
+def test_project_callback_scope(project, handoff, host_env, fault):
+    # Supply a malformed frame on the question bridge, without ever launching a model.
+    server, sessions = handoff
+    tapes = Path.cwd().parent / ".llm/tapes"
+    command = writer_command("fray", sessions, "Begin.")
+    with subprocess.Popen(command, env=dict(host_env, QUESTION_BRIDGE="yes"), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        request = json.loads(proc.stdout.readline())
+        binding = request["params"]["payload"]["binding"]
+        args = dict(binding=binding)
+        event = dict(type="host:call", requestId=request["id"], callId="one", module="@firmhand/project",
+                     function="initialize", args=args)
+        if fault == "module":
+            event["module"] = "@other/project"
+        elif fault == "request":
+            event["requestId"] += 1
+        elif fault == "scope":
+            binding["workspace"] = str(Path.cwd())
+        elif fault == "session":
+            binding["session"] = "0" * 32
+        elif fault == "phase":
+            event["function"] = "witness"
+        elif fault == "schema":
+            args["basePath"] = str(Path.cwd())
+        else:
+            print(json.dumps(dict(event=event)), file=proc.stdin, flush=True)
+            reply = json.loads(proc.stdout.readline())
+            assert reply["params"]["callId"] == "one" and reply["params"]["labels"] == [".untrusted"]
+            event["function"] = "witness"
+        before = snapshot(tapes)
+        out, err = proc.communicate(json.dumps(dict(event=event)) + "\n", timeout=10)
+        assert proc.returncode != 0 and not out and "Unexpected owner callback" in err
+        assert not server.requests and before == snapshot(tapes)
+
+
+def test_boxed_child_cannot_call_owner(project, handoff, host_env):
+    server, _ = handoff
+    assert host_env["MLLD_BOX"] == "on"
+    sources = [
+        'import { @initialize } from @firmhand/project\nshow @initialize({})',
+        'import { @save } from @firmhand/session\nshow @save("child")',
+        'const @visible = @input.sdk.binding ?? "absent"\nshow @visible\nappend "once" to "ok"',
+    ]
+    calls = [fakes.call("mlld", i, source=source) for i, source in enumerate(sources, 1)]
+    server.script = [calls, [fakes.say("Done.")]]
+    session = project("fray", "Test parent isolation.")
+    assert len(server.requests) == 2 and Path("ok").read_text() == "once\n"
+    results = [item["output"] for item in server.requests[1]["input"] if item.get("type") == "function_call_output"]
+    assert len(results) == 3 and results[:2] == ["[withheld: secret]"] * 2
+    assert results[2].startswith("absent\n[exit 0,")
+    assert fakes.meta(session)["mlld_session"] not in str(server.requests)

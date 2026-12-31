@@ -165,7 +165,7 @@ def test_workspace_route_refuses_parent_questions_and_inherited_grants(child):
 def fray_session(host_env, config, task, route_for, respond, resume=None):
     # Expose only the disposable, no-key launcher's live pipes. Its session lock, project checks,
     # harness dispatch, history writes and acknowledgements are still the standalone owner's.
-    launcher = driver.AGENT_DIR / "direct.sh"
+    launcher = driver.AGENT_DIR / "project.sh"
     command = ["/bin/sh", launcher, "--config", config, "--task", task]
     if resume:
         command.extend(["--resume", resume])
@@ -224,12 +224,7 @@ export { @rules }
         monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
     else:
         controls.bind_fray_project(Path.cwd())
-        host_env["MLLD_BOX"] = "off"
-        launcher = driver.AGENT_DIR / "direct.sh"
-        code = launcher.read_text()
-        bridge = '[ "$credential" = none ] || exit 1\nexec 4>&1 5<&0\n'
-        code = code[:code.index("# Keep the credentialed process")] + bridge + code[code.index('wire "$request" >&4'):]
-        launcher.write_text(code.replace('wait "$pid"', ':'))
+        host_env.update(MLLD_BOX="on", QUESTION_BRIDGE="yes")
 
     client = object()
     printer = object()

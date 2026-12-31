@@ -1,29 +1,24 @@
->> Only the private launcher imports this owner. Its grant is independent of restored state.
-import { @projectBinding, @projectRecord, @verifyProject } from "./project-session.mld"
+>> This planner has no policy I/O. Compare the verified binding before asking the owner for a capability.
+import { @sessionFiles, @sessionData, @sessionModule } from "./session-plan.mld"
+import { @projectBinding } from "./project-session.mld"
 import { @workspaceOptions } from "./workspace-run.mld"
 
-exe @verifyTape(bin, body) = cmd { "$bin" tape verify --stdin --json } with { stdin: @body }
-exe @openTape(bin, body) = cmd { "$bin" tape open --lock-wait 0 --stdin --json } with { stdin: @body }
-exe @closeTape(bin, body) = cmd { "$bin" tape close --stdin --json } with { stdin: @body }
-
-exe @prepareProject(bin, policyRoot, launch, history, info, meta, restored) = [
-  let @fresh = { session_id: @uuid().replaceAll("-", ""), mlld_session: @uuid().replaceAll("-", ""), mlld_store: false }
-  let @privateMeta = @meta ?? @fresh
-  let @session = @info ?? { id: @launch.id, cwd: @launch.workspace }
-  let @prior = @restored ? (@restored.project ?? { missing: true }) : null
-  let @binding = @projectBinding(@launch.id, @history, @policyRoot, @launch.workspace, @session, @privateMeta, @prior)
-  let @key = { name: "firmhand", host: "firmhand", session: @binding.session }
-  let @request = { ...@key, basePath: @policyRoot }
-  let @paths = @workspaceOptions(@policyRoot, @launch.workspace)
-  let @options = { ...@paths, workspaceRun: { ...@paths.workspaceRun, host_session: @key } }
-  if @restored [
-    let @checked = @verifyTape(@bin, @request) | @parse.strict
-    let @evidence = @verifyProject(@prior, @checked)
-    => { options: @options, meta: @privateMeta, record: @evidence }
-  ]
-  let @opened = @openTape(@bin, @request) | @parse.strict
-  let @closed = @closeTape(@bin, @request) | @parse.strict
-  if @closed.tape != @opened.tape [ bail "Cannot initialize project" ]
-  => { options: @options, meta: @privateMeta, record: @projectRecord(@binding, @opened) }
-]
-export { @prepareProject }
+const @launch = @input.stdin
+const @files = @sessionFiles(@launch, @input.env.MLLD_FIRMHAND_SESSION)
+const @data = @sessionData(@launch, @files, @input.env)
+const @policyRoot = @input.env.MLLD_FIRMHAND_ROOT
+const @fresh = { session_id: @uuid().replaceAll("-", ""), mlld_session: @uuid().replaceAll("-", ""), mlld_store: false }
+const @meta = @data.meta ?? @fresh
+const @session = @files.info ?? { id: @launch.id, cwd: @launch.workspace }
+const @prior = @data.restored ? (@data.restored.project ?? { missing: true }) : null
+const @binding = @projectBinding(@launch.id, @files.key, @policyRoot, @launch.workspace, @session, @meta, @prior)
+const @key = { name: "firmhand", host: "firmhand", session: @binding.session }
+const @paths = @workspaceOptions(@policyRoot, @launch.workspace)
+const @options = { ...@paths, workspaceRun: { ...@paths.workspaceRun, host_session: @key } }
+const @policyModule = { initialize: ["binding"], verify: ["binding"], check: ["binding", "packet"],
+                   record: ["binding", "packet"], witness: ["binding"] }
+const @modules = { "@firmhand/session": @sessionModule, "@firmhand/project": @policyModule }
+const @ownerData = { ...@data, meta: @meta, binding: @binding }
+const @params = { filepath: `${@root}/project-workspace.mld`, payload: @ownerData, ...@options,
+                  hostModules: @modules, tape: false }
+=> { method: "execute", id: 1, params: @params }
