@@ -119,8 +119,9 @@ IMAGE_REMOVED = "[harness] an attached image was removed because the API rejecte
 class _Steering:
     """One socket, one unnamed lane. The API assigns IDs only on receipt, not at send time."""
 
-    def __init__(self, ws):
+    def __init__(self, ws, inputs=None):
         self.ws = ws
+        self.inputs = inputs
         self.lock = threading.Lock()
         self.parent = None
         self.open = True
@@ -140,6 +141,8 @@ class _Steering:
         if not self.open or not self.parent or self.sent is not None or not self.waiting:
             return
         self.sent = self.waiting.pop(0)
+        if self.inputs:
+            self.inputs.steer("sending", self.sent)
         try:
             self.ws.send_json({"type": "response.steer", "previous_response_id": self.parent,
                                "input": self.sent.text})
@@ -154,6 +157,10 @@ class _Steering:
                     or response.get("previous_response_id", self.parent) != self.parent or self.sent is not None):
                 raise StreamInterrupted("Unexpected WebSocket response identity")
             committed = list(self.accepted.values())
+            if self.inputs:
+                self.inputs.received()
+                for row in committed:
+                    self.inputs.steer("delivered", row)
             self.accepted.clear()
             self.parent = key
             self.open = True
@@ -169,7 +176,10 @@ class _Steering:
             if isinstance(key, str) and key:
                 if event["type"] == "response.steer.failed":
                     # A failure after acceptance belongs to that ID, never to the next outstanding send.
-                    if self.accepted.pop(key, None) is not None:
+                    if key in self.accepted:
+                        if self.inputs:
+                            self.inputs.steer("rejected", self.accepted[key])
+                        del self.accepted[key]
                         self.open = False
                 elif event["type"] == "response.steer.accepted" and key not in self.seen:
                     self.seen.add(key)
@@ -181,6 +191,8 @@ class _Steering:
                 seq = event.get("sequence_number")
                 if type(seq) is int and (self.parent, seq) not in self.rejections:
                     self.rejections.add((self.parent, seq))
+                    if self.sent and self.inputs:
+                        self.inputs.steer("rejected", self.sent)
                     self.sent = None
                     self.open = False
 
@@ -268,7 +280,7 @@ class Responses:
             agent._response_started = True
             request = {k: v for k, v in body.items() if k not in ("stream", "background")}
             request["type"] = "response.create"
-            steering = _Steering(ws)
+            steering = _Steering(ws, agent.inputs)
             items: list[tuple[int, dict[str, Any]]] = []
             final = None
             tools = False

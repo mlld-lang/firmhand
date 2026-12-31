@@ -16,19 +16,24 @@ exe @advanceInputs(rows, fact) = [
     ]
     => [...@rows, @fact]
   ]
-  let @ids = @rows.filter(@item.phase != "delivered").map(@item.input_id)
-  if !@ids.length || @ids != @fact.ids || !@fact.attempt || !["sending", "delivered"].includes(@fact.phase) [
-    bail "Invalid input attempt"
+  >> A live steer, an in-flight request and a deferred draft can coexist. Only advance the named IDs.
+  let @ids = @fact.ids
+  let @target = @rows.filter(@ids.includes(@item.input_id))
+  if !@ids.length || @target.length != @ids.length || @ids.unique() != @ids ||
+     @target.some(!["accepted", "sending"].includes(@item.phase)) [ bail "Invalid input group" ]
+  if @fact.phase == "withdrawn" [
+    if @target.some(@item.phase != "accepted") [ bail "Cannot withdraw a dispatched input" ]
+  ] else [
+    if !@fact.attempt || !["sending", "delivered", "rejected"].includes(@fact.phase) [ bail "Invalid attempt" ]
+    if @fact.phase != "sending" && @target.some(@item.phase != "sending" || @item.attempt != @fact.attempt) [
+      bail "Mismatched input receipt"
+    ]
   ]
-  let @pending = @rows.filter(@item.phase != "delivered")
-  if @fact.phase == "delivered" && @pending.some(@item.phase != "sending" || @item.attempt != @fact.attempt) [
-    bail "Mismatched input receipt"
-  ]
+  let @phase = @fact.phase == "rejected" ? "accepted" : @fact.phase
   => for @row in @rows => match [
-    @row.phase == "delivered" => @row
-    * => { ...@row, phase: @fact.phase, attempt: @fact.attempt }
+    !@ids.includes(@row.input_id) => @row
+    * => { ...@row, phase: @phase, attempt: @fact.attempt }
   ]
-
 ]
 
 exe @recordInput(control, state, change) = [
@@ -72,10 +77,11 @@ exe @restoreInputs(events, session, cache) = [
     let @prior = @input ?? { index: 0, rows: [] }
     if @prior.index == @current.length => done @prior.rows
     let @fact = @current[@prior.index]
-    if @fact.instance != @last.instance || @fact.account_tag != @last.account_tag [ bail "Mixed input owners" ]
+    if @fact.instance != @last.instance || @fact.account_tag != @last.account_tag ||
+       @fact.recipient != @last.recipient [ bail "Mixed input owners" ]
     continue { index: @prior.index + 1, rows: @advanceInputs(@prior.rows, @fact) }
   ]
-  => { account_tag: @last.account_tag, view: @inputView(@rows) }
+  => { account_tag: @last.account_tag, "recipient"?: @last.recipient, view: @inputView(@rows) }
 ]
 
 export { @acceptInput, @sendInputs, @inputView, @restoreInputs }

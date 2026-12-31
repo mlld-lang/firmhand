@@ -407,6 +407,11 @@ new IDs. Forks do not inherit the original owner's pending inputs.
 
 #### Live steering evidence
 
+The streaming controller writes the same `firmhand.input` facts to the session tape. It records the original
+submission before starting the worker, queued drafts before offering them to the socket, and a fresh attempt
+before every live write. An ordinary WebSocket request is witnessed by its `response.created`; a streamed HTTP
+request needs the correlated reply. Neither staging a local message nor recording a transcript is a witness.
+The WebSocket successor commits the steer independently of saving its parent's assistant turn.
 
 The [WebSocket API](https://developers.openai.com/api/reference/resources/responses/websocket-events#response.steer)
 assigns IDs at acceptance. Send one unacknowledged steer at a time per connection. After acceptance, another
@@ -425,6 +430,11 @@ For a tool call, send the saved outputs on the same socket with the parent respo
 queued input; do not include it again. A missing commitment ends the interaction without replaying the steer
 through HTTP fallback, the next turn or the draft editor. The browser identifies uncertain submissions separately.
 Ordinary retries after commitment still use conversation history, not a new steering submission.
+
+The authorized browser client can offer **Edit draft** on reopening the same session with the same destination.
+This only copies the text and ordered images into the editor. It never sends them. Withdrawn drafts are excluded;
+uncertain inputs produce a separate notice. The session-open view is not part of public history, the waiting
+queue, or the provider request. The private owner can read the same evidence on an authorized exact-ID handoff.
 
 ### Headless output
 

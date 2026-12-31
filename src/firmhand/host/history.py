@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 
 from firmhand.runtime import mlldlive, providers
 
@@ -71,6 +72,7 @@ class History:
                                       {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"]}, os.devnull)
         self.tape = None
         self.last_seq = 0
+        self._record_lock = threading.Lock()
         self.withheld = set()
         self.on_wait = None
 
@@ -121,6 +123,11 @@ class History:
         self.record(records)
 
     def record(self, records):
+        # Streaming input can arrive on the UI thread while the worker records a checkpoint.
+        with self._record_lock:
+            self._record(records)
+
+    def _record(self, records):
         reply = self.request("tape:record", tape=self.tape, records=records)
         events = reply.get("events") if isinstance(reply, dict) else None
         if not isinstance(events, list) or len(events) != len(records):

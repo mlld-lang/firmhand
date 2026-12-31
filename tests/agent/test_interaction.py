@@ -1,6 +1,8 @@
 """Bounded application commands on the same private project owners as the handoff tests."""
+import base64
 import json
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -405,3 +407,100 @@ def test_resume_is_idle_and_close_invalidates_commands(launch, agent_mlld):
         late = issue(switched, "submit", instance=closed["instance"], text="Late.")
         assert late["state"] == switched and late["receipt"]["reason"] == "wrong_owner"
     assert not server.requests
+
+
+# Exit without unwinding the generator, calling interrupted(), or checkpointing even the parent.
+STREAM_WRITER = r"""
+import json
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from firmhand.control import Controller
+from firmhand.host import workspace
+from firmhand.runtime import providers
+
+client = Controller(Path(sys.argv[2]), Path.cwd())
+workspace.Project = workspace.GovernedProject
+info = json.loads((client.dir / "session.json").read_text())
+with client.agent._session_lock(), client.agent.writer() as tape:
+    tape.open()
+    workspace.bind_project(tape, Path.cwd(), info, client.agent.meta)
+    client.agent.save_meta()
+phase = sys.argv[3]
+
+receipt = providers._Steering.receipt
+
+
+def stop_at_receipt(lane, event):
+    receipt(lane, event)
+    if phase == "accepted" and lane.accepted:
+        os._exit(73)
+
+
+def created(kind, event):
+    if kind != "response.created":
+        return
+    client.send("identical")
+    pictures = [(name, b"\x89PNG\r\n\x1a\n" + name.encode()) for name in ("one", "two")]
+    client.send("identical", pictures)
+    client.send("withdraw", mode="queue")
+    client.unqueue("withdraw", client.waiting[-1].id)
+
+
+providers._Steering.receipt = stop_at_receipt
+client.agent.stream_listener = created
+client.agent.claim_steers = lambda rows: os._exit(73)
+client.send("initial prompt")
+client.worker.join(20)
+raise AssertionError("missing transport boundary")
+"""
+
+
+@pytest.mark.parametrize("phase", ["accepted", "committed"])
+def test_dead_stream_owner_before_parent_checkpoint(commands, handoff, host_env, phase):
+    from fake_ws import FakeResponsesWS
+    from firmhand import session
+    from firmhand.control import Controller
+
+    server, sessions = handoff
+    script = [{"output": [fakes.say("parent")], "hold": True, "continue": [fakes.say("successor")]},
+              [fakes.say("fresh answer")]]
+    with closing(FakeResponsesWS(script)) as ws:
+        config = sessions.parent / "config.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), api_base=ws.url)))
+        module = driver.AGENT_DIR / "providers/openai.mld"
+        module.write_text(module.read_text().replace(server.url[7:], ws.url[7:]))
+
+        folder = session.create(Path.cwd(), interactive=True, web=True, overrides={"mid_turn_steering": True})
+        (folder / "mlld-config.json").write_text("{}")
+        writer = [sys.executable, "-I", "-c", STREAM_WRITER, Path(driver.__file__).parents[2], folder, phase]
+        result = subprocess.run(writer, env=host_env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 73, result.stderr
+        assert len(ws.creates) == 1 and not ws.http
+        assert ws.steers == [dict(type="response.steer", previous_response_id="resp1", input="identical")]
+        events = history_events(folder)
+        assert not any(e["type"] == "firmhand.context" for e in events)
+        facts = [e["payload"]["data"] for e in events if e["type"] == "firmhand.input"]
+        first, steer, draft, withdrawn = [e["input_id"] for e in facts if e["phase"] == "accepted"]
+        uncertain = [steer] if phase == "accepted" else []
+        fresh = Controller(folder, Path.cwd())
+        with closing(fresh.agent):
+            recovered = fresh.recovered_inputs()
+            assert recovered["uncertain"] == uncertain
+            row, = recovered["drafts"]
+            assert row["id"] == draft and row["text"] == "identical"
+            assert [base64.b64decode(part["data"])[8:] for part in row["images"]] == [b"one", b"two"]
+            assert not fresh.waiting and not fresh.agent.items
+            fresh.agent.cfg["api_base"] += "/different"
+            assert not fresh.recovered_inputs()
+        assert len(ws.creates) == 1 and not ws.http
+        _, (opened, _, _) = commands({}, session=folder, task="Fresh.")
+        view = opened["delivery"]
+        assert view["uncertain"] == uncertain and view["delivered"] == ([first] if uncertain else [first, steer])
+        assert [row["input_id"] for row in view["drafts"]] == [draft] and withdrawn not in str(view)
+        assert len(ws.http) == len(ws.creates) == len(ws.steers) == 1
+        assert "identical" not in str(ws.http) and "initial prompt" not in str(ws.http)
+        assert ws.http[0]["input"][-1] == hosts.message("Fresh.")
+        for key in (first, steer, draft, withdrawn):
+            assert key not in str(ws.creates + ws.steers + ws.http)

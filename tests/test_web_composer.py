@@ -418,3 +418,18 @@ def test_withdrawal_during_navigation_restores_the_original_conversation_draft(p
         assert not controller.deferred
     finally:
         page.eval("api=originalWithdrawalApi")
+
+
+def test_recovered_input_needs_an_explicit_edit_and_new_submission(page, tmp_path, monkeypatch):
+    from firmhand.control import Controller
+
+    session.set_trust(tmp_path, True)
+    sid = page.eval("api('/api/sessions', {}).then(made => made.id)")
+    draft = dict(id="known-unsent", text="Recovered draft", images=[])
+    monkeypatch.setattr(Controller, "recovered_inputs", lambda self: dict(drafts=[draft], uncertain=["unknown"]))
+    page.eval(f"openSession({json.dumps(sid)}).then(() => true)")
+    assert "may have been delivered" in page.eval("$('log').textContent")
+    assert page.eval("$('input').value === '' && !view.waiting.length")
+    page.eval("[...$('log').querySelectorAll('button')].find(b => b.textContent === 'Edit draft').click()")
+    assert page.eval("$('input').value") == draft["text"]
+    assert page.eval("!view.state.busy && !view.waiting.length")

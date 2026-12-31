@@ -1389,7 +1389,7 @@ class StreamHost(SessionHost):
         self.save_transcript()
         self.save_meta()
 
-    def stage_stream(self):
+    def stage_stream(self, staged=None):
         self._check_cancel()
         self.load_transcript_if_edited()
         # Older histories and offline edits may still refer to local files. Freeze them before the first send.
@@ -1399,6 +1399,8 @@ class StreamHost(SessionHost):
             self.save_transcript()
         self.flush_notes()
         for text, images, queue_id in self.take_queued():
+            if queue_id and staged is not None:
+                staged.append(queue_id)
             self.append_prompt(text, images)
             self.journal("user", text=text, queued=True, images=len(images))
             self.observe("delivered", text=text, images=images, queue_id=queue_id)

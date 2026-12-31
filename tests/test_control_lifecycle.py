@@ -209,3 +209,48 @@ def test_refuse_a_plan_that_could_resubmit_after_failure(monkeypatch):
     monkeypatch.setattr(stream.History, "pure", lambda *args, **kwargs: rules)
     with pytest.raises(stream.HistoryError, match="lifecycle"):
         stream.stream_lifecycle.__wrapped__("web")
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_web_stop_returns_only_known_unsent_before_or_during_dispatch(tmp_path, monkeypatch, sent):
+    from contextlib import closing
+    from fakes import FakeResponses
+    from firmhand import session
+
+    def cancel(*args):
+        owner.interrupt()
+        if not sent:
+            owner.agent._check_cancel()
+        return [say("lost reply")]
+
+    with closing(FakeResponses(([cancel] if sent else []) + [[say("fresh answer")]])) as srv:
+        cfg = dict(auth="none", model="local", api_base=srv.url, provider="openai-responses")
+        folder = session.create(tmp_path, interactive=True, web=True, overrides=cfg)
+        owner = control.Controller(folder, tmp_path)
+        with closing(owner.agent):
+            if not sent:
+                monkeypatch.setattr(owner.agent, "_send_once", cancel)
+            png = b"\x89PNG\r\n\x1a\nprivate"
+            assert owner.send("original", [("screen.png", png)]) == "started"
+            owner.worker.join(15)
+            assert not owner.busy and len(srv.requests) == int(sent)
+            stopped, = [event for event in owner.buffer if event["type"] == "turn_end"]
+            assert stopped["not_sent"] == stopped["give_back"] == ([] if sent else ["original"])
+            assert any(event["type"] == "input_uncertain" for event in owner.buffer) == sent
+            prior = owner.recovered_inputs()
+            assert bool(prior["uncertain"]) == sent and not owner.state()["queued_messages"]
+            if not sent:
+                row, = prior["drafts"]
+                assert [row["id"]] == stopped["draft_ids"]
+                assert base64.b64decode(row["images"][0]["data"]) == png
+        other = control.Controller(folder, tmp_path, client="acp")
+        with closing(other.agent):
+            assert other.recovered_inputs() is None
+        fresh = control.Controller(folder, tmp_path)
+        with closing(fresh.agent):
+            assert fresh.recovered_inputs() == prior and not fresh.agent.items
+            assert fresh.send("new submission") == "started"
+            fresh.worker.join(15)
+            assert not fresh.busy and len(srv.requests) == int(sent) + 1
+            latest = str(srv.requests[-1]["input"])
+            assert "new submission" in latest and "original" not in latest and "input_image" not in latest

@@ -18,8 +18,8 @@ from .connection import Stop, endpoint, provider_project
 from .exchange import DISPLAY, HOSTED, Exchange, HostedBatch, display_event, retry_event
 from .history import History, HistoryError, interpreter, redact_results
 from .sessions import conversation, has_history, native_context, status_facts
-from .stream_history import Recorder, restore
-from .transfer import Destination
+from .stream_history import Recorder, StreamInputs, restore
+from .transfer import Destination, history_tag, identity
 from .workspace import WorkspaceTools
 
 
@@ -134,12 +134,14 @@ class StreamingClient(agent.StreamHost):
         info = agent.read_json(self.h / "session.json", {})
         self.history_key = info.get("history_session", self.h.name) if info.get("id") == self.h.name else None
         self.last_account = self.recovery = None
+        self.inputs = self.input_recovery = None
         self.committed_sha = None
         self.recorded_length = None
 
     @contextlib.contextmanager
     def _session_lock(self):
-        with super()._session_lock():
+        lock = super()._session_lock()
+        with self.inputs.hold(lock) if self.inputs else lock:
             before = self.transcript_sha
             self.submission_account = None
             try:
@@ -152,7 +154,7 @@ class StreamingClient(agent.StreamHost):
 
     def save_revision(self, previous):
         # A rewind, shared shell result, cancelled draft or failed edit can change the working copy
-        # without a provider completion. The writer is closed here but the session lock is still held.
+        # without a provider completion. The session lock is still held.
         if not self.history_key or not self.transcript_sha:
             return
         if not self.meta["turn"] or self.meta.get("transcript_sha") != self.transcript_sha:
@@ -161,8 +163,32 @@ class StreamingClient(agent.StreamHost):
         account = self.submission_account or self.last_account
         if account == self.last_account and self.transcript_sha in (previous, self.committed_sha):
             return
-        with pinned_project(AGENT_DIR), conversation(interpreter(), self.h) as history:
+        with pinned_project(AGENT_DIR), self.writer() as history:
             Recorder(self, history, account).revise()
+
+    def writer(self):
+        if self.inputs and self.inputs.history:
+            return contextlib.nullcontext(self.inputs.history)
+        return conversation(interpreter(), self.h)
+
+    def recover_inputs(self):
+        saved = self.input_recovery
+        if saved and saved.get("recipient") == "web" and saved["account_tag"] == history_tag(self, *identity(self)):
+            return saved["view"]
+
+    def begin_inputs(self, draft, recipient):
+        if not self.history_key:
+            return
+        inputs = StreamInputs(self, self.destination.history, recipient)
+        inputs.accept(draft)
+        inputs.staged.append(draft.id)
+        self.inputs = inputs
+        self.input_recovery = None
+
+    def sending(self, body, key, cache_points=None):
+        super().sending(body, key, cache_points)
+        if self.inputs:
+            self.inputs.sending()
 
     def redact(self, items):
         return redact_results(items, self.withheld)
@@ -652,12 +678,19 @@ class StreamingClient(agent.StreamHost):
         with pinned_project(AGENT_DIR), contextlib.closing(History(interpreter(), project())) as planner:
             planner.withheld = self.withheld
             try:
+                if self.inputs:
+                    # On a hard stop this is our own uncommitted prompt, not an offline edit to replay.
+                    self.save_meta()
                 turn = StreamTurn(self, planner)
                 if self.history_key:
-                    with conversation(interpreter(), self.h) as tape:
+                    with self.writer() as tape:
                         turn.recorder = Recorder(self, tape, self.destination.history)
                         return turn.run()
                 return turn.run()
+            except BaseException:
+                if self.inputs and self.inputs.staged:
+                    self.discard_prompts(planner)
+                raise
             finally:
                 self.prompt_tail.clear()
 
@@ -956,6 +989,8 @@ class StreamTurn(WorkspaceTools):
                 return {"failed": True}
             return self.failed_attempt(exc)
         self.credentials = None
+        if host.inputs:
+            host.inputs.received()
         self.phase = "received"
         prefix = dict(recorded=host.recorded_length, rows=len(host.items), slots=len(host.prompt_tail),
                       prompts=sum(host.prompt_tail))
@@ -1144,7 +1179,7 @@ class StreamTurn(WorkspaceTools):
             raise HistoryError("Unexpected provider request")
         if name == "request" and self.phase == "stream" and packet == {"op": "stream"}:
             if self.chain is None:
-                host.stage_stream()
+                host.stage_stream(host.inputs.staged if host.inputs else None)
             # Recovery can save metadata before the provider accepts the request. Only traces need the next ID.
             host.pending_turn = host.meta["turn"] + 1
             host.start_stream(self.progress if self.chain is None else None)
