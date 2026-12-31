@@ -313,6 +313,12 @@ class StreamingClient(agent.StreamHost):
         self.submission_account = self.destination.history
         if self.history_key:
             self.repair_tool_pairs()
+            # Without delivery receipts, a failed first request would leave only an owner record.
+            # Checkpoint the authorized context before appending the unanswered prompt.
+            if self.active_history and not self.meta["turn"] and not self.last_account:
+                Recorder(self, self.active_history, self.submission_account).revise()
+                # The first completed turn must still establish the full provider view.
+                self.recorded_length = None
 
     def credentials(self, force_refresh=False):
         if self.cfg.get("auth") == "google":

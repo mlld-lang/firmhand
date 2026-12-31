@@ -154,6 +154,26 @@ def test_interrupted_batch_resume(shared_session, monkeypatch):
     assert "Outcome unknown" in results[1] and "Not started" in results[2]
 
 
+def test_failed_first_request_reopens_without_resending_prompt(shared_session, monkeypatch):
+    server, folder = shared_session
+    server.script.extend([[], [fakes.say("recovered")]])
+    with contextlib.closing(stream.StreamingClient(folder)) as web:
+        web.start()
+        with monkeypatch.context() as patch:
+            def reject(handler, events):
+                fakes.send_json(handler, 400, {"error": {"message": "invalid request"}})
+
+            patch.setattr(fakes, "send_sse", reject)
+            assert web.submit("never repeat")[0] == "error"
+        account = web.destination.history
+    with contextlib.closing(stream.StreamingClient(folder)) as reopened:
+        reopened.start()
+        assert account and reopened.last_account == account
+        assert not reopened.items and len(server.requests) == 1
+        assert reopened.submit("try again") == ("replied", "recovered")
+    assert len(server.requests) == 2 and "never repeat" not in str(server.requests[-1]["input"])
+
+
 def test_pending_edit_after_failed_web_turn(shared_session, monkeypatch):
     server, folder = shared_session
     server.script.extend([[fakes.say("accepted")], [], [], [fakes.say("recovered")]])
