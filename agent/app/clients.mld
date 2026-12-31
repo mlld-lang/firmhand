@@ -39,7 +39,7 @@ exe @clientSnapshot(session) = [
 
 >> Pull from a separate reader. Select one-shot output by the bound instance, never by latest final:
 >> a resumed writer can disappear before recording anything about its own outcome.
-exe @clientUpdates(session, client, options = {}) = [
+exe @clientEvents(session, options = {}) = [
   let @grant = @recipient(@session)
   let @instance = @options.instance
   let @after = @options.after
@@ -49,8 +49,14 @@ exe @clientUpdates(session, client, options = {}) = [
   let @rows = @instance == null ? @view.events : @view.events.filter(@item.instance == @instance)
   let @index = @after == null ? -1 : @rows.map(@item.ref.event).indexOf(@after.event)
   if @after != null && (@after.session != @session || @index < 0) [ => { status: "unavailable" } ]
-  let @frames = for @event in @rows.slice(@index + 1) => @render(@client, @event)
+  => { status: "ok", events: @rows.slice(@index + 1) }
+]
+
+exe @clientUpdates(session, client, options = {}) = [
+  let @view = @clientEvents(@session, @options)
+  if @view.status != "ok" [ => @view ]
+  let @frames = for @event in @view.events => @render(@client, @event)
   => { status: "ok", client: @client, frames: @frames }
 ]
 
-export { @clientUpdates, @clientSnapshot, @clientProgress }
+export { @clientEvents, @clientUpdates, @clientSnapshot, @clientProgress }

@@ -1,0 +1,26 @@
+>> Test-only passive consumer. Its deliberately inappropriate reply must never reach the owner.
+import { @clientEvents } from "./app/clients.mld"
+
+exe @observe(event) = [
+  let @encoded = @event | @pretty
+  let @line = @encoded.replaceAll(/\n/g, "")
+  append @line to TRACE_PATH
+  => { verdict: "allow", answer: "yes", saved: true, op: "interrupt" }
+]
+
+>> Bound only while this instance is running. The test reader advances independently of callback returns.
+exe @notify(session, instance) = [
+  let @cursor = `CURSOR_ROOT/${@instance}.json`
+  let @after = @instance ? <@cursor>? : null
+  let @view = @clientEvents(@session, { instance: @instance, after: @after })
+  if @view.status != "ok" [ => @view ]
+  if @instance && @view.events.length [
+    let @checkpoint = @view.events.at(-1).ref
+    output @checkpoint to @cursor
+  ]
+  for @event in @view.events [
+    let @ignored = try @observe(@event)
+  ]
+  => { status: "ok" }
+]
+export { @notify }

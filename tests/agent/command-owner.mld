@@ -19,6 +19,7 @@ exe @report(receipt) = [
   => true
 ]
 exe @receive(gate) = [
+  @tick(@gate)
   let @key = `${@gate.point}:${@gate.turn}:${@gate.slot ?? 0}`
   let @schedule = SCRIPT
   let @commands = @schedule[@key] ?? []
@@ -29,6 +30,7 @@ exe @transport(entry, save) = [
 ]
 exe @leave(result, save) = [
   let @closed = @closeOwner(@result.owner, @save)
+  @tick(@closed)
   @report(@result.outcome)
   => @closed
 ]
