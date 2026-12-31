@@ -1,3 +1,4 @@
+import { @sessionBinding } from "./project-session.mld"
 import { @workspaceOptions } from "./workspace-run.mld"
 import { @discovery } from "./discovery.mld"
 import { @sessionFiles, @sessionData, @sessionModule } from "./session-plan.mld"
@@ -28,7 +29,10 @@ if @input.cli.read == true [
   => { method: "process", id: 1, params: @readParams }
 ]
 const @data = @sessionData(@launch, @files, @input.env)
-if @data.restored.project [ bail "This session requires a governed project owner" ]
+if @data.restored [
+  @sessionBinding(@launch.id, @files.key, null, @launch.workspace, @files.info, @files.meta, @data.restored)
+]
+
 >> direct.sh refuses projects, so here the authorized root is the invocation directory itself.
 const @binding = @workspaceOptions(@launch.workspace, @launch.workspace)
 const @modules = { "@firmhand/session": @sessionModule }

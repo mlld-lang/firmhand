@@ -28,7 +28,7 @@ from .exchange import HOSTED, INCOMPATIBLE, LAUNCHER, Exchange, HostedBatch, dis
 from .history import History, HistoryError
 from .sessions import SESSION_ID, conversation, has_history, native_context, pending_prefix, resume, status_facts
 from .transfer import base_tag
-from .workspace import WorkspaceTools, bind_project, project_checkpoint
+from .workspace import WorkspaceTools, bind_session, witness_checkpoint
 
 
 class EndChat(Exception):
@@ -177,7 +177,7 @@ class Driver(WorkspaceTools):
                 if self.link:
                     reason = "The provider, endpoint, gateway account or credential differs from the previous turn"
                 raise Stop(f"{reason}. Use --allow-account-change to send this context to the active account.")
-            self.project_evidence = bind_project(self.history, self.cwd, info, meta, restored=restored)
+            self.project_evidence = bind_session(self.history, self.cwd, info, meta, restored=restored)
             self.bound_tag = plan["account"]
             self.input_recovery = restored.get("delivery")
             edit = self.history.validate_edit("resume", plan["edit"])
@@ -457,9 +457,7 @@ class Driver(WorkspaceTools):
         self.host.save_transcript()
         self.host.save_meta()
         if self.project_evidence and batch["calls"]:
-            record = project_checkpoint(self.history, self.project_evidence)
-            plan["records"].insert(-1, record)
-            self.project_evidence = record["data"]
+            self.project_evidence = witness_checkpoint(self.history, self.project_evidence, plan["records"])
         self.history.commit(plan, self.host.items)
         self.show_context(self.host.items, self.host.meta)
         if plan["route"] == "stop":
@@ -775,7 +773,7 @@ class Driver(WorkspaceTools):
                 if self.followup is None:
                     if not self.restart:
                         info = agent.read_json(self.host.h / "session.json", {})
-                        self.project_evidence = bind_project(self.history, self.cwd, info, self.host.meta)
+                        self.project_evidence = bind_session(self.history, self.cwd, info, self.host.meta)
                     prefix, first = self.initial
                     self.submit([first], initial=True, prefix=prefix)
                     self.initial = None
@@ -878,7 +876,7 @@ def fork_session(binary, source, turn):
             info = agent.read_json(source / "session.json", {})
             meta = agent.read_json(parent.state_dir / "meta.json", {})
             data = tape.replay(turn, branch=name, title=info.get("title"))
-            bind_project(tape, Path.cwd(), info, meta, restored=data)
+            bind_session(tape, Path.cwd(), info, meta, restored=data)
             return save_branch(binary, source, temporary, data)
         finally:
             shutil.rmtree(temporary, ignore_errors=True)
@@ -888,16 +886,16 @@ def save_branch(binary, source, temporary, data):
     target = session.create(Path.cwd(), interactive=False, overrides={"provider": providers.RESPONSES},
                             fit_reasoning=False)
     try:
-        (target / "mlld-config.json").write_text("{}", encoding="utf-8")
         info = agent.read_json(target / "session.json", {})
         branch = data["branch"]
         info.update(branch["info"])
         agent.write_json(target / "session.json", info)
         for filename in ("config.json", "prompt.md"):
             shutil.copyfile(source / filename, target / filename)
-        tapes = target / ".llm" / "tapes"
-        tapes.mkdir(parents=True)
-        temporary.rename(tapes / "history")
+        if not branch.get("seed"):
+            tapes = target / ".llm" / "tapes"
+            tapes.mkdir(parents=True)
+            temporary.rename(tapes / "history")
         copy_images(source, target, branch["images"])
         with contextlib.closing(agent.SessionHost(target)) as child:
             # Workspace policy history is never rewound, even when conversation context is.
@@ -908,10 +906,10 @@ def save_branch(binary, source, temporary, data):
             session.fork_mlld(child.meta, source, target)
             child.meta.update(branch["meta"])
             with child._session_lock():
-                if data.get("project"):
-                    with conversation(binary, target) as tape:
-                        tape.open()
-                        bind_project(tape, Path.cwd(), info, child.meta)
+                with conversation(binary, target) as tape:
+                    bind_session(tape, Path.cwd(), info, child.meta)
+                    if branch.get("seed"):
+                        tape.record([branch["seed"]])
                 child.items = data["items"]
                 child.save_transcript()
                 child.save_meta()
@@ -1349,8 +1347,6 @@ def run_session(args, link, binary, screen, read):
                     project_ready(cwd, False, link.store)
                 directory = session.create(cwd, interactive=False, overrides=link.overrides(binary),
                                            fit_reasoning=False)
-                # Like direct.sh, anchor history here even if an ancestor of FIRMHAND_HOME is a project.
-                (directory / "mlld-config.json").write_text("{}", encoding="utf-8")
                 context = native_context(binary, cwd, project=session.trust(cwd) is True)
                 initial = context, Message(message.text + "\n", message.images, context_before=message.context_before)
                 message = None

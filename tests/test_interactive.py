@@ -221,12 +221,12 @@ def test_sessions_are_listed_per_directory_most_recent_first(tmp_path):
     try:
         session.save_setting("api_base", srv.url)
         first = session.create(tmp_path, interactive=True)
-        a = StreamingClient(first)
+        a = StreamingClient(first, cwd=tmp_path)
         a.start()
         a.submit(session.context_block(tmp_path) + "first task")
         time.sleep(0.05)
         second = session.create(tmp_path, interactive=True)
-        b = StreamingClient(second)
+        b = StreamingClient(second, cwd=tmp_path)
         b.start()
         b.submit("second task")
         session.create(tmp_path, interactive=True)             # never used: not listed

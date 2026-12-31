@@ -37,7 +37,7 @@ def test_a_turn_another_process_runs_is_followed_and_a_message_sent_meanwhile_is
         client.events(sid, seen)
         client.request(at + "/message", {"text": "hello"})
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the first turn")
-        other = Agent(session.sessions_dir() / sid)          # the terminal, on the same session
+        other = Agent(session.sessions_dir() / sid, cwd=client.hub.cwd)          # the terminal, on the same session
         other.log_to_stderr = False
         other.start()
         threading.Thread(target=other.submit, args=("asked in the terminal",), daemon=True).start()
@@ -112,7 +112,7 @@ def test_a_reply_stopped_midway_is_kept_for_the_model_and_the_history(tmp_path, 
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the stop")
         assert next(e for e in seen if e["type"] == "turn_end")["kept"] is True
         assert not any(e["type"] == "input_uncertain" for e in seen)
-        resumed = Agent(client.hub.controller(sid).dir)
+        resumed = Agent(client.hub.controller(sid).dir, cwd=client.hub.cwd)
         try:
             resumed.start()
             assert "Half of a reply" in str(resumed.items)

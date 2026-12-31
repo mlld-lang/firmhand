@@ -27,7 +27,7 @@ def keys(monkeypatch):
 
 def turn(tmp_path, **overrides):
     d = session.create(tmp_path, interactive=True, overrides=overrides)
-    agent = Agent(d)
+    agent = Agent(d, cwd=tmp_path)
     agent.start()
     return d, agent.submit("hi")
 
@@ -86,7 +86,7 @@ def test_a_session_saved_by_an_older_version_without_a_key_name_does_not_fall_ba
         cfg = json.loads((d / "config.json").read_text())
         del cfg["api_key_env"]                               # the runtime's default used to stand in for it
         (d / "config.json").write_text(json.dumps(cfg))
-        agent = Agent(d)
+        agent = Agent(d, cwd=tmp_path)
         agent.start()
         agent.submit("hi")
     finally:
@@ -155,7 +155,7 @@ def test_a_saved_connection_to_another_address_does_not_borrow_the_openai_key(tm
     ({}, "Using OPENAI_API_KEY in the environment"),
 ])
 def test_the_banner_does_not_name_a_key_that_is_not_sent(tmp_path, keys, overrides, shown):
-    agent = Agent(session.create(tmp_path, interactive=True, overrides=overrides))
+    agent = Agent(session.create(tmp_path, interactive=True, overrides=overrides), cwd=tmp_path)
     agent.start()
     assert ui.plan_text(agent) == shown
 

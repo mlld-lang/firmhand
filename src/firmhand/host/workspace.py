@@ -1,9 +1,7 @@
 """A workspace policy session shared between host checks and model-authored scripts."""
-import base64
 import contextlib
 import json
 import os
-import re
 import uuid
 from functools import partial
 from pathlib import Path
@@ -66,45 +64,15 @@ class Project(mlldlive.HostSession):
             raise RuntimeError("Missing or invalid project policy tape")
         return result["files"]
 
-    def migrate(self, path, session):
-        # Earlier versions kept classification-only host records as deltas under the session lock.
-        # Never copy a private conversation tape, payloads or unverifiable bytes into a checkout.
-        store = mlldlive.TapeStore(path, True).load()
-        if store["payloads"]:
-            raise RuntimeError("Unexpected policy payloads")
-        for row in self.verify(session, store=store):
-            run = row["runId"]
-            target = Path(row["path"])
-            if not re.fullmatch(r"[a-zA-Z0-9_-]+", run) or target.name != run + ".tape.jsonl":
-                raise RuntimeError("Invalid policy run")
-            if any(folder.is_symlink() for folder in list(target.parents)[:3]):
-                raise RuntimeError("Symlinked policy tape directory")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            data = base64.b64decode(store["files"][run], validate=True)
-            try:
-                with target.open("xb") as f:
-                    f.write(data)
-            except FileExistsError:
-                if target.is_symlink() or target.read_bytes() != data:
-                    raise RuntimeError("Conflicting policy run") from None
-
     @classmethod
     def for_tool(cls, worker, live):
-        meta = worker.meta
-        current, parent = meta.get("mlld_session"), meta.get("mlld_parent_session")
-        enabled = worker.cfg.get("mlld_host_session")
-        if enabled is None:
-            cwd = Path(live.cwd).resolve()
-            enabled = bool(current or parent or any((p / "mlld-config.json").is_file() for p in (cwd, *cwd.parents)))
-        if not isinstance(enabled, bool):
-            raise ValueError("Invalid project policy setting")
-        if not enabled:
+        current = worker.meta.get("mlld_session")
+        if not current:
+            if policy_root(Path(live.cwd).resolve()) or worker.meta.get("mlld_parent_session"):
+                raise RuntimeError("Missing verified project ownership")
             return None
-        project = cls(live, current or uuid.uuid4().hex)
-        if meta.get("mlld_store"):
-            project.migrate(worker.state_dir / "mlld.jsonl", current or parent)
-        if current or parent:
-            project.verify(current or parent)
+        project = cls(live, current)
+        project.verify(current)
         return project
 
     @classmethod
@@ -219,33 +187,32 @@ class GovernedProject(Project):
         return result
 
 
-def bind_project(history, cwd, info, meta, *, restored=None):
-    """Only the private governed runner can open this kind of conversation. Called under the writer lock."""
-    if Project is not GovernedProject:
-        if restored and restored.get("project"):
-            raise Stop("This session requires a governed project owner.")
-        return
+def bind_session(history, cwd, info, meta, *, restored=None):
+    """Check owner-supplied paths against verified history before policy I/O or conversation append."""
     invocation = Path(cwd).resolve(strict=True)
     root = policy_root(invocation)
-    if not root:
-        if (restored and restored.get("project")) or meta.get("mlld_session") or meta.get("mlld_parent_session"):
-            raise Stop("Missing authorized project root.")
-        return
-    if restored is None:
+    if restored is None and root:
         meta.update(mlld_session=uuid.uuid4().hex, mlld_store=False)
-    binding = history.pure("project-session.mld", "projectBinding", id=history.directory.name, history=history.session,
-                           workspace=str(root), invocation=str(invocation), info=info, meta=meta,
-                           resume=restored.get("project", {"missing": True}) if restored is not None else None)
-
+    prior = None if restored is None else {k: restored.get(k) for k in ("project", "owner")}
+    binding = history.pure("project-session.mld", "sessionBinding", id=history.directory.name, history=history.session,
+                           workspace=str(root) if root else None, invocation=str(invocation), info=info, meta=meta,
+                           resume=prior)
     if restored is not None:
-        return project_checkpoint(history, restored["project"])["data"]
+        if root:
+            return project_checkpoint(history, restored["project"])["data"]
+        return None
 
-    key = dict(name="firmhand", host="firmhand", session=binding["session"], basePath=str(root))
-    opened = history.request("tape:open", **key, forkedFrom=binding["parent"], lockWaitMs=0)
-    history.request("tape:close", tape=opened["tape"])
+    opened = None
+    if root:
+        key = dict(name="firmhand", host="firmhand", session=binding["session"], basePath=str(root))
+        opened = history.request("tape:open", **key, forkedFrom=binding["parent"], lockWaitMs=0)
+        history.request("tape:close", tape=opened["tape"])
     record = history.pure("project-session.mld", "projectRecord", binding=binding, opened=opened)
+    if not history.tape:
+        history.open()
     history.record([record])
-    return record["data"]
+    meta["native_owner"] = True
+    return record["data"] if root else None
 
 
 def project_checkpoint(history, recorded):
@@ -253,6 +220,12 @@ def project_checkpoint(history, recorded):
     checked = history.request("tape:verify", name="firmhand", host="firmhand", session=binding["session"],
                               basePath=binding["workspace"])
     return history.pure("project-session.mld", "verifyProject", recorded=recorded, checked=checked)
+
+
+def witness_checkpoint(history, recorded, records):
+    record = project_checkpoint(history, recorded)
+    records[:] = history.pure("project-session.mld", "witnessed", records=records, evidence=record)
+    return record["data"]
 
 
 class WorkspaceTools:

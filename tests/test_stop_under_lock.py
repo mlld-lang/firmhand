@@ -33,7 +33,8 @@ def said_by_the_person(d):
 def free(d):
     """Whether another process could start a turn of this session now."""
     try:
-        with Agent(d)._session_lock():
+        from firmhand.runtime.agent import SessionHost
+        with SessionHost(d)._session_lock():
             return True
     except SessionBusy:
         return False
@@ -54,7 +55,7 @@ def test_submit_tidies_a_stopped_turn_before_it_lets_the_lock_go(tmp_path):
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        agent = Agent(d)
+        agent = Agent(d, cwd=tmp_path)
         agent.start()
         agent.observer = stop_at_the_first_command
         tidy, was_free = agent.interrupted, []
@@ -80,7 +81,7 @@ def test_a_turn_stopped_in_the_browser_cannot_replace_one_started_in_another_win
         hub = server.Hub(tmp_path)
         c = hub.controller(session.create(tmp_path, interactive=True).name)
         c.listeners.append(seen.append)
-        other = Agent(c.dir)
+        other = Agent(c.dir, cwd=tmp_path)
         other.start()
         tidy = c.agent.interrupted
 
@@ -110,7 +111,7 @@ def test_output_shared_between_turns_goes_after_what_another_window_did(tmp_path
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        here, there = Agent(d), Agent(d)
+        here, there = Agent(d, cwd=tmp_path), Agent(d, cwd=tmp_path)
         here.start(), there.start()
         assert there.submit("hello from the other window") == ("replied", "hi")
         here.add_user_context("I ran this command myself:\n$ true")
@@ -177,7 +178,7 @@ def test_only_one_of_two_windows_gets_to_run_a_turn_at_a_time(tmp_path):
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        here, there = Agent(d), Agent(d)
+        here, there = Agent(d, cwd=tmp_path), Agent(d, cwd=tmp_path)
         here.start(), there.start()
         began = threading.Event()
         here.observer = lambda kind, data: began.set() if kind == "tool_start" else None
@@ -198,7 +199,7 @@ def test_a_turn_stopped_before_it_began_keeps_what_another_window_did(tmp_path):
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        here, there = Agent(d), Agent(d)
+        here, there = Agent(d, cwd=tmp_path), Agent(d, cwd=tmp_path)
         here.start(), there.start()
         assert there.submit("hello from the other window") == ("replied", "hi")
         here.cancel()                                   # Esc, in the moment before the turn takes the lock

@@ -386,8 +386,11 @@ All hosted clients use `Project.execute` in `host/workspace.py`. In an mlld proj
 and the workspace script share a file-backed policy session, even when resuming through a different client.
 The host closes its handle before a model-authored launch and reopens it to record the result labels.
 mlld writes native run records under the project’s `.llm/tapes/firmhand/`; these may contain commands and
-outputs. Keep them private and preserve them for resumes and forks. Previous classification-only policy
-records migrate on first use. A missing or invalid policy tape or a failed result recording stops the batch;
+outputs. Keep them private and preserve them for resumes and forks. A project resume requires a verified
+conversation binding and its policy runs. Older classification-only records, private deltas and unbound
+project histories cannot establish that lineage. Firmhand refuses them without importing records or starting
+a fresh policy session. Restore the original matching stores from backup or start a separate conversation.
+A missing or invalid policy tape or a failed result recording stops the batch;
 an unsupported launcher is never retried as human-authored. Outside projects the host normally skips the project gate.
 
 `transcript.json` is editable working context, not a deletion mechanism. A separate, credential-free mlld process
@@ -437,7 +440,9 @@ uv run firmhand --resume NEW_SESSION -p "Try another approach."
 ```
 
 Omit `--turn` to fork the latest checkpoint. `history.mld` uses native tape `.fork()` to copy the prefix,
-including earlier turns and edits. The new session starts with the usage through that turn, a fresh cache ID,
+including earlier turns and edits. If that prefix contains private input receipts, the branch starts instead
+with the selected context and its referenced images. Earlier turns remain available in the original session;
+unsent drafts are not copied. The new session starts with the usage through that turn, a fresh cache ID,
 and a separate transcript. It keeps the original working directory, image snapshots and workspace policy ancestry.
 The policy history, unlike the conversation, is **not** rolled back. The original session remains usable.
 

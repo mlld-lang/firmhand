@@ -457,7 +457,15 @@ def test_standalone_resume_guards(standalone, tmp_path):
     with run.agent.SessionHost(folder)._session_lock():
         invoke(resume=sid, reject="Session is busy")
     invoke(resume=sid, api_base=server.url + "/other", reject="--allow-account-change")
+    meta = folder / ".state/meta.json"
+    original = meta.read_bytes()
+    meta.write_text(json.dumps({**json.loads(original), "session_id": "1" * 32}))
+    before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    invoke(resume=sid, reject="Conversation owner mismatch", transfer=True)
+    assert before == {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    meta.write_bytes(original)
     path = folder / "transcript.json"
+
     path.unlink()
     path.symlink_to(folder / "config.json")
     invoke(resume=sid, reject="linked transcript")

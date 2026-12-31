@@ -73,7 +73,7 @@ def test_the_trace_command_lists_rebuilds_and_verifies(tmp_path, monkeypatch, ca
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        a = Agent(d)
+        a = Agent(d, cwd=tmp_path)
         a.start()
         a.submit("say hi")
     finally:

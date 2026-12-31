@@ -415,22 +415,14 @@ def test_resume_is_idle_and_close_invalidates_commands(launch, agent_mlld):
 
 # Exit without unwinding the generator, calling interrupted(), or checkpointing even the parent.
 STREAM_WRITER = r"""
-import json
 import os
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from firmhand.control import Controller
-from firmhand.host import workspace
 from firmhand.runtime import providers
 
 client = Controller(Path(sys.argv[2]), Path.cwd())
-workspace.Project = workspace.GovernedProject
-info = json.loads((client.dir / "session.json").read_text())
-with client.agent._session_lock(), client.agent.writer() as tape:
-    tape.open()
-    workspace.bind_project(tape, Path.cwd(), info, client.agent.meta)
-    client.agent.save_meta()
 phase = sys.argv[3]
 
 receipt = providers._Steering.receipt
@@ -477,7 +469,7 @@ def test_dead_stream_owner_before_parent_checkpoint(commands, handoff, host_env,
         module.write_text(module.read_text().replace(server.url[7:], ws.url[7:]))
 
         folder = session.create(Path.cwd(), interactive=True, web=True, overrides={"mid_turn_steering": True})
-        (folder / "mlld-config.json").write_text("{}")
+        assert (folder / "mlld-config.json").is_file()
         writer = [sys.executable, "-I", "-c", STREAM_WRITER, Path(driver.__file__).parents[2], folder, phase]
         result = subprocess.run(writer, env=host_env, capture_output=True, text=True, timeout=30)
         assert result.returncode == 73, result.stderr

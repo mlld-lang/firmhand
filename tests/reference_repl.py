@@ -105,7 +105,7 @@ class Interactive(PasteBuffer):
 
     def open(self, session_dir: Path) -> None:
         self.dir = session_dir
-        self.agent = StreamingClient(session_dir)
+        self.agent = StreamingClient(session_dir, cwd=self.cwd)
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
@@ -1602,7 +1602,7 @@ class Interactive(PasteBuffer):
             self.say("Nothing to fork yet: send a message first.", "dim")
             return
         before = self.dir.name
-        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
+        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages(), cwd=self.cwd)
         self.open(d)
         self.forget_inputs()
         self.start_over()
@@ -1647,7 +1647,6 @@ class Interactive(PasteBuffer):
                             self.say(f"Not deleted: {exc}", "err")
                 continue
             chosen = found[pick]
-            self.open(chosen["path"])
             self.forget_inputs()
             where = Path(str(chosen.get("cwd") or self.cwd))
             moved = where != self.cwd and where.is_dir()
@@ -1658,6 +1657,7 @@ class Interactive(PasteBuffer):
                     history = self.prompt.buffer.history
                     if isinstance(history, inputs.ProjectHistory):
                         history.cwd = str(where)
+            self.open(chosen["path"])
             self.start_over()
             if moved:
                 self.say(f"This session works in {short_path(where)}: commands and @ files are from there now.",

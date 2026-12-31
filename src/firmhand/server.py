@@ -311,7 +311,21 @@ class Hub:
                 d = session.sessions_dir() / sid
                 if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
-                self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
+                info = session.info(d)
+                cwd = Path(info.get("cwd") or self.cwd).resolve()
+                # A saved path nominates a folder. Check it against the server launch, the owner's
+                # folder decisions or the private workspace allocation before granting policy I/O.
+                if session.project_path(info) is None:
+                    allowed = cwd.parent == (auth.home() / "workspaces").resolve()
+                else:
+                    project = Path(session.project_path(info)).resolve()
+                    allowed = cwd == self.cwd.resolve() or session.trust(cwd) is not None
+                    if not allowed and info.get("worktree") and session.trust(project) is not None:
+                        allowed = workbench.in_related_worktree(project, cwd)
+                if not allowed:
+                    raise ApiError(409, "Open the session folder in Firmhand first.")
+                self.controllers[sid] = Controller(d, cwd)
+
             return self.controllers[sid]
 
     def listed_sessions(self) -> list[dict[str, Any]]:
@@ -762,7 +776,8 @@ class Hub:
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
-            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))
+            folder = (auth.home() / "workspaces" / d.name).resolve() if cwd is None else target if worktree else cwd
+            self.controllers[d.name] = Controller(d, folder)
             return self.controllers[d.name]
 
 

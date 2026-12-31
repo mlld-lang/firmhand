@@ -264,6 +264,7 @@ def test_user_can_disable_keepalives_for_new_sessions(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["hit", "miss", "limit", "disabled", "unsupported", "stall", "changed"])
 def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_mlld, mode):
+    from firmhand import session
     from firmhand.host import stream
 
     source = 'const @delay = for parallel(2, 1100ms) @i in [1,2] => @i\nshow "ready"'
@@ -296,11 +297,17 @@ show "ready"'''
     srv.refuse_empty = mode == "unsupported"
     if mode == "miss":
         srv.keepalive_usage.update(cache_read_input_tokens=400, cache_creation_input_tokens=595)
-    h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0 if mode == "disabled" else 0.15,
-               mlld_bin=installed_mlld, max_cost_usd=0.00552 if mode == "limit" else None, cache_keepalive_max=2)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("FH_ANTHROPIC_KEY", "sk-ant-test")
+    h = session.create(work, interactive=True, overrides=dict(
+        provider="anthropic", api_base=srv.url, api_key_env="FH_ANTHROPIC_KEY", model="claude-opus-5-5",
+        pricing_per_token=PRICES, cache_keepalive_s=0 if mode == "disabled" else 0.15, mlld_bin=installed_mlld,
+        max_cost_usd=0.00552 if mode == "limit" else None, cache_keepalive_max=2))
+
     if mode in ("hit", "changed"):
         (tmp_path / "work/mlld-config.json").write_text("{}")
-    client = stream.StreamingClient(h)
+    client = stream.StreamingClient(h, cwd=work)
     client.log_to_stderr = False
     if mode == "hit":
         record = client.journal
@@ -322,7 +329,7 @@ show "ready"'''
         monkeypatch.setattr(client, "process_script", changed)
     try:
         client.start()
-        status, _ = client.run_turn()
+        status, _ = client.submit("Run the command")
         assert status == ("stopped_max_cost" if mode == "limit" else "replied")
         assert len(srv.keepalives) == {"hit": 2, "disabled": 0, "changed": 0}.get(mode, 1)
         if mode == "stall":

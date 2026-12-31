@@ -135,10 +135,13 @@ class Destination:
         kind, subject = identity(host)
         tag = fingerprint(host.cfg, host.meta["session_id"], kind, subject)
         history = history_tag(host, kind, subject)
-        same = bool(not old and history and history == host.last_account)
+        # A saved transport fingerprint cannot override the last verified conversation account.
+        same = bool(history and history == host.last_account and (not old or old == tag))
+        matches = same if host.last_account else old == tag
+
         pending, self.pending = self.pending, None
         self.approved = None
-        if not same and old != tag and (old or host.items or host.edited_pending or host.meta["turn"]):
+        if not matches and (host.last_account or old or host.items or host.edited_pending or host.meta["turn"]):
             current = working_hash(host)
             binding = (tag, old, current)
             if not pending or pending != (answer, binding):

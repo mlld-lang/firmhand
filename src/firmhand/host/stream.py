@@ -9,6 +9,7 @@ import re
 import ssl
 import time
 from functools import cache
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, progress, providers
@@ -18,7 +19,7 @@ from .connection import Stop, endpoint, provider_project
 from .exchange import DISPLAY, HOSTED, Exchange, HostedBatch, display_event, retry_event
 from .history import History, HistoryError, interpreter, redact_results
 from .sessions import conversation, has_history, native_context, status_facts
-from .stream_history import Recorder, StreamInputs, restore
+from .stream_history import Recorder, StreamInputs, restore, verify_writer
 from .transfer import Destination, history_tag, identity
 from .workspace import WorkspaceTools
 
@@ -120,7 +121,7 @@ def result_text(provider, item, key, withheld):
 
 
 class StreamingClient(agent.StreamHost):
-    def __init__(self, root=agent.H):
+    def __init__(self, root=agent.H, *, cwd=None):
         super().__init__(root)
         self.steering_rules = steering_rules()
         self.destination = Destination()
@@ -133,7 +134,14 @@ class StreamingClient(agent.StreamHost):
 
         info = agent.read_json(self.h / "session.json", {})
         self.history_key = info.get("history_session", self.h.name) if info.get("id") == self.h.name else None
+        if (info or has_history(self.h)) and not self.history_key:
+            raise HistoryError("Invalid session identity")
+        self.invocation = (cwd or Path.cwd()).resolve()
+        self.granted = cwd is not None
+        self.project_evidence = self.active_history = None
+        self.verified = False
         self.last_account = self.recovery = None
+
         self.inputs = self.input_recovery = None
         self.committed_sha = None
         self.recorded_length = None
@@ -141,7 +149,12 @@ class StreamingClient(agent.StreamHost):
     @contextlib.contextmanager
     def _session_lock(self):
         lock = super()._session_lock()
-        with self.inputs.hold(lock) if self.inputs else lock:
+        with self.inputs.hold(lock) if self.inputs else lock, contextlib.ExitStack() as stack:
+            if self.history_key and not self.inputs:
+                self.sync()
+                history = stack.enter_context(conversation(interpreter(), self.h))
+                verify_writer(self, history)
+                self.active_history = history
             before = self.transcript_sha
             self.submission_account = None
             try:
@@ -151,6 +164,8 @@ class StreamingClient(agent.StreamHost):
                 raise
             else:
                 self.save_revision(before)
+            finally:
+                self.active_history = None
 
     def save_revision(self, previous):
         # A rewind, shared shell result, cancelled draft or failed edit can change the working copy
@@ -172,6 +187,10 @@ class StreamingClient(agent.StreamHost):
     def writer(self):
         if self.inputs and self.inputs.history:
             return contextlib.nullcontext(self.inputs.history)
+        if self.active_history:
+            if not self.verified:
+                verify_writer(self, self.active_history, create=True)
+            return contextlib.nullcontext(self.active_history)
         return conversation(interpreter(), self.h)
 
     def recover_inputs(self):
@@ -288,8 +307,18 @@ class StreamingClient(agent.StreamHost):
     def before_submit(self):
         if not self.destination.prepared:
             self.destination.authorize(self, None)
+        if self.active_history and not self.verified:
+            verify_writer(self, self.active_history, create=True)
         self.destination.commit(self)
         self.submission_account = self.destination.history
+        if self.history_key:
+            self.repair_tool_pairs()
+            # Without delivery receipts, a failed first request would leave only an owner record.
+            # Checkpoint the authorized context before appending the unanswered prompt.
+            if self.active_history and not self.meta["turn"] and not self.last_account:
+                Recorder(self, self.active_history, self.submission_account).revise()
+                # The first completed turn must still establish the full provider view.
+                self.recorded_length = None
 
     def credentials(self, force_refresh=False):
         if self.cfg.get("auth") == "google":
@@ -358,6 +387,8 @@ class StreamingClient(agent.StreamHost):
                 self.load_config()
             with pinned_project(AGENT_DIR):
                 return restore(self, interpreter(), raw)
+        if self.history_key and self.meta.get("native_owner"):
+            raise HistoryError("Missing verified conversation history")
         keys = self.meta.get("stream_withheld") or []
         if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
             raise HistoryError("Invalid protected tool IDs")
@@ -491,6 +522,8 @@ class StreamingClient(agent.StreamHost):
             raise HistoryError("Invalid provider request destination")
 
     def prepare(self):
+        if self.granted or self.verified:
+            self.cfg["workdir"] = str(self.invocation)
         super().prepare()
         if self.provider.name == providers.COPILOT:
             self.restore_sdk_window()
@@ -558,7 +591,7 @@ class StreamingClient(agent.StreamHost):
                                   source=source, turn=self.meta["turn"])
         path = directory / "session.json"
         agent.write_json(path, {**agent.read_json(path, {}), **branch})
-        with contextlib.closing(StreamingClient(directory)) as child:
+        with contextlib.closing(StreamingClient(directory, cwd=self.invocation)) as child:
             child.log_to_stderr = False
             child.start()
             child.last_account = self.last_account
@@ -592,6 +625,10 @@ class StreamingClient(agent.StreamHost):
         return True
 
     def repair_tool_pairs(self):
+        # Opening a browser view is not authority to repair or publish the working copy.
+        if self.history_key and not (self.active_history or self.inputs):
+            return 0
+
         def pair(items, text):
             if not items:
                 return 0

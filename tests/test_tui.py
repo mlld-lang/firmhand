@@ -100,7 +100,7 @@ def test_replay_keeps_long_replies_and_pasted_context_tags(tmp_path):
     try:
         session.save_setting("api_base", srv.url)
         d = session.create(tmp_path, interactive=True)
-        agent = Agent(d)
+        agent = Agent(d, cwd=tmp_path)
         agent.start()
         agent.submit("first")
         agent.submit(pasted)

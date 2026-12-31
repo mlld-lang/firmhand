@@ -649,7 +649,7 @@ def test_fork_goes_on_in_a_copy_and_leaves_the_session_as_it_was(tmp_path):
     assert "remember 42" in json.dumps(srv.requests[1]["input"])            # the copy has the conversation
     assert len(json.loads((before / "transcript.json").read_text())["items"]) == items   # the source is as it was
     assert session.info(drv.app.dir)["title"].endswith("(branch)")
-    copy = session.fork(before)                                             # what --resume ID --fork does
+    copy = session.fork(before, cwd=tmp_path)                               # what --resume ID --fork does
     assert copy != before and len(json.loads((copy / "transcript.json").read_text())["items"]) == items
 
 
