@@ -44,6 +44,8 @@ class PrintOutput:
                 self.emit("context_edit", before=data.get("before"), after=data.get("after"))
             elif kind == "retry":
                 self.emit("retry", reason=data["reason"], wait_s=data["wait_s"])
+            elif kind == "provider_failure":
+                self.emit("provider_failure", **data)
 
     def error(self, message, code=2):
         print(message, file=sys.stderr)

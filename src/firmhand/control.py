@@ -541,6 +541,9 @@ class Controller:
         elif kind == "transport_fallback":
             self._said = ""
             self.emit({"type": kind, **data})
+        elif kind == "provider_failure":
+            # Fixed names and numbers only. The log it points to stays with the session's owner.
+            self.emit({"type": kind, **data})
 
     def follow_output(self, path: str, source: str) -> None:
         """Tail the runtime's output file, skipping the entire (possibly multiline) script header."""

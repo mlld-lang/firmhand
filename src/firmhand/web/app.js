@@ -1070,6 +1070,24 @@ function retryState(ev) {
   drawRetry();
 }
 
+// Fixed names and numbers from the owner. The log itself stays on the machine that ran the turn.
+function failureText(ev) {
+  const what = { http: "request failed", stream: "stream failed", transport: "could not be reached" }[ev.stage];
+  const status = Number.isInteger(ev.http) ? ` (HTTP ${ev.http})` : "";
+  const where = ev.log ? ` · ${ev.log.path} (${ev.log.id})` : "";
+  if (ev.next === "stop") {
+    const tries = ev.attempts > 1 ? `${ev.attempts} attempts over ${Math.round(ev.waited_s)}s of waiting` : "1 attempt";
+    return `Provider ${what}${status}: stopped after ${tries}${where}`;
+  }
+  return `Provider ${what}${status}: attempt ${ev.attempt}${where}`;
+}
+
+function providerFailure(ev) {
+  log.querySelector(".provider-failure")?.remove();
+  if (!["http", "stream", "transport"].includes(ev.stage) || !["retry", "repair", "stop"].includes(ev.next)) return;
+  add(el("div", "note provider-failure", failureText(ev)));
+}
+
 function transportNotice(ev) {
   if (!log.querySelector(".transport-warning")) {
     const note = el("div", "note transport-warning");
@@ -1944,6 +1962,9 @@ function showEvent(ev) {
       rollbackCall();
       transportNotice(ev);
       working("thinking");
+      break;
+    case "provider_failure":
+      providerFailure(ev);
       break;
     case "turn_end": {
       if (ev.state && !view.replaying) setState(ev.state);

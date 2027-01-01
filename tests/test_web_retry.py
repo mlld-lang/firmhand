@@ -84,6 +84,24 @@ def test_transport_fallback_is_visible_and_clears_failed_output(page):
     assert page.eval("log.querySelectorAll('.transport-warning').length") == 1
 
 
+def test_provider_failure_names_the_attempt_and_log_without_markup(page):
+    begin(page)
+    log = {"path": "log/provider-failures.jsonl", "id": "pf_<img src=x onerror=\"window.attacked=true\">"}
+    show(page, {"type": "provider_failure", "turn": 1, "attempt": 2, "stage": "http", "http": 400, "next": "retry",
+                "layer": "stream", "retry": 2, "limit": 2, "wait_s": 0.4, "log": log})
+    text = page.eval("log.querySelector('.provider-failure').textContent")
+    assert "request failed (HTTP 400)" in text and "attempt 2" in text and log["path"] in text and log["id"] in text
+    assert not page.eval("Boolean(log.querySelector('.provider-failure img') || window.attacked)")
+    show(page, {"type": "provider_failure", "turn": 1, "attempt": 3, "stage": "stream", "next": "stop",
+                "attempts": 3, "waited_s": 0.6, "log": {"path": "log/provider-failures.jsonl", "id": "pf_1"}})
+    assert page.eval("log.querySelectorAll('.provider-failure').length") == 1
+    text = page.eval("log.querySelector('.provider-failure').textContent")
+    assert "stream failed: stopped after 3 attempts over 1s of waiting" in text and "pf_1" in text
+    show(page, {"type": "provider_failure", "turn": 1, "next": "recovered", "attempts": 2, "waited_s": 0.6,
+                "log": {"path": "log/provider-failures.jsonl", "id": "pf_2"}})
+    assert not page.eval("Boolean(log.querySelector('.provider-failure'))")
+
+
 def test_final_errors_clear_retry_and_keep_provider_guidance(page):
     begin(page)
     show(page, {"type": "retry", "reason": "busy", "wait_s": 10, "attempt": 1, "max_retries": 5})
@@ -103,6 +121,28 @@ def test_terminal_failure_discards_unaccepted_streamed_blocks(page):
         show(page, {"type": "turn_end", "status": status, "summary": "The provider rejected the response."})
         assert "Unaccepted" not in page.eval("log.textContent")
         assert "The provider rejected the response." in page.eval("log.querySelector('.receipt').textContent")
+
+
+def test_failure_event_reaches_web_listeners_and_json_output(tmp_path, capsys):
+    from firmhand.host.printing import PrintOutput
+
+    event = {"turn": 1, "attempt": 2, "stage": "stream", "next": "retry", "layer": "stream", "retry": 2,
+             "limit": 12, "wait_s": 0.4, "log": {"path": "log/provider-failures.jsonl", "id": "pf_0123456789ab"}}
+    owner = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
+    try:
+        owner.busy = True
+        owner.observe("retry", {"attempt": 2, "max_retries": 12, "retry_at": 2000, "reason": "cut"})
+        owner.observe("provider_failure", event)
+        assert owner.buffer[-1] == {"type": "provider_failure", **event, "seq": owner.seq}
+        # The notice says what failed; the countdown it belongs to stays until the model answers.
+        assert owner.state()["retry"]["attempt"] == 2
+    finally:
+        owner.closed = True
+    capsys.readouterr()
+    PrintOutput(True).event("provider_failure", event)
+    assert json.loads(capsys.readouterr().out) == {"type": "provider_failure", **event}
+    PrintOutput(False).event("provider_failure", event)
+    assert capsys.readouterr().out == ""
 
 
 def test_controller_snapshot_keeps_retry_until_progress_or_turn_end(tmp_path):
