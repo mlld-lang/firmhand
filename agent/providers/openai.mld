@@ -84,13 +84,31 @@ exe @reporter(cfg, items, body, source = null) = [
   => { ...@cfg, report: @report }
 ]
 
+>> The owner keeps a request only for comparison. Sending it must never change what happens to the attempt.
+exe @keepRequest(cfg, kind, body) = [
+  if !@cfg.saveRequest [ => null ]
+  let @wire = @body | @pretty
+  let @kept = try @cfg.saveRequest({ kind: @kind, body: @wire, headers: @cfg.sentHeaders ?? {} })
+  => @kept.ok ? @kept.value : null
+]
+
 >> A failed diagnostic must never turn a permanent rejection into a retryable transport failure.
-exe @rejected(body, http, advice, stage, response, report) = [
+>> A 400 that names no code cannot be classified from its reply, so the owner keeps the request itself, and the
+>> loop gets a digest of the reply and whether it came back at once, to notice the same rejection repeating.
+exe @rejected(body, http, advice, stage, response, report, elapsed = null) = [
   let @failurePlan = @failure(@body, @http, @advice)
+  let @coded = @failurePlan.code != null || @failurePlan.permanent || @failurePlan.repair
+  let @bare = @http == 400 && @stage == "http" && @failurePlan.status == "failed" && !@coded
   if @report [
+    if @bare [
+      let @kept = @keepRequest(@report.cfg, "rejected", @report.body)
+    ]
     let @attempt = try @recordRejection(@report, @body, @stage, @response.status, @response.headers)
   ]
-  => @failurePlan
+  if !@bare [ => @failurePlan ]
+  let @dumped = @body | @pretty
+  let @text = @body.isString() ? @body : @dumped
+  => { ...@failurePlan, print: @hash.sha256(@text), quick: @elapsed != null && @elapsed < 2 }
 ]
 
 exe @finishResponse(done, prior, diagnostic, stream, report) = [
@@ -270,19 +288,24 @@ exe @complete(cfg, items) = [
   let @options = { method: "POST", headers: @headers, body: @body(@cfg, @items) }
   let @url = "https://api.openai.com/v1/responses"
   let @start = @now.parseTime()
-  let @owner = @reporter(@cfg, @items, @options.body)
+  let @owner = @reporter({ ...@cfg, sentHeaders: @headers }, @items, @options.body)
   let @sent = try @subscriptionRequest(@url, @options, @owner)
   let @end = @now.parseTime()
   if !@sent.ok [ => @transportFailure(@sent.error) ]
   let @r = @sent.value
   if @r.status == 400 && @expired(@r.body) [ => { status: "login_rejected", http: 400 } ]
-  if !@r.ok [
-    => @rejected(@r.body, @r.status, @retryAfter(@r.headers["retry-after"], @end), "http", @r, @owner.report)
-  ]
   let @elapsed = @end.seconds - @start.seconds + (@end.nanos - @start.nanos) / 1000000000
+  if !@r.ok [
+    let @after = @retryAfter(@r.headers["retry-after"], @end)
+    => @rejected(@r.body, @r.status, @after, "http", @r, @owner.report, @elapsed)
+  ]
   let @reply = @r.reply ?? @assemble(@r.body, @cfg.diagnostic, @r, @owner.report)
+  >> The first request accepted after a kept rejection is the other half of that comparison.
+  if @cfg.keepAccepted && ["completed", "incomplete"].includes(@reply.status) [
+    let @kept = @keepRequest(@owner, "accepted", @options.body)
+  ]
   => { ...@reply, _latency_s: @elapsed > 0 ? @elapsed : 0 }
 ]
 
-export { @failure, @reporter, @rejected, @partialCalls, @deployment, @inputText, @messageText, @pick,
+export { @failure, @reporter, @rejected, @keepRequest, @partialCalls, @deployment, @inputText, @messageText, @pick,
   @complete, @assemble, @readEvents, @body, @digest, @tokenUsage }

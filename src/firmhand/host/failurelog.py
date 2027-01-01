@@ -54,6 +54,11 @@ def event(value, turn, codes, error):
         if not _count(value.get("attempts"), 1, 10 ** 6) or not _seconds(value.get("waited_s")):
             raise error("Invalid provider outcome from agent.mld")
         fields.update(attempts=int(value["attempts"]), waited_s=round(value["waited_s"], 3))
+        reason = value.get("reason")
+        if reason is not None:
+            if reason != "identical_rejection" or after != "stop":
+                raise error("Invalid provider outcome from agent.mld")
+            fields["reason"] = reason
     elif after != "repair":
         raise error("Invalid provider failure from agent.mld")
     return {"turn": int(turn), **fields, "next": after}
@@ -103,7 +108,8 @@ def describe(provider, record):
     elif record["next"] == "repair":
         step = f"attempt {record['attempt']}; repairing the request"
     else:
-        step = f"stopped after {stopped(record)}"
+        why = ", the identical request rejected three times" if record.get("reason") else ""
+        step = f"stopped after {stopped(record)}{why}"
     log = record.get("log")
     where = f" · {log['path']} ({log['id']})" if log else ""
     return f"{what}: {step}{where}"

@@ -21,7 +21,7 @@ from firmhand import hooks, session
 from firmhand.attachments import Message
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, providers
 
-from . import AGENT_DIR, diagnostics, failurelog, pinned_project, project
+from . import AGENT_DIR, diagnostics, failurelog, pinned_project, project, rejected
 from .application import Application
 from .connection import Connection, SetupNeeded, Stop
 from .exchange import HOSTED, INCOMPATIBLE, LAUNCHER, Exchange, HostedBatch, display_event, expected_ask, retry_event
@@ -68,7 +68,7 @@ class Driver(WorkspaceTools):
         self.bound_tag = None
         self.input_recovery = None
         self.owner = self.entry = self.final = None
-        self.attempt_report = self.failure_stop = None
+        self.attempt_report = self.failure_stop = self.kept_request = None
         self.failure_noted = False
         self.return_drafts = None
         self.interrupted = False
@@ -504,7 +504,7 @@ class Driver(WorkspaceTools):
                      "prompt": self.host.prompt_facts or self.host.prompt,
                      "chat": self.next_prompt is not None, "tui": self.tui, "display": bool(self.host.observer),
                      "timeout": self.host.cfg.get("bash_timeout_s"), "diagnostic": self.diagnostic,
-                     "auxiliary": self.auxiliary is not None,
+                     "auxiliary": self.auxiliary is not None, "keep_accepted": rejected.pending(self.host.h),
                      "connection": self.link.inputs() if self.link else {}},
         }
 
@@ -570,12 +570,16 @@ class Driver(WorkspaceTools):
         turn = self.host.meta["turn"] + 1
         codes = {code for group in providers.CATALOG["provider_codes"].values() for code in group}
         record = failurelog.event(value, turn, codes, Stop)
-        private, self.attempt_report = self.attempt_report, None
-        if record["next"] == "recovered" or private is None:
+        private, self.attempt_report = self.attempt_report or {}, None
+        kept, self.kept_request = self.kept_request, None
+        if record["next"] == "recovered":
             private = {}
+        elif kept:
+            # The hash and the place in the private store, never the request itself.
+            private = dict(private, request=kept)
         # The log is written before anything is shown, so the reference in the event always resolves.
         record["log"] = failurelog.append(self.host.h, record, **private)
-        self.failure_stop = record if record["next"] == "stop" else None
+        self.failure_stop = dict(record, request=private.get("request")) if record["next"] == "stop" else None
         self.host.observe("provider_failure", **record)
         text = failurelog.describe(self.link.provider if self.link else "ChatGPT", record)
         self.failure_noted = bool(text) and not self.tui
@@ -692,9 +696,16 @@ class Driver(WorkspaceTools):
                     raise Stop("Unexpected input evidence")
                 self.history.record([record])
                 return record
+            if name == "keep_request" and self.auxiliary is None and not self.diagnostic:
+                kept = rejected.save(self.host.h, argument, self.host.meta["turn"] + 1, access)
+                if kept and argument.get("kind") == "rejected":
+                    self.kept_request = kept
+                return kept is not None
             if name == "rejection_report" and self.auxiliary is None and not self.diagnostic:
                 turn = self.host.meta["turn"] + 1
-                self.report_saved = diagnostics.save(self.host.h, turn, argument, access)
+                kept = self.kept_request
+                extra = {"request_sha256": kept["sha256"], "request_store": kept["store"]} if kept else None
+                self.report_saved = diagnostics.save(self.host.h, turn, argument, access, extra)
                 if self.report_saved:
                     # The private store holds the provider's words and request ID. Session files, which can be
                     # exported, only point at it.
@@ -869,7 +880,7 @@ class Driver(WorkspaceTools):
                                       "elapsed_s": round(elapsed, 1)}, cwd=cwd, blocking=False)
 
     def run_turn(self, interactive=False):
-        self.report_saved = self.attempt_report = self.failure_stop = None
+        self.report_saved = self.attempt_report = self.failure_stop = self.kept_request = None
         self.failure_noted = False
         self.turn_started = time.monotonic()
         status = "error"
@@ -911,7 +922,13 @@ class Driver(WorkspaceTools):
         if status == "error" and self.failure_stop:
             stopped = failurelog.stopped(self.failure_stop)
             where = self.host.h / failurelog.NAME if self.failure_stop["log"] else "could not be written"
-            summary = f"{summary} Stopped after {stopped}. Failure log: {where}"
+            early = ("Retrying ended early: the provider rejected the identical request three times. "
+                     if self.failure_stop.get("reason") else "")
+            summary = f"{summary} {early}Stopped after {stopped}. Failure log: {where}"
+            kept = self.failure_stop["request"]
+            if kept:
+                saved = self.host.h.parent.parent / kept["store"]
+                summary += f" The rejected request was saved for inspection: {saved}"
         return status, summary
 
     def check_login(self):

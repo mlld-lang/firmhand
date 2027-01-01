@@ -567,6 +567,24 @@ shared events and exports. The owner writes `$FIRMHAND_HOME/trace/SESSION_ID/rej
 `~/.firmhand`) privately, keeping the first rejection and the latest 15 others, at most 64 KiB total. Remove the
 file to forget the reports, or use `firmhand sessions rm SESSION_ID` to delete the session and its trace.
 
+An HTTP 400 that names no code cannot be explained by its report, so for terminal, line chat and headless
+sessions the owner also keeps the rejected request itself, in `$FIRMHAND_HOME/trace/SESSION_ID/rejected/`:
+
+- `<first 16 hex of sha256>.json` is the JSON request body the adapter sent, as serialized by the adapter. Its
+  report entry (`request_sha256`, `request_store`) and its `log/provider-failures.jsonl` lines (`request`)
+  carry only the hash and this path. Identical retries share one file.
+- `<same prefix>.meta.json` has the hash, the turn, the first and last time, how many times that body was
+  rejected and the `Content-Type` and `session_id` request headers. No other header is kept: credentials are
+  added outside the adapter and never reach the store, and a body that contains the credential is not kept.
+- `accepted-after-<same prefix>.json` is the first request the provider accepted after that rejection, in the
+  same or a later run of the session. Only that one is kept.
+
+The store holds the five most recent distinct rejected bodies of a session, each at most 32 MiB, in owner-only
+files. These are full request bodies, with the prompt and the conversation: compare them locally, for example
+with `diff <(jq -S . REJECTED) <(jq -S . ACCEPTED)`, and do not share them. Delete the `rejected` folder to
+forget them; `firmhand sessions rm SESSION_ID` removes it with the rest of the trace. Web, ACP, Copilot SDK and
+`direct.sh` sessions do not keep request bodies.
+
 ### Retry and recovery
 
 A completed reply without text or calls
@@ -601,7 +619,10 @@ code, are also stream retries: nothing from such a response is dispatched, so th
 A finished response with an unusable tool call is not retried. In the terminal, line chat, headless and
 standalone runs, an HTTP 400 with no recognized code and no applicable repair is a stream retry too: identical
 requests have succeeded moments later. A 400 or stream error with a recognized code, such as `invalid_prompt`,
-still stops at once. Web and ACP keep their own handling of HTTP 400.
+still stops at once. Web and ACP keep their own handling of HTTP 400. When three attempts in a row get the
+same code-less 400 reply, each within two seconds of sending, retrying ends there: the provider is refusing
+that request, and the stop message says so and where the rejected request was saved. A 400 whose reply
+changes, or that takes longer to arrive, keeps the full schedule.
 Subscription exhaustion, quota and context errors are terminal even with retry advice. Without server advice,
 waits start at 0.2 seconds and double with ±10% jitter up to 60 seconds, about five minutes for the default 12
 stream retries. Server advice is honored even above that cap. `retry_budget_s` optionally caps cumulative waits
@@ -614,18 +635,19 @@ Every failed provider attempt in a terminal, line chat, headless, web or ACP ses
 `log/provider-failures.jsonl` in the session directory, created for the owner only (mode 0600). A line has an
 `id`, a `timestamp`, the `turn`, the `attempt` within this request, the `stage` (`http`, `stream` or
 `transport`), the `http` status and allowlisted `code` if any, and `next`: `retry` (with `layer`, `retry`,
-`limit` and `wait_s`), `repair`, or `stop` (with `attempts`, `waited_s` and `outcome: "stopped"`). A request
-that succeeds after failures adds a closing line with `next: "recovered"`, `outcome: "recovered"`, `attempts`
+`limit` and `wait_s`), `repair`, or `stop` (with `attempts`, `waited_s` and `outcome: "stopped"`). A stop
+after three identical rejections also has `reason: "identical_rejection"`. A request that succeeds after
+failures adds a closing line with `next: "recovered"`, `outcome: "recovered"`, `attempts`
 and `waited_s`. The log never holds credentials, request bodies, prompt text, provider messages or request
 IDs. When the private diagnostics store above saved a report for the attempt, the line's `report` names that
-store and turn instead.
+store and turn instead, and when a rejected request was kept, `request` gives its hash and place there.
 
-The same fields, without `report`, go to the interfaces as one `provider_failure` event per line, with a `log`
-reference (`path` within the session and the line's `id`). The terminal prints a notice, `--json` output and
-the web event stream carry the event, and the final error says how many attempts were made, over how long, and
-where the log is. ACP clients get the existing retry notice and that final error. None of this is added to the
-transcript or sent to the model. `direct.sh` and plain `mlld agent.mld` apply the same retries but have no
-session owner to write the log or show the event.
+The same fields, without `report` and `request`, go to the interfaces as one `provider_failure` event per
+line, with a `log` reference (`path` within the session and the line's `id`). The terminal prints a notice,
+`--json` output and the web event stream carry the event, and the final error says how many attempts were
+made, over how long, and where the log is. ACP clients get the existing retry notice and that final error.
+None of this is added to the transcript or sent to the model. `direct.sh` and plain `mlld agent.mld` apply the
+same retries but have no session owner to write the log or show the event.
 
 Run `uv run pytest -q --real-mlld tests/agent` with mlld installed. Tests compare requests, replies and tool arguments
 against Python reference behavior using loopback fake providers and a mocked Copilot bridge.

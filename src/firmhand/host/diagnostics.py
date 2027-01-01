@@ -37,7 +37,7 @@ def read(directory):
     return rows
 
 
-def save(directory, turn, wire, access):
+def save(directory, turn, wire, access, extra=None):
     if not isinstance(wire, str) or len(wire) > 3072:
         return False
     try:
@@ -49,7 +49,7 @@ def save(directory, turn, wire, access):
             if access and isinstance(value, str) and access in value:
                 report[key] = "withheld"
         rows = read(directory)
-        rows.append(dict(report, turn=turn, timestamp=int(time.time())))
+        rows.append(dict(report, **(extra or {}), turn=turn, timestamp=int(time.time())))
         # Keep the first failure even if automatic retries fill the window.
         if len(rows) > LIMIT:
             del rows[1]

@@ -31,7 +31,7 @@ HOST_MODULE = "@firmhand/driver"
 HOST_FUNCTIONS = {
     "input_evidence": ["packet"], "request": ["action"], "retry": ["action"],
     "rejection_report": ["wire"], "lifecycle": ["wire"], "commands": ["gate"], "report": ["receipt"],
-    "provider_failure": ["event"],
+    "provider_failure": ["event"], "keep_request": ["packet"],
     "pause": ["seconds"], "repair": ["reason"], "sdk_request": ["body"], "workspace": ["intent"],
     "open_batch": ["wire"], "save_result": ["packet"], "turn_facts": ["turn"], "commit": ["plan"],
 }

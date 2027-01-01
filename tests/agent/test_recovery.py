@@ -1,6 +1,9 @@
+import hashlib
 import json
 import os
+import re
 import secrets
+import sys
 import time
 from unittest.mock import Mock
 
@@ -539,8 +542,8 @@ def test_image_rejection_stops_without_images(launch, monkeypatch):
 
 
 EVENT_FIELDS = {"turn", "attempt", "stage", "http", "code", "next", "layer", "retry", "limit", "wait_s",
-                "attempts", "waited_s", "log"}
-LOG_FIELDS = (EVENT_FIELDS - {"log"}) | {"id", "timestamp", "outcome", "report"}
+                "attempts", "waited_s", "reason", "log"}
+LOG_FIELDS = (EVENT_FIELDS - {"log"}) | {"id", "timestamp", "outcome", "report", "request"}
 
 
 def fail_requests(server, monkeypatch, kind, numbers, marker, code=None):
@@ -612,6 +615,9 @@ def test_transient_provider_failure_recovers(launch, tmp_path, monkeypatch, caps
                                                    for row in rows]
     for event, row in zip(events, rows):
         assert all(row[key] == value for key, value in event.items() if key != "log")
+    # A code-less 400 also points at the kept request; an event never does.
+    assert [set(row.get("request", ())) for row in rows] == (
+        [{"sha256", "store"}, {"sha256", "store"}, set()] if kind == "http400" else [set()] * 3)
     out, err = capsys.readouterr()
     token = store.load.return_value["accounts"]["original"]["access_token"]
     text = path.read_text()
@@ -631,7 +637,8 @@ def test_transient_provider_failure_recovers(launch, tmp_path, monkeypatch, caps
 def test_transient_provider_failure_exhausts(launch, tmp_path, monkeypatch, kind, message):
     server, _ = launch
     retry_config(tmp_path, stream_max_retries=3)
-    requests = 4
+    # An identical 400 that comes straight back is given up after its third attempt, before the limit.
+    requests = 3 if kind == "http400" else 4
     execute = Mock(side_effect=AssertionError("ran a tool from a failed response"))
     monkeypatch.setattr(run.Driver, "tool_mlld", execute)
     events = observed(monkeypatch)
@@ -647,7 +654,10 @@ def test_transient_provider_failure_exhausts(launch, tmp_path, monkeypatch, kind
     rows = failure_log(directory)
     assert [row["next"] for row in rows] == ["retry"] * (requests - 1) + ["stop"]
     assert [row["attempt"] for row in rows] == list(range(1, requests + 1))
-    assert [(row["layer"], row["retry"], row["limit"]) for row in rows[:-1]] == [("stream", n, 3) for n in (1, 2, 3)]
+    assert [(row["layer"], row["retry"], row["limit"]) for row in rows[:-1]] == [
+        ("stream", n, 3) for n in range(1, requests)]
+    assert rows[-1].get("reason") == ("identical_rejection" if kind == "http400" else None)
+    assert ("ended early" in summary) == (kind == "http400")
     # The waits back off: each is about twice the one before.
     assert all(1.5 < later["wait_s"] / earlier["wait_s"] < 2.5 for earlier, later in zip(rows, rows[1:-1]))
     last = rows[-1]
@@ -694,6 +704,177 @@ def test_terminal_shows_failed_attempts_and_the_log(launch, tmp_path, monkeypatc
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     rows = [row for row in failure_log(directory) if row["turn"] <= 2]
     assert [row["next"] for row in rows] == ["retry", "recovered", "retry", "stop"]
+
+
+def kept_requests(tmp_path, directory):
+    folder = tmp_path / ".firmhand" / "trace" / directory.name / "rejected"
+    return folder, sorted(path.name for path in folder.iterdir()) if folder.exists() else []
+
+
+def bare_400(server, monkeypatch, numbers, bodies=("Bad Request",), delay=0):
+    original = fakes.send_sse
+
+    def send(handler, events):
+        if len(server.requests) not in numbers:
+            return original(handler, events)
+        time.sleep(delay)
+        body = bodies[(len(server.requests) - 1) % len(bodies)].encode()
+        handler.send_response(400)
+        handler.send_header("Content-Type", "text/plain")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("x-request-id", f"req_distinct{len(server.requests)}")
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    monkeypatch.setattr(fakes, "send_sse", send)
+
+
+def test_identical_immediate_400_stops_after_three_and_keeps_the_request(launch, tmp_path, monkeypatch, capsys):
+    server, store = launch
+    events = observed(monkeypatch)
+    bare_400(server, monkeypatch, range(1, 20))
+    server.script = [[fakes.say("must not arrive")]] * 14
+    monkeypatch.setattr(sys, "argv", ["firmhand", "-p", "Compute a number.", "--json"])
+    assert run.main() == 1
+    # Three identical rejections that came straight back end the schedule of twelve retries.
+    assert len(server.requests) == 3 and all(request == server.requests[0] for request in server.requests)
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    summary = fakes.meta(directory)["finish_summary"]
+    assert "Retrying ended early: the provider rejected the identical request three times." in summary
+    assert "Stopped after 3 attempts over" in summary and str(directory / "log" / "provider-failures.jsonl") in summary
+    folder, names = kept_requests(tmp_path, directory)
+    digest = hashlib.sha256((folder / names[0]).read_bytes()).hexdigest()
+    # Identical retries share one file, named by its content.
+    assert names == [f"{digest[:16]}.json", f"{digest[:16]}.meta.json"]
+    assert f"saved for inspection: {folder / names[0]}" in summary
+    assert all((folder / name).stat().st_mode & 0o777 == 0o600 for name in names)
+    assert json.loads((folder / names[0]).read_text()) == server.requests[0]
+    note = json.loads((folder / names[1]).read_text())
+    assert note["sha256"] == digest and note["count"] == 3 and note["turn"] == 1
+    assert set(note["headers"]) <= {"Content-Type", "session_id"} and "session_id" in note["headers"]
+    token = store.load.return_value["accounts"]["original"]["access_token"]
+    kept = "".join((folder / name).read_text() for name in names)
+    assert token not in kept and "req_distinct" not in kept and "uthorization" not in kept
+    ref = {"sha256": digest, "store": f"trace/{directory.name}/rejected/{names[0]}"}
+    rows = failure_log(directory)
+    assert [row["next"] for row in rows] == ["retry", "retry", "stop"]
+    assert all(row["request"] == ref and set(row) <= LOG_FIELDS for row in rows)
+    assert rows[-1]["reason"] == "identical_rejection" and "reason" not in rows[0]
+    reports = run.diagnostics.read(directory)
+    assert len(reports) == 3
+    assert all((row["request_sha256"], row["request_store"]) == (digest, ref["store"]) for row in reports)
+    # Only the hash and the store path leave the private store. The events carry neither.
+    assert events[-1]["reason"] == "identical_rejection" and events[-1]["next"] == "stop"
+    assert all(set(event) <= EVENT_FIELDS for event in events)
+    out, err = capsys.readouterr()
+    assert digest not in out + json.dumps(events) and "req_distinct" not in out + err
+    # The wire body names its fields; no session file, event or output line is a copy of it.
+    wire = ('"parallel_tool_calls"', '"prompt_cache_key"', '"instructions"')
+    assert not any(key in out + json.dumps(events) for key in wire)
+    for path in directory.rglob("*"):
+        if path.is_file():
+            text = path.read_text(errors="replace")
+            assert "req_distinct" not in text and not any(key in text for key in wire), path
+
+
+@pytest.mark.parametrize("case", ["changing", "recovers"])
+def test_400_that_is_not_an_identical_run_keeps_the_schedule(launch, tmp_path, monkeypatch, case):
+    server, _ = launch
+    retry_config(tmp_path, stream_max_retries=4)
+    if case == "changing":
+        bare_400(server, monkeypatch, range(1, 20), bodies=("Bad Request", "Bad Request", "Busy"))
+    else:
+        bare_400(server, monkeypatch, (1,))
+    server.script = [[fakes.say("Recovered.")]] * 6
+    assert run.main() == (1 if case == "changing" else 0)
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    folder, names = kept_requests(tmp_path, directory)
+    rows = failure_log(directory)
+    if case == "changing":
+        # The run of identical replies is broken before it reaches three, so every retry is spent.
+        assert len(server.requests) == 5 and "reason" not in rows[-1]
+        assert "ended early" not in fakes.meta(directory)["finish_summary"]
+        assert len(names) == 2
+    else:
+        assert len(server.requests) == 2 and [row["next"] for row in rows] == ["retry", "recovered"]
+        rejected, = (name for name in names if re.fullmatch(r"[0-9a-f]{16}\.json", name))
+        # The first accepted request after the rejection is kept once, for comparison.
+        assert names == sorted([rejected, rejected.replace(".json", ".meta.json"), f"accepted-after-{rejected}"])
+        accepted = folder / f"accepted-after-{rejected}"
+        assert json.loads(accepted.read_text()) == server.requests[1] == json.loads((folder / rejected).read_text())
+        assert accepted.stat().st_mode & 0o777 == 0o600
+        assert "request" not in rows[1]
+
+
+def test_accepted_request_is_kept_after_a_stopped_episode(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    bare_400(server, monkeypatch, (1, 2, 3))
+    server.script = [[]] * 3 + [[fakes.say("Accepted.")], [fakes.say("Again.")]]
+    assert run.main() == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    assert run.main(["--resume", directory.name, "-p", "Carry on."]) == 0
+    assert run.main(["--resume", directory.name, "-p", "Once more."]) == 0
+    folder, names = kept_requests(tmp_path, directory)
+    accepted, = (name for name in names if name.startswith("accepted-after-"))
+    # Only the first accepted request is kept, not the ones after it.
+    assert len(names) == 3 and json.loads((folder / accepted).read_text()) == server.requests[3]
+
+
+def test_slow_or_coded_rejection_is_not_an_identical_run(provider_call):
+    response = {"status": 400, "headers": {}}
+
+    def reply(body, elapsed, http=400):
+        return provider_call("rejected", body=body, http=http, advice=None, stage="http", response=response,
+                             report=None, elapsed=elapsed)
+
+    fast, slow = reply("Bad Request", 0.2), reply("Bad Request", 2.5)
+    assert fast["print"] == slow["print"] == hashlib.sha256(b"Bad Request").hexdigest()
+    assert fast["quick"] is True and slow["quick"] is False
+    assert reply("Busy", 0.2)["print"] != fast["print"]
+    for coded in (reply({"error": {"code": "invalid_prompt"}}, 0.2), reply("Bad Request", 0.2, 503)):
+        assert "print" not in coded and "quick" not in coded
+
+    def run_of(failures):
+        state = {}
+        for failure in failures:
+            state = {"same": provider_call("repeated", module="./retry.mld", failure=failure, previous=state)}
+        return state["same"]
+
+    assert run_of([fast, fast, fast]) == {"print": fast["print"], "count": 3}
+    # A reply that took its time may be a passing fault, and any other failure starts the run again.
+    assert run_of([slow, slow, slow]) is None
+    assert run_of([fast, fast, slow, fast])["count"] == 1
+    assert run_of([fast, fast, {"status": "interrupted", "cut": True}, fast])["count"] == 1
+
+
+def test_rejected_store_is_bounded_private_and_refuses_links(tmp_path):
+    from firmhand.host import rejected
+
+    directory = tmp_path / "home" / "sessions" / "example"
+    directory.mkdir(parents=True)
+    folder = tmp_path / "home" / "trace" / "example" / "rejected"
+    refs = []
+    for n in range(7):
+        body = json.dumps({"input": [n]})
+        refs.append(rejected.save(directory, {"kind": "rejected", "body": body, "headers": {
+            "Content-Type": "application/json", "Authorization": "Bearer secret", "Cookie": "secret"}}, n, "secret"))
+        os.utime(folder / f"{refs[-1]['sha256'][:16]}.json", (n, n))
+    kept = sorted(path.name for path in folder.iterdir() if rejected.BODY.match(path.name))
+    assert kept == sorted(f"{ref['sha256'][:16]}.json" for ref in refs[2:])
+    assert len(list(folder.iterdir())) == 10 and "secret" not in "".join(p.read_text() for p in folder.iterdir())
+    assert rejected.pending(directory)
+    accepted = rejected.save(directory, {"kind": "accepted", "body": "{}"}, 8, None)
+    assert accepted["store"] == f"trace/example/rejected/accepted-after-{refs[-1]['sha256'][:16]}.json"
+    assert not rejected.pending(directory)
+    assert rejected.save(directory, {"kind": "accepted", "body": "{}"}, 9, None) is None
+    # A body that echoes the credential, is not a request, or would be written through a link is not kept.
+    assert rejected.save(directory, {"kind": "rejected", "body": '{"key": "secret"}'}, 9, "secret") is None
+    assert rejected.save(directory, {"kind": "rejected", "body": "[]"}, 9, None) is None
+    other = tmp_path / "home" / "sessions" / "linked"
+    other.mkdir()
+    (tmp_path / "home" / "trace" / "linked").symlink_to(tmp_path, target_is_directory=True)
+    assert rejected.save(other, {"kind": "rejected", "body": "{}"}, 1, None) is None
+    assert not (tmp_path / "rejected").exists() and not rejected.pending(other)
 
 
 def test_failure_log_refuses_a_shared_file(tmp_path):

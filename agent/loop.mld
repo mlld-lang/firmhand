@@ -11,7 +11,7 @@ import { @sdkBody, @sdkReply, @sdkRejection } from "./providers/copilot.mld"
 import { @complete, @digest, @failure, @tokenUsage } from "./providers/openai.mld"
 import { @apiComplete } from "./providers/completion.mld"
 import { @settings } from "./settings.mld"
-import { @retryPlan, @providerCode, @diagnose, @failureEvent } from "./retry.mld"
+import { @retryPlan, @providerCode, @diagnose, @failureEvent, @repeated } from "./retry.mld"
 import { @received, @responsePlan } from "./response.mld"
 import { @openingPlan, @commitPlan } from "./turn.mld"
 import { @advance, @recoveryNotes, @turnRoute } from "./transcript.mld"
@@ -163,7 +163,13 @@ exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
     @start.standalone => @start.report
     * => @services.report
   ]
-  let @options = { ...@cfg, no_options: @prior.no_options, display: @display, report: @report, reportTurn: @turn }
+  >> Only a hosted owner has a private place for a rejected request, and for the accepted one that follows.
+  let @keep = @report == null || @start.standalone ? null : @services.keep_request
+  let @owed = @start.host.keep_accepted == true && !@prior.settled
+  let @options = {
+    ...@cfg, no_options: @prior.no_options, display: @display, report: @report, reportTurn: @turn,
+    "saveRequest"?: @keep, "keepAccepted"?: @keep && (@prior.retries.kept || @owed) ? true : null
+  }
   let @reply = match [
     @cfg.provider == "copilot" => @copilot(@options, @items, @services)
     @harness != null => @apiComplete(@options, @images(@items, @start.image, true, null))
@@ -225,17 +231,23 @@ exe @request(start, cfg, harness, services, prior, balance) = [
   let @expired = @problem.http == 401 || @problem.status == "login_rejected"
   if @expired && @canRenew [ => { stop: @renew(@prior) } ]
   let @rotate = @expired && @problem.refreshable && !@prior.refreshed && !@prior.retries.refreshed
+  >> Three identical, immediate rejections end the schedule: the rest of it would only repeat them.
+  let @same = @repeated(@problem, @prior.retries)
+  let @ended = @same.count >= 3
   let @plan = match [
     @rotate => { state: { ...@prior.retries, request: null, refreshed: true }, action: { layer: "refresh" } }
+    @ended => null
     * => @retryPlan(@cfg, @problem, @prior.retries ?? {}, @now.parseTime())
   ]
   if @plan [
     if @tell [ @tell(@failureEvent(@turn, @problem, @plan, false, @prior.retries)) ]
-    let @counted = { ...@plan, state: { ...@plan.state, failures: @before + 1 } }
+    let @kept = @prior.retries.kept || @problem.print != null
+    let @counted = { ...@plan, state: { ...@plan.state, failures: @before + 1, same: @same, kept: @kept } }
     => @schedule(@start, @prior, @turn, @attempted, @counted, @services)
   ]
   let @fix = @recoverRequest(@start, @prior, @items, @turn, @attempted, @problem, @services, @harness)
-  if @tell [ @tell(@failureEvent(@turn, @problem, null, @fix ? true : false, @prior.retries)) ]
+  let @why = @ended && !@fix ? "identical_rejection" : null
+  if @tell [ @tell(@failureEvent(@turn, @problem, null, @fix ? true : false, @prior.retries, @why)) ]
   if @fix [ => { retry: { ...@fix, retries: { ...@prior.retries, failures: @before + 1 } } } ]
   => { stop: @attempted.rejected }
 ]
@@ -402,7 +414,7 @@ exe @turns(start, cfg, harness, services, control) = [
       ...@saved.state, owner: @active ? { ...@active, steering: [] } : null,
       turn: @turn, totals: @paid.usage.totals, balance: @next,
       keepalive_off: @prior.keepalive_off || @results.cache.off,
-      no_options: @prior.no_options, blanks: @saved.newPrompt ? 0 : @response.blanks,
+      no_options: @prior.no_options, blanks: @saved.newPrompt ? 0 : @response.blanks, settled: true,
       turns: @reset ? 0 : @spent + 1, refreshed: @saved.newPrompt ? false : @refreshed
     }
   ]
