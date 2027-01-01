@@ -1,6 +1,6 @@
 import { @recordRejection } from "./diagnostics.mld"
 import { @gatewayRoute } from "../gateway.mld"
-import { @display, @event, @readBlock, @progress, @streamResult } from "./sse.mld"
+import { @display, @event, @readBlock, @progress, @streamResult, @cutStream } from "./sse.mld"
 import { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure } from "../retry.mld"
 import { @mlldTool } from "../tools.mld"
 
@@ -41,7 +41,11 @@ exe @failure(body, http, advice) = [
   let @overflow = @fields.message == "The session's transcript exceeded the model's context size."
   let @category = @providerCode(@overflow ? "context_length_exceeded" : @code)
   let @reason = @category.status
-  let @failed = { status: @reason, "http"?: @http, "code"?: @category.code, category: @http ? "http" : "provider" }
+  >> A gateway can put its own status in code and the protocol's verdict in type. Either one can end retries.
+  let @typed = @providerCode(@fields.type)
+  let @final = @category.permanent || @typed.permanent
+  let @failed = { status: @reason, "http"?: @http, "code"?: @category.code, category: @http ? "http" : "provider",
+                  "permanent"?: @final ? true : null }
   if @reason == "failed" && (!@category.permanent || @code == "invalid_request_error") [
     let @repair = @rejection(@http, @code, @error)
     if @repair [ => { ...@failed, repair: @repair } ]
@@ -90,7 +94,7 @@ exe @rejected(body, http, advice, stage, response, report) = [
 ]
 
 exe @finishResponse(done, prior, diagnostic, stream, report) = [
-  if @done.type == "[DONE]" [ => { status: "interrupted" } ]
+  if @done.type == "[DONE]" [ => @cutStream ]
   if @done.type == "error" [ => @rejected(@done, null, null, "error", @stream, @report) ]
   if @done.type == "response.failed" || !["completed", "incomplete"].includes(@done.response.status) [
     => @rejected(@done.response, null, null, "response.failed", @stream, @report)
@@ -117,7 +121,7 @@ exe @readEvents(stream, blocks, diagnostic, live, report = null) = [
   let @reply = loop(endless) [
     let @prior = @input ?? { index: 0, count: 0, items: [], started: false }
     let @block = @stream == null ? @blocks[@prior.index] : @readBlock(@stream)
-    if @block == null => done { status: "interrupted" }
+    if @block == null => done @cutStream
     let @frame = @event(@block, @prior.index)
     if !@frame => continue { ...@prior, index: @prior.index + 1 }
     if @live [

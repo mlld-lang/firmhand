@@ -469,9 +469,16 @@ def test_only_dispatch_completed_items(launch, tmp_path, monkeypatch, ending):
         original(handler, frames)
 
     monkeypatch.setattr(fakes, "send_sse", send)
-    server.script = [[fakes.call("mlld", 1, source='file "forbidden" = "ran"', description="Write marker")]]
+    home = tmp_path / ".firmhand"
+    home.mkdir()
+    (home / "config.json").write_text(json.dumps({"stream_max_retries": 2}))
+    call = fakes.call("mlld", 1, source='file "forbidden" = "ran"', description="Write marker")
+    server.script = [[call], [call], [call]]
     assert run.main() == 1
-    assert len(server.requests) == 1
+    # A cut or failed stream is sent again; no attempt may run the call it only partly delivered.
+    # A response that reached its terminal event with an unusable call would only repeat, so it is not resent.
+    assert len(server.requests) == (1 if ending == "after_terminal" else 3)
+    assert all(request == server.requests[0] for request in server.requests)
     assert not (tmp_path / "workspace" / "forbidden").exists()
 
 

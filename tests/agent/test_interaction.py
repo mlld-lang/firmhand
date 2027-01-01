@@ -173,7 +173,10 @@ def test_unsent_steers_return_in_order_with_images(commands, handoff):
 
 
 def test_ambiguous_request_is_not_replayed_after_handoff(commands, handoff, monkeypatch):
-    server, _ = handoff
+    server, sessions = handoff
+    # One lost request: a cut stream is otherwise sent again within the same interaction (see test_recovery).
+    config = sessions.parent / "config.json"
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), stream_max_retries=0)))
     server.script = [[fakes.say("Lost")], [fakes.say("Fresh")]]
 
     def lose_reply(handler, events):
@@ -281,7 +284,9 @@ def test_interrupt_boundaries(commands, handoff, agent_mlld, gate, requests, sta
 
 
 def test_failure_stops_before_another_request(commands, handoff, monkeypatch):
-    server, _ = handoff
+    server, sessions = handoff
+    config = sessions.parent / "config.json"
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), stream_max_retries=2)))
 
     def reject(handler, events):
         fakes.send_json(handler, 400, {"error": {"message": "invalid"}})
@@ -290,7 +295,8 @@ def test_failure_stops_before_another_request(commands, handoff, monkeypatch):
     session, records = commands({}, status="failed", code=1)
     final = application_view(session)["snapshot"]["final"]
     assert final["turn"] == 0 and final["status"] == "failed" and "invalid" not in str(final)
-    assert len(server.requests) == 1
+    # A bare 400 is retried to the stream limit with the same request, then fails without a new turn.
+    assert len(server.requests) == 3 and all(request == server.requests[0] for request in server.requests)
     assert records[-1]["turn"] == 0 and records[-1]["reason"] == "failed"
 
 

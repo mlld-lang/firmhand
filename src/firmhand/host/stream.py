@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, progress, providers
 
-from . import AGENT_DIR, diagnostics, pinned_project, project
+from . import AGENT_DIR, diagnostics, failurelog, pinned_project, project
 from .connection import Stop, endpoint, provider_project
 from .exchange import DISPLAY, HOSTED, Exchange, HostedBatch, display_event, retry_event
 from .history import History, HistoryError, interpreter, redact_results
@@ -544,9 +544,16 @@ class StreamingClient(agent.StreamHost):
                 wire = planner.pure("providers/completion.mld", "transportReport", provider=self.provider.name,
                                     items=self.items[start:], body=body, error=error, stage=stage, http=status,
                                     headers=headers or {}, start=start)
-            diagnostics.save(self.h, self.pending_turn, wire, access)
+            self.link_report(diagnostics.save(self.h, self.pending_turn, wire, access))
         except (HistoryError, OSError, ValueError, TypeError, RecursionError):
             pass  # A projection failure must not replace the original provider error.
+
+    def link_report(self, saved):
+        # The private store holds the provider's words and request ID. Session files only point at it.
+        if saved:
+            store = f"trace/{self.h.name}/rejections.json"
+            self.attempt_report = {"report": {"store": store, "turn": self.pending_turn}}
+        return saved
 
     def check_request(self, body):
         model = self.cfg["model"]
@@ -834,7 +841,8 @@ class StreamTurn(WorkspaceTools):
         def sending(name, wire):
             nonlocal sent
             if name == "rejection_report":
-                return sent is not None and diagnostics.save(host.h, host.pending_turn, wire, key)
+                saved = sent is not None and diagnostics.save(host.h, host.pending_turn, wire, key)
+                return host.link_report(saved)
 
             record = json.loads(wire)
             body = record["body"]
@@ -998,6 +1006,22 @@ class StreamTurn(WorkspaceTools):
         facts["websocket"] = getattr(host, "_last_transport", None) == "websocket" and not host._ws_off
         self.facts = facts
         return {"failure": facts, "serial": self.serial}
+
+    def provider_failure(self, packet):
+        host = self.host
+        codes = {code for group in providers.CATALOG["provider_codes"].values() for code in group}
+        record = failurelog.event(packet, host.pending_turn, codes, HistoryError)
+        private, host.attempt_report = getattr(host, "attempt_report", None), None
+        if record["next"] == "recovered" or private is None:
+            private = {}
+        record["log"] = failurelog.append(host.h, record, **private)
+        host.observe("provider_failure", **record)
+        if record["next"] == "stop" and self.failure and self.failure[0] == "error" and record["log"]:
+            # A client may be remote, so name the file within the session rather than a path on this machine.
+            status, text = self.failure
+            self.failure = status, (f"{text} Stopped after {failurelog.stopped(record)}. "
+                                    f"Failure log: {failurelog.NAME}")
+        return True
 
     def retry(self, action):
         host = self.host
@@ -1262,6 +1286,8 @@ class StreamTurn(WorkspaceTools):
         if name == "pause" and self.phase == "stream" and type(packet) in (float, int) and 0 <= packet < 3600:
             host._sleep(packet)
             return True
+        if name == "provider_failure" and self.phase in ("failed", "resume", "received"):
+            return self.provider_failure(packet)
         if self.failure or not isinstance(packet, dict):
             raise HistoryError("Unexpected provider request")
         if name == "request" and self.phase == "stream" and packet == {"op": "stream"}:

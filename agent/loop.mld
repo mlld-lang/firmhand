@@ -11,7 +11,7 @@ import { @sdkBody, @sdkReply, @sdkRejection } from "./providers/copilot.mld"
 import { @complete, @digest, @failure, @tokenUsage } from "./providers/openai.mld"
 import { @apiComplete } from "./providers/completion.mld"
 import { @settings } from "./settings.mld"
-import { @retryPlan, @providerCode, @diagnose } from "./retry.mld"
+import { @retryPlan, @providerCode, @diagnose, @failureEvent } from "./retry.mld"
 import { @received, @responsePlan } from "./response.mld"
 import { @openingPlan, @commitPlan } from "./turn.mld"
 import { @advance, @recoveryNotes, @turnRoute } from "./transcript.mld"
@@ -212,7 +212,16 @@ exe @request(start, cfg, harness, services, prior, balance) = [
   let @items = @cfg.auxiliary ? @privateInput(@start.text) : (@prior.items ?? @start.items)
   let @attempted = @attempt(@start, @cfg, @harness, @services, @prior, @balance, @turn, @items)
   let @problem = @attempted.failure
-  if !@problem [ => @attempted ]
+  >> The owner logs every failed attempt for the person. None of it enters the transcript or a model request.
+  let @quiet = @services == null || @cfg.auxiliary || @cfg.diagnostic
+  let @tell = @quiet ? null : @services.provider_failure
+  let @before = @prior.retries.failures ?? 0
+  if !@problem [
+    if @tell && @before > 0 && @attempted.batch [
+      @tell({ turn: @turn, next: "recovered", attempts: @before, waited_s: @prior.retries.waited ?? 0 })
+    ]
+    => @attempted
+  ]
   let @expired = @problem.http == 401 || @problem.status == "login_rejected"
   if @expired && @canRenew [ => { stop: @renew(@prior) } ]
   let @rotate = @expired && @problem.refreshable && !@prior.refreshed && !@prior.retries.refreshed
@@ -220,9 +229,14 @@ exe @request(start, cfg, harness, services, prior, balance) = [
     @rotate => { state: { ...@prior.retries, request: null, refreshed: true }, action: { layer: "refresh" } }
     * => @retryPlan(@cfg, @problem, @prior.retries ?? {}, @now.parseTime())
   ]
-  if @plan [ => @schedule(@start, @prior, @turn, @attempted, @plan, @services) ]
+  if @plan [
+    if @tell [ @tell(@failureEvent(@turn, @problem, @plan, false, @prior.retries)) ]
+    let @counted = { ...@plan, state: { ...@plan.state, failures: @before + 1 } }
+    => @schedule(@start, @prior, @turn, @attempted, @counted, @services)
+  ]
   let @fix = @recoverRequest(@start, @prior, @items, @turn, @attempted, @problem, @services, @harness)
-  if @fix [ => { retry: @fix } ]
+  if @tell [ @tell(@failureEvent(@turn, @problem, null, @fix ? true : false, @prior.retries)) ]
+  if @fix [ => { retry: { ...@fix, retries: { ...@prior.retries, failures: @before + 1 } } } ]
   => { stop: @attempted.rejected }
 ]
 

@@ -1,5 +1,5 @@
 import { @messageSource } from "./diagnostics.mld"
-import { @display, @event, @readBlock, @progress } from "./sse.mld"
+import { @display, @event, @readBlock, @progress, @cutStream } from "./sse.mld"
 import { @rejected, @failure, @deployment, @inputText } from "./openai.mld"
 import { @mlldTool } from "../tools.mld"
 
@@ -345,7 +345,7 @@ exe @readAnthropic(stream, blocks, diagnostic, live, report = null) = [
   let @reply = loop(endless) [
     let @prior = @input ?? { index: 0, count: 0, content: [] }
     let @block = @stream == null ? @blocks[@prior.index] : @readBlock(@stream)
-    if @block == null => done { status: "interrupted" }
+    if @block == null => done @cutStream
     let @frame = @event(@block, @prior.index, { type: "invalid" })
     if !@frame => continue { ...@prior, index: @prior.index + 1 }
     if @frame.type == "error" => done @rejected(@frame, null, null, "error", @stream, @report)

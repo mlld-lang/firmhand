@@ -8,7 +8,7 @@ from legacy_fixtures import BillingReference
 
 import fakes
 from fakes import make_session, say
-from firmhand.host import stream
+from firmhand.host import failurelog, stream
 from firmhand.runtime import agent, auth, providers
 
 
@@ -86,7 +86,51 @@ def test_stale_response_after_retry_stops_before_billing_and_dispatch(client, mo
     with pytest.raises(stream.HistoryError, match="Streaming turn failed"):
         client.run_turn()
     assert len(client.sends) == 2 and client.meta["turn"] == client.meta["model_calls"] == 0
-    assert [a["op"] for a, _ in client.actions] == ["stream", "retry", "resume"]
+    assert [a["op"] for a, _ in client.actions] == ["stream", "provider_failure", "retry", "resume"]
+
+
+def failure_log(client):
+    return [json.loads(line) for line in (client.h / failurelog.NAME).read_text().splitlines()]
+
+
+def test_failed_attempts_are_logged_and_shown_to_stream_clients(client):
+    marker = "untrusted provider detail"
+    body = json.dumps({"error": {"message": marker, "code": marker}})
+    client.script = [providers.StreamInterrupted(marker), providers.HTTPStatusError(503, body, 0), "Recovered."]
+    assert client.run_turn() == ("replied", "Recovered.")
+    rows = failure_log(client)
+    assert (client.h / failurelog.NAME).stat().st_mode & 0o777 == 0o600
+    assert [(row["next"], row.get("stage"), row.get("http")) for row in rows] == [
+        ("retry", "stream", None), ("retry", "http", 503), ("recovered", None, None)]
+    assert rows[2]["outcome"] == "recovered" and rows[2]["attempts"] == 2
+    events = [data for kind, data in client.events if kind == "provider_failure"]
+    assert [event["log"] for event in events] == [{"path": failurelog.NAME, "id": row["id"]} for row in rows]
+    assert marker not in json.dumps(events) + json.dumps(rows)
+    # The client still gets its countdown event after each failure notice.
+    kinds = [kind for kind, _ in client.events if kind in ("provider_failure", "retry")]
+    assert kinds == ["provider_failure", "retry", "provider_failure", "retry", "provider_failure"]
+
+
+def test_stream_stop_names_the_attempts_and_the_log(client):
+    client.cfg["stream_max_retries"] = 2
+    client.script = [providers.StreamInterrupted("cut")] * 3
+    status, summary = client.run_turn()
+    assert status == "error" and len(client.sends) == 3
+    assert f"Stopped after 3 attempts over 1s of waiting. Failure log: {failurelog.NAME}" in summary
+    rows = failure_log(client)
+    assert [row["next"] for row in rows] == ["retry", "retry", "stop"]
+    assert rows[-1]["outcome"] == "stopped" and rows[-1]["attempts"] == 3
+    assert rows[-1]["waited_s"] == pytest.approx(sum(client.waits), abs=0.01)
+
+
+def test_stream_permanent_rejection_is_logged_once(client):
+    body = json.dumps({"error": {"code": "invalid_api_key", "message": "untrusted provider detail"}})
+    client.script = [providers.HTTPStatusError(400, body)]
+    assert client.run_turn()[0] == "error" and len(client.sends) == 1 and not client.waits
+    row, = failure_log(client)
+    assert (row["next"], row["stage"], row["http"], row["code"], row["attempts"]) == (
+        "stop", "http", 400, "invalid_api_key", 1)
+    assert "untrusted" not in json.dumps(row)
 
 
 @pytest.mark.parametrize("op", ["accept", "empty", "refused"])

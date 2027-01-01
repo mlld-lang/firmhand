@@ -33,7 +33,7 @@ from firmhand import __version__, attachments, brand, connections, inputs, mcp, 
 from firmhand.runtime import agent, auth, imagefiles, providers
 from firmhand.terminal_theme import TerminalTheme
 
-from . import accounts, export, project
+from . import accounts, export, failurelog, project
 from .application import Application, ApplicationError
 from .history import History, HistoryError
 from .toolview import ScriptViewer
@@ -1732,6 +1732,10 @@ class Terminal(ui.PasteBuffer):
             self._message(data["text"], user=True, labels=data.get("labels", ()))
         elif kind == "notice":
             self.renderer.notice(clean(data["text"]), "warn")
+        elif kind == "provider_failure":
+            # The turn's own error follows a stop and says the same, so only a continuing attempt gets a line.
+            if data["next"] in ("retry", "repair"):
+                self.renderer.notice(failurelog.describe("Provider", data), "warn")
         elif kind == "transcript_edit":
             if "turn" in data:  # Tape replay has a marker, not live token estimates.
                 self.renderer.notice(f"Working context updated · turn {data['turn']}")

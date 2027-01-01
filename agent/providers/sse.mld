@@ -44,6 +44,10 @@ exe @readBlock(stream) = [
   => @block
 ]
 
+>> The connection ended before the provider finished the response. Unlike a finished response with an
+>> unusable call, nothing was completed or billed as an answer, so the same request may be sent again.
+const @cutStream = { status: "interrupted", cut: true }
+
 exe @streamResult(opened, cfg, reader, buffered = false) = [
   if !@opened.ok [
     => { ok: true, reply: @transportFailure(@opened.error) }
@@ -53,7 +57,7 @@ exe @streamResult(opened, cfg, reader, buffered = false) = [
   let @asJson = @type.includes("application/json") || (@buffered && !@type.includes("event-stream"))
   if !@stream.ok || @asJson [
     let @raw = try @stream.text()
-    if !@raw.ok [ => { ok: true, reply: { status: "interrupted" } } ]
+    if !@raw.ok [ => { ok: true, reply: @cutStream } ]
     let @parsed = try @raw.value | @parse.strict
     => { ok: @stream.ok, status: @stream.status, headers: @stream.headers,
          body: @parsed.ok ? @parsed.value : @raw.value }
@@ -67,11 +71,11 @@ exe @streamResult(opened, cfg, reader, buffered = false) = [
   >> accepting any more events. A close-delimited provider may keep the connection open indefinitely.
   if @events.ok && (@stream.headers["content-length"] || @stream.headers["transfer-encoding"]) [
     let @tail = try @stream.text()
-    if !@tail.ok [ => { ok: true, reply: { status: "interrupted" } } ]
+    if !@tail.ok [ => { ok: true, reply: @cutStream } ]
   ]
   let @closed = @stream.close()
-  => { ok: true, reply: @events.ok ? @events.value : { status: "interrupted" },
+  => { ok: true, reply: @events.ok ? @events.value : @cutStream,
        retryAfter: @stream.headers["retry-after"] }
 ]
 
-export { @display, @event, @readBlock, @progress, @streamResult }
+export { @display, @event, @readBlock, @progress, @streamResult, @cutStream }

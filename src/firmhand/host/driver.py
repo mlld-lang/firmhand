@@ -21,7 +21,7 @@ from firmhand import hooks, session
 from firmhand.attachments import Message
 from firmhand.runtime import agent, auth, imagefiles, mlldlive, providers
 
-from . import AGENT_DIR, diagnostics, pinned_project, project
+from . import AGENT_DIR, diagnostics, failurelog, pinned_project, project
 from .application import Application
 from .connection import Connection, SetupNeeded, Stop
 from .exchange import HOSTED, INCOMPATIBLE, LAUNCHER, Exchange, HostedBatch, display_event, expected_ask, retry_event
@@ -68,6 +68,8 @@ class Driver(WorkspaceTools):
         self.bound_tag = None
         self.input_recovery = None
         self.owner = self.entry = self.final = None
+        self.attempt_report = self.failure_stop = None
+        self.failure_noted = False
         self.return_drafts = None
         self.interrupted = False
         self.project_evidence = None
@@ -550,16 +552,36 @@ class Driver(WorkspaceTools):
                     raise Stop("Invalid retry reason from agent.mld")
                 event.update(reason=reason, status=value.get("status"))
                 self.host.observe("retry", **event)
-                if not self.tui:
+                if not self.tui and not self.failure_noted:
                     self.host.log(f"{event['reason']}; retrying in {event['wait_s']:.2g}s")
+                self.failure_noted = False
                 time.sleep(min(event["wait_s"], max(0, deadline - time.monotonic())))
                 return dict(turn=turn, layer=event["layer"], attempt=event["attempt"], serial=None)
+            if name == "provider_failure":
+                return self.provider_failure(value)
             if name == "repair" and isinstance(value, dict):
                 return self.repair(value)
             if name == "pause" and type(value) in (float, int) and 0 <= value < 3600:
                 time.sleep(min(value, max(0, deadline - time.monotonic())))
                 return True
         raise Stop("Unexpected host request from agent.mld")
+
+    def provider_failure(self, value):
+        turn = self.host.meta["turn"] + 1
+        codes = {code for group in providers.CATALOG["provider_codes"].values() for code in group}
+        record = failurelog.event(value, turn, codes, Stop)
+        private, self.attempt_report = self.attempt_report, None
+        if record["next"] == "recovered" or private is None:
+            private = {}
+        # The log is written before anything is shown, so the reference in the event always resolves.
+        record["log"] = failurelog.append(self.host.h, record, **private)
+        self.failure_stop = record if record["next"] == "stop" else None
+        self.host.observe("provider_failure", **record)
+        text = failurelog.describe(self.link.provider if self.link else "ChatGPT", record)
+        self.failure_noted = bool(text) and not self.tui
+        if self.failure_noted:
+            self.host.log(text)
+        return True
 
     def open_console(self, cache, turn, *, resume=False):
         opened = self.history.pure("app/interaction.mld", "openOwner", session=self.host.h.name,
@@ -673,6 +695,11 @@ class Driver(WorkspaceTools):
             if name == "rejection_report" and self.auxiliary is None and not self.diagnostic:
                 turn = self.host.meta["turn"] + 1
                 self.report_saved = diagnostics.save(self.host.h, turn, argument, access)
+                if self.report_saved:
+                    # The private store holds the provider's words and request ID. Session files, which can be
+                    # exported, only point at it.
+                    store = f"trace/{self.host.h.name}/rejections.json"
+                    self.attempt_report = {"report": {"store": store, "turn": turn}}
                 return self.report_saved
             if name == "commit":
                 return commit(argument)
@@ -842,7 +869,8 @@ class Driver(WorkspaceTools):
                                       "elapsed_s": round(elapsed, 1)}, cwd=cwd, blocking=False)
 
     def run_turn(self, interactive=False):
-        self.report_saved = None
+        self.report_saved = self.attempt_report = self.failure_stop = None
+        self.failure_noted = False
         self.turn_started = time.monotonic()
         status = "error"
         try:
@@ -880,6 +908,10 @@ class Driver(WorkspaceTools):
             hint = (f"See `firmhand sessions diagnostics {self.host.h.name}`." if self.report_saved
                     else "Could not save private provider diagnostics.")
             summary = f"{summary} {hint}"
+        if status == "error" and self.failure_stop:
+            stopped = failurelog.stopped(self.failure_stop)
+            where = self.host.h / failurelog.NAME if self.failure_stop["log"] else "could not be written"
+            summary = f"{summary} Stopped after {stopped}. Failure log: {where}"
         return status, summary
 
     def check_login(self):

@@ -269,7 +269,7 @@ def test_native_stream_orders_completed_items_and_stops_at_terminal_event(provid
         assert provider_call("assemble", body=body) == reply
 
 
-def test_early_done_marker_never_dispatches_later_calls(launch, monkeypatch):
+def test_early_done_marker_never_dispatches_later_calls(launch, tmp_path, monkeypatch):
     server, _ = launch
     execute = Mock(side_effect=AssertionError("tool after end of stream"))
     monkeypatch.setattr(run.Driver, "tool_mlld", execute)
@@ -282,10 +282,14 @@ def test_early_done_marker_never_dispatches_later_calls(launch, monkeypatch):
             handler.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
 
     monkeypatch.setattr(fakes, "send_sse", send)
-    server.script = [[fakes.call("mlld", 1, source="show 1")]]
+    home = tmp_path / ".firmhand"
+    home.mkdir()
+    (home / "config.json").write_text(json.dumps({"stream_max_retries": 2}))
+    server.script = [[fakes.call("mlld", 1, source="show 1")]] * 3
     assert run.main() == 1
     execute.assert_not_called()
-    assert len(server.requests) == 1
+    # The cut stream is retried to its limit; the calls after the end marker never run on any attempt.
+    assert len(server.requests) == 3
 
 
 def test_catalog_aliases(provider_call):

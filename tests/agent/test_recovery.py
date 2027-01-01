@@ -8,6 +8,7 @@ import pytest
 
 import fakes
 from firmhand.host import driver as run
+from firmhand.host import failurelog
 from .support import chat, configure_api, history_events, replay_screen, terminal_client
 
 
@@ -75,6 +76,17 @@ def test_http_latency_measured_locally(launch, tmp_path, monkeypatch):
     assert [row["latency_s"] for row in rows if row["kind"] == "model_call"] == [latency]
 
 
+def retry_config(tmp_path, **settings):
+    config = tmp_path / ".firmhand" / "config.json"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(json.dumps(settings))
+
+
+def failure_log(directory):
+    path = directory / "log" / "provider-failures.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
 @pytest.mark.parametrize("kind, expected", [
     ("http", "subscription usage limit"),
     ("failed", "context window"),
@@ -107,12 +119,16 @@ def test_provider_errors_are_sanitized(launch, tmp_path, monkeypatch, capsys, ki
         original(handler, frames)
 
     monkeypatch.setattr(fakes, "send_sse", send)
-    server.script = [[fakes.call("mlld", 1, source="show 1")]]
+    call = fakes.call("mlld", 1, source="show 1")
+    server.script = [[call]] * 5
+    retried = kind in ("error", "spoofed", "unrecognized")
+    retry_config(tmp_path, stream_max_retries=2)
     execute = Mock(side_effect=AssertionError("ran a tool from a failed response"))
     monkeypatch.setattr(run.Driver, "tool_mlld", execute)
     assert run.main() == 1
     execute.assert_not_called()
-    assert len(server.requests) == {"unknown": 5, "error": 6}.get(kind, 1)
+    # Uncoded stream failures are retried, a recognized request-shape code is not. Their text never leaves.
+    assert len(server.requests) == (5 if kind == "unknown" else 3 if retried else 1)
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert expected in fakes.meta(directory)["finish_summary"]
     out, err = capsys.readouterr()
@@ -211,6 +227,8 @@ def test_rejection_does_not_copy_unquoted_input(launch, tmp_path, monkeypatch):
     server, _ = launch
     server.script = [[]]
     reject_request(server, monkeypatch, 1, 400, {"message": "Problem with marigolds in submitted data"})
+    # One rejection, one report. Retried rejections are covered by test_transient_provider_failure_*.
+    retry_config(tmp_path, stream_max_retries=0)
     assert run.main(["-p", "Some marigolds."]) == 1
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     report, = run.diagnostics.read(directory)
@@ -275,9 +293,13 @@ def test_report_storage_failure_does_not_retry(launch, tmp_path, monkeypatch):
 
 def reject_request(server, monkeypatch, at, status, error):
     original = fakes.send_sse
+    rejected = []
 
     def send(handler, events):
-        if len(server.requests) != at:
+        # A real rejection answers an identical retry the same way. Only a repaired request gets through.
+        if len(server.requests) == at:
+            rejected.append(server.requests[-1])
+        if server.requests[-1] not in rejected:
             return original(handler, events)
         if status == "response.failed":
             return original(handler, [{"type": status, "response": {"error": error}}])
@@ -516,6 +538,192 @@ def test_image_rejection_stops_without_images(launch, monkeypatch):
     assert len(server.requests) == 1
 
 
+EVENT_FIELDS = {"turn", "attempt", "stage", "http", "code", "next", "layer", "retry", "limit", "wait_s",
+                "attempts", "waited_s", "log"}
+LOG_FIELDS = (EVENT_FIELDS - {"log"}) | {"id", "timestamp", "outcome", "report"}
+
+
+def fail_requests(server, monkeypatch, kind, numbers, marker, code=None):
+    original = fakes.send_sse
+
+    def send(handler, events):
+        if len(server.requests) not in numbers:
+            return original(handler, events)
+        error = {"message": marker, "code": code or marker}
+        if kind == "http400":
+            return fakes.send_json(handler, 400, {"error": error}, {"x-request-id": "req_failure123"})
+        if kind == "failed":
+            return original(handler, [{"type": "response.failed", "response": {"error": error}}])
+        frames = list(events)
+        frames.pop()
+        original(handler, frames)
+
+    monkeypatch.setattr(fakes, "send_sse", send)
+
+
+def observed(monkeypatch):
+    events = []
+    observe = run.agent.SessionHost.observe
+
+    def record(self, kind, **data):
+        if kind == "provider_failure":
+            events.append(data)
+        observe(self, kind, **data)
+
+    monkeypatch.setattr(run.agent.SessionHost, "observe", record)
+    return events
+
+
+@pytest.mark.parametrize("kind, stage", [("cut", "stream"), ("failed", "stream"), ("http400", "http")])
+def test_transient_provider_failure_recovers(launch, tmp_path, monkeypatch, capsys, kind, stage):
+    server, store = launch
+    marker = "untrusted provider detail"
+    execute = Mock(return_value="one result")
+    monkeypatch.setattr(run.Driver, "tool_mlld", execute)
+    events = observed(monkeypatch)
+    fail_requests(server, monkeypatch, kind, (2, 3), marker)
+    partial = [fakes.call("mlld", 2, source="show 2")]
+    server.script = [[fakes.call("mlld", 1, source="show 1")], partial, partial, [fakes.say("Recovered.")]]
+    assert run.main() == 0
+    # Neither the tool that already ran nor a call from a cut response runs because of a retry.
+    execute.assert_called_once()
+    assert len(server.requests) == 4 and server.requests[1] == server.requests[2] == server.requests[3]
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    assert "Recovered." in json.dumps(fakes.transcript(directory))
+    path = directory / "log" / "provider-failures.jsonl"
+    assert path.stat().st_mode & 0o777 == 0o600
+    rows = failure_log(directory)
+    assert [row["next"] for row in rows] == ["retry", "retry", "recovered"]
+    assert [row.get("attempt") for row in rows] == [1, 2, None]
+    assert all(row["turn"] == 2 and set(row) <= LOG_FIELDS for row in rows)
+    assert all(row["stage"] == stage and row["layer"] == "stream" and row["wait_s"] > 0 for row in rows[:2])
+    assert [row["retry"] for row in rows[:2]] == [1, 2]
+    assert [row["limit"] for row in rows[:2]] == [12, 12]
+    assert rows[2]["outcome"] == "recovered" and rows[2]["attempts"] == 2
+    assert rows[2]["waited_s"] == pytest.approx(rows[0]["wait_s"] + rows[1]["wait_s"], abs=0.01)
+    # The provider's words stay in the private diagnostics store. The log only says where that report is.
+    report = {"store": f"trace/{directory.name}/rejections.json", "turn": 2}
+    assert [row.get("report") for row in rows] == ([None] * 3 if kind == "cut" else [report, report, None])
+    assert [row.get("http") for row in rows] == ([400, 400, None] if kind == "http400" else [None] * 3)
+    assert not any("code" in row for row in rows)
+    # Each event is the log line's public part, and points at that line.
+    assert len(events) == 3 and all(set(event) <= EVENT_FIELDS for event in events)
+    assert [event["log"] for event in events] == [{"path": "log/provider-failures.jsonl", "id": row["id"]}
+                                                   for row in rows]
+    for event, row in zip(events, rows):
+        assert all(row[key] == value for key, value in event.items() if key != "log")
+    out, err = capsys.readouterr()
+    token = store.load.return_value["accounts"]["original"]["access_token"]
+    text = path.read_text()
+    # Session files can be exported: the request ID stays in the private report the line points to.
+    private = [marker, "Compute a number.", "instructions", "show 1", "req_failure123", token]
+    assert not any(value in text for value in private)
+    assert marker not in out + err
+    assert "retrying in" in err and "log/provider-failures.jsonl" in err
+    assert all(marker.encode() not in item.read_bytes() for item in directory.rglob("*") if item.is_file())
+
+
+@pytest.mark.parametrize("kind, message", [
+    ("cut", "stream ended before a complete response"),
+    ("failed", "provider reported a failed response"),
+    ("http400", "request failed (HTTP 400)"),
+])
+def test_transient_provider_failure_exhausts(launch, tmp_path, monkeypatch, kind, message):
+    server, _ = launch
+    retry_config(tmp_path, stream_max_retries=3)
+    requests = 4
+    execute = Mock(side_effect=AssertionError("ran a tool from a failed response"))
+    monkeypatch.setattr(run.Driver, "tool_mlld", execute)
+    events = observed(monkeypatch)
+    fail_requests(server, monkeypatch, kind, range(1, 20), "untrusted provider detail")
+    server.script = [[fakes.call("mlld", 1, source="show 1")]] * 6
+    assert run.main() == 1
+    execute.assert_not_called()
+    assert len(server.requests) == requests and all(r == server.requests[0] for r in server.requests)
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    summary = fakes.meta(directory)["finish_summary"]
+    assert message in summary and f"Stopped after {requests} attempts over" in summary
+    assert str(directory / "log" / "provider-failures.jsonl") in summary
+    rows = failure_log(directory)
+    assert [row["next"] for row in rows] == ["retry"] * (requests - 1) + ["stop"]
+    assert [row["attempt"] for row in rows] == list(range(1, requests + 1))
+    assert [(row["layer"], row["retry"], row["limit"]) for row in rows[:-1]] == [("stream", n, 3) for n in (1, 2, 3)]
+    # The waits back off: each is about twice the one before.
+    assert all(1.5 < later["wait_s"] / earlier["wait_s"] < 2.5 for earlier, later in zip(rows, rows[1:-1]))
+    last = rows[-1]
+    assert last["outcome"] == "stopped" and last["attempts"] == requests and "wait_s" not in last
+    assert last["waited_s"] == pytest.approx(sum(row["wait_s"] for row in rows[:-1]), abs=0.01)
+    assert events[-1]["next"] == "stop" and events[-1]["log"]["id"] == last["id"]
+    assert "untrusted" not in json.dumps(events)
+
+
+@pytest.mark.parametrize("kind, code", [
+    ("http400", "content_policy_violation"), ("failed", "insufficient_quota"), ("failed", "invalid_request_error"),
+    ("http400", "invalid_prompt"), ("failed", "invalid_prompt"),
+])
+def test_recognized_provider_rejection_stops_at_once(launch, tmp_path, monkeypatch, kind, code):
+    server, _ = launch
+    fail_requests(server, monkeypatch, kind, range(1, 20), "untrusted provider detail", code)
+    server.script = [[fakes.say("must not arrive")]] * 3
+    assert run.main() == 1
+    assert len(server.requests) == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    row, = failure_log(directory)
+    assert row["next"] == "stop" and row["code"] == code and row["attempts"] == row["attempt"] == 1
+    assert row["outcome"] == "stopped" and row["waited_s"] == 0
+    assert "Stopped after 1 attempt." in fakes.meta(directory)["finish_summary"]
+
+
+def test_terminal_shows_failed_attempts_and_the_log(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    retry_config(tmp_path, stream_max_retries=1)
+    fail_requests(server, monkeypatch, "cut", (1, *range(3, 20)), "untrusted provider detail")
+    server.script = [[fakes.say("lost")], [fakes.say("Recovered.")]] + [[fakes.say("lost")]] * 6
+    with terminal_client() as (send, expect):
+        send(b"Check\r")
+        seen = expect(b"Recovered.", final=True)
+        assert b"Provider stream failed: attempt 1, stream retry 1 of 1; retrying in" in seen
+        # The notice can wrap between words at this width.
+        assert b"log/provider-failures.jsonl" in seen and b"(pf_" in seen
+        send(b"Again\r")
+        seen = expect(b"Stopped after 2 attempts over 0s of waiting.")
+        assert b"Provider stream failed: attempt 1, stream retry 1 of 1; retrying in" in seen
+        assert b"stream ended before a complete response arrived." in seen
+        seen = expect(b"provider-failures.jsonl")
+        assert b"Failure" in seen
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    rows = [row for row in failure_log(directory) if row["turn"] <= 2]
+    assert [row["next"] for row in rows] == ["retry", "recovered", "retry", "stop"]
+
+
+def test_failure_log_refuses_a_shared_file(tmp_path):
+    record = {"turn": 1, "attempt": 1, "stage": "stream", "next": "stop", "attempts": 1, "waited_s": 0}
+    path = tmp_path / failurelog.NAME
+    assert failurelog.append(tmp_path, record) == {"path": failurelog.NAME, "id": failure_log(tmp_path)[0]["id"]}
+    assert path.stat().st_mode & 0o777 == 0o600
+    path.chmod(0o644)
+    assert failurelog.append(tmp_path, record) is None and len(failure_log(tmp_path)) == 1
+    path.unlink()
+    path.symlink_to(tmp_path / "elsewhere")
+    assert failurelog.append(tmp_path, record) is None and not (tmp_path / "elsewhere").exists()
+
+
+@pytest.mark.parametrize("change", [
+    {"stage": "untrusted provider detail"}, {"code": "untrusted provider detail"}, {"http": "400"}, {"turn": 2},
+    {"next": "wait"}, {"layer": "other"}, {"wait_s": float("inf")}, {"message": "untrusted provider detail"},
+])
+def test_failure_event_keeps_only_the_fixed_vocabulary(change):
+    value = {"turn": 1, "attempt": 1, "stage": "http", "http": 400, "code": "invalid_prompt", "next": "retry",
+             "layer": "stream", "retry": 1, "limit": 2, "wait_s": 0.2}
+    codes = {"invalid_prompt"}
+    assert failurelog.event(value, 1, codes, run.Stop) == value
+    if "message" in change:
+        assert failurelog.event({**value, **change}, 1, codes, run.Stop) == value
+    else:
+        with pytest.raises(run.Stop):
+            failurelog.event({**value, **change}, 1, codes, run.Stop)
+
+
 def test_native_retry_policy(provider_call):
     def retry(function, **args):
         return provider_call(function, module="./retry.mld", **args)
@@ -535,6 +743,53 @@ def test_native_retry_policy(provider_call):
     assert retry("retryPlan", cfg=cfg, failure=failure, previous=state, clock=clock) is None
     cfg["retry_budget_s"] = 0.1
     assert retry("retryPlan", cfg=cfg, failure=failure, previous={}, clock=clock) is None
+    # The default stream schedule backs off to a minute a try and gives up after about five minutes.
+    cfg = provider_call("settings", module="./settings.mld", options={"model": "gpt-6.1-sol"}, prices={}, host={})
+    assert (cfg["request_max_retries"], cfg["stream_max_retries"], cfg["retry_budget_s"]) == (4, 12, None)
+    cut = {"status": "interrupted", "cut": True}
+    state, waits = {}, []
+    for n in range(12):
+        plan = retry("retryPlan", cfg=cfg, failure=cut, previous=state, clock=clock)
+        assert plan["action"] == {"layer": "stream", "attempt": n + 1, "max_retries": 12, "fallback": False,
+                                  "wait_s": plan["event"]["wait_s"]}
+        waits.append(plan["event"]["wait_s"])
+        state = plan["state"]
+    assert waits == pytest.approx([min(60, 0.2 * 2 ** n) for n in range(12)])
+    assert 270 < sum(waits) < 300 and state["waited"] == pytest.approx(sum(waits))
+    assert retry("retryPlan", cfg=cfg, failure=cut, previous=state, clock=clock) is None
+    advised = {"layer": "stream", "status": "rate_limit", "after": 90}
+    assert retry("retryPlan", cfg=cfg, failure=advised, previous={}, clock=clock)["event"]["wait_s"] == 90
+    assert retry("retryPlan", cfg={**cfg, "retry_budget_s": 1}, failure=cut,
+                 previous={"waited": 0.9}, clock=clock) is None
+    assert retry("retryPlan", cfg=cfg, failure=cut, previous={"waited": 3599.9},
+                 clock=clock) is None
+    # A finished response with an unusable call is not a cut stream: sending it again would only repeat it.
+    stops = [{"status": "interrupted"}, {"status": "failed", "category": "provider", "code": "insufficient_quota"},
+             {"status": "failed", "category": "provider", "permanent": True},
+             {"status": "failed", "category": "http", "http": 400, "permanent": True},
+             {"status": "failed", "category": "provider", "code": "server_overloaded"},
+             {"status": "failed", "category": "provider", "repair": {"edit": True, "images": False}},
+             {"status": "failed", "category": "http", "http": 400, "repair": {"edit": False, "images": True}},
+             {"status": "failed", "category": "http", "http": 400, "code": "invalid_request_error"},
+             {"status": "failed", "category": "http", "http": 422},
+             {"status": "failed", "category": "http", "http": 404},
+             {"status": "context_full"}, {"status": "usage_limit"}, {"status": "failed", "category": "transport"},
+             {"status": "failed", "category": "http", "http": 400, "code": "invalid_prompt"},
+             {"status": "failed", "category": "provider", "code": "invalid_prompt"},
+             {"kind": "http", "http": 400}, {"kind": "http", "http": 422}]
+    for stop in stops:
+        assert retry("retryPlan", cfg=cfg, failure=stop, previous={}, clock=clock) is None, stop
+    # A bare 400 and an uncoded stream failure follow the same schedule as a cut stream.
+    for bare in [{"status": "failed", "category": "http", "http": 400}, {"status": "failed", "category": "provider"}]:
+        state, again = {}, []
+        for n in range(12):
+            plan = retry("retryPlan", cfg=cfg, failure=bare, previous=state, clock=clock)
+            assert (plan["action"]["layer"], plan["action"]["attempt"], plan["action"]["max_retries"]) == (
+                "stream", n + 1, 12)
+            again.append(plan["event"]["wait_s"])
+            state = plan["state"]
+        assert again == pytest.approx(waits)
+        assert retry("retryPlan", cfg=cfg, failure=bare, previous=state, clock=clock) is None
     for message, category in [("invalid certificate", "certificate"), ("policy denied", "policy"),
                               ("other private text", "transport")]:
         error = retry("transportFailure", error={"message": message})
@@ -764,11 +1019,13 @@ def test_refresh_reuses_concurrent_login_rotation(launch, monkeypatch):
 ])
 def test_explicit_reasoning_rejection_only(launch, tmp_path, monkeypatch, diagnostic, repair):
     server, _ = launch
+    retry_config(tmp_path, stream_max_retries=2)
     server.script = [[fakes.say("First answer.")], [], [fakes.say("Recovered.")], [fakes.say("Later.")]]
     original = fakes.send_sse
 
     def reject(handler, events):
-        if len(server.requests) == 2:
+        # Only a repaired request gets through: the plain retries of an uncoded 400 are rejected again.
+        if len(server.requests) >= 2 and server.requests[-1] == server.requests[1]:
             return fakes.send_json(handler, 400, {"error": {"message": diagnostic}})
         return original(handler, events)
 
@@ -776,7 +1033,7 @@ def test_explicit_reasoning_rejection_only(launch, tmp_path, monkeypatch, diagno
     assert run.main() == 0
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert run.main(["--resume", directory.name, "-p", "Follow up."]) == (0 if repair else 1)
-    assert len(server.requests) == (3 if repair else 2)
+    assert len(server.requests) == (3 if repair else 4)
     assert "enc0" in str(server.requests[1]["input"])
     assert ("enc0" in str(fakes.transcript(directory))) != repair
     if repair:

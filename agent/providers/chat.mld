@@ -1,5 +1,5 @@
 import { @messageSource } from "./diagnostics.mld"
-import { @display, @event, @readBlock, @progress } from "./sse.mld"
+import { @display, @event, @readBlock, @progress, @cutStream } from "./sse.mld"
 import { @mlldTool } from "../tools.mld"
 import { @chatOptions, @chatExtra } from "./chat_options.mld"
 import { @rejected, @failure, @deployment, @inputText, @messageText, @pick } from "./openai.mld"
@@ -292,7 +292,8 @@ exe @wireChat(state, calls, reply) = [
 exe @finishChat(state, done, diagnostic, live) = [
   >> Some compatible servers omit [DONE]; a tool call always needs an explicit finish reason.
   let @calls = @state.slots.mx.keys.map(@state.slots[@item]).sortBy(@item.index)
-  if !@state.finish && (!@done || @calls.length) [ => { status: "interrupted" } ]
+  if !@state.finish && !@done [ => @cutStream ]
+  if !@state.finish && @calls.length [ => { status: "interrupted" } ]
   let @msg = {
     content: @state.text, refusal: @state.refused, tool_calls: @calls,
     "reasoning_content"?: @state.reason, "reasoning_details"?: @state.details.length ? @state.details : null

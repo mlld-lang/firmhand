@@ -221,10 +221,10 @@ def test_unaccepted_stream_never_commits_tools(launch, tmp_path, monkeypatch, ca
     server, _ = launch
     observed = []
     observe(monkeypatch, lambda kind, data: observed.append((kind, data)))
-    if ending == "idle":
-        home = tmp_path / ".firmhand"
-        home.mkdir()
-        (home / "config.json").write_text(json.dumps({"stream_idle_timeout_ms": 150}))
+    home = tmp_path / ".firmhand"
+    home.mkdir()
+    settings = {"stream_idle_timeout_ms": 150} if ending == "idle" else {}
+    (home / "config.json").write_text(json.dumps({**settings, "stream_max_retries": 1}))
     marker = "discarded-stream-data"
     closed = threading.Event()
 
@@ -248,11 +248,15 @@ def test_unaccepted_stream_never_commits_tools(launch, tmp_path, monkeypatch, ca
             wait_for_close(handler, closed)
 
     monkeypatch.setattr(fakes, "send_sse", send)
-    server.script = [[fakes.call("mlld", 1, source='output "bad" to "bad.txt"')], [fakes.say("Unexpected")]]
+    call = fakes.call("mlld", 1, source='output "bad" to "bad.txt"')
+    server.script = [[call], [call], [fakes.say("Unexpected")]]
     assert run.main() == 1
     if ending == "idle":
         assert closed.wait(1)
-    assert not Path("bad.txt").exists() and len(server.requests) == 1
+    # A cut stream is requested again, unchanged, and neither attempt may commit the call it carried. A response
+    # that finished with an unusable call, or a refusal, is not resent.
+    assert not Path("bad.txt").exists() and len(server.requests) == (2 if ending in ("truncated", "idle") else 1)
+    assert server.requests[0] == server.requests[-1]
     out, err = capsys.readouterr()
     assert ("declined" if ending == "refused" else "stream ended") in err
     assert_only_provisional(marker, observed, out, err)
@@ -412,13 +416,15 @@ def test_chat_unaccepted_tools(chat_api, monkeypatch, tmp_path, capsys, ending):
     monkeypatch.setattr(fake, "_sse", send)
     chat_api.script = [{"content": marker, "tool_calls": [("mlld", {"source": 'output "bad" to "bad.txt"'})]},
                        {"content": "Accepted."}]
-    assert run.main() == (0 if ending == "retry" else 1)
+    # A body cut short of its framing is a cut stream: it is sent again like an explicit transient error.
+    resent = ending in ("retry", "truncated")
+    assert run.main() == (0 if resent else 1)
     out, err = capsys.readouterr()
     assert not Path("bad.txt").exists()
     assert_only_provisional(marker, observed, out, err)
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert all(marker.encode() not in f.read_bytes() for f in directory.rglob("*") if f.is_file())
-    if ending == "retry":
+    if resent:
         first, second = chat_api.requests
         assert first == second and out.strip() == "Accepted."
         assert fakes.meta(directory)["model_calls"] == 1
@@ -512,13 +518,15 @@ def test_anthropic_discard_unaccepted_blocks(messages_api, monkeypatch, tmp_path
     monkeypatch.setattr(fake, "_sse", send)
     tool = fake.tool_use("mlld", 1, source='output "bad" to "bad.txt"')
     messages_api.script = [[fake.thinking(marker, marker), fake.text(marker), tool], [fake.text("Accepted.")]]
-    assert run.main() == (0 if ending == "overloaded" else 1)
+    # A stream that ends before its stop event is sent again like an explicit transient error.
+    resent = ending in ("overloaded", "missing_stop")
+    assert run.main() == (0 if resent else 1)
     out, err = capsys.readouterr()
     assert not Path("bad.txt").exists()
     assert_only_provisional(marker, observed, out, err)
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert all(marker.encode() not in f.read_bytes() for f in directory.rglob("*") if f.is_file())
-    if ending == "overloaded":
+    if resent:
         first, second = messages_api.requests
         assert first == second and out.strip() == "Accepted."
         assert fakes.meta(directory)["model_calls"] == 1

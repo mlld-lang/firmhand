@@ -594,11 +594,38 @@ setting error does not trigger that repair. Repairs retry only a changed request
 out of model history. A successful retry checkpoints the repaired context.
 
 Transient network and 5xx failures allow `request_max_retries` (default 4); HTTP 408/409, temporary rate limits
-and explicit transient stream errors allow `stream_max_retries` (default 5). These counters apply to one model
+and explicit transient stream errors allow `stream_max_retries` (default 12). These counters apply to one model
 request. An unclassified 429 needs `Retry-After` to qualify.
+A stream that ends before the provider finishes the response, and a stream failure that carries no recognized
+code, are also stream retries: nothing from such a response is dispatched, so the same request is sent again.
+A finished response with an unusable tool call is not retried. In the terminal, line chat, headless and
+standalone runs, an HTTP 400 with no recognized code and no applicable repair is a stream retry too: identical
+requests have succeeded moments later. A 400 or stream error with a recognized code, such as `invalid_prompt`,
+still stops at once. Web and ACP keep their own handling of HTTP 400.
 Subscription exhaustion, quota and context errors are terminal even with retry advice. Without server advice,
-waits start at 0.2 seconds and double with ±10% jitter. `retry_budget_s` optionally caps cumulative waits for
-that request. Ctrl-C cancels a wait. Failed attempts do not add transcript items, turns or token charges.
+waits start at 0.2 seconds and double with ±10% jitter up to 60 seconds, about five minutes for the default 12
+stream retries. Server advice is honored even above that cap. `retry_budget_s` optionally caps cumulative waits
+for that request, and one request never waits an hour. Ctrl-C cancels a wait. Failed attempts do not add
+transcript items, turns or token charges.
+
+### Provider failure log
+
+Every failed provider attempt in a terminal, line chat, headless, web or ACP session adds one JSON line to
+`log/provider-failures.jsonl` in the session directory, created for the owner only (mode 0600). A line has an
+`id`, a `timestamp`, the `turn`, the `attempt` within this request, the `stage` (`http`, `stream` or
+`transport`), the `http` status and allowlisted `code` if any, and `next`: `retry` (with `layer`, `retry`,
+`limit` and `wait_s`), `repair`, or `stop` (with `attempts`, `waited_s` and `outcome: "stopped"`). A request
+that succeeds after failures adds a closing line with `next: "recovered"`, `outcome: "recovered"`, `attempts`
+and `waited_s`. The log never holds credentials, request bodies, prompt text, provider messages or request
+IDs. When the private diagnostics store above saved a report for the attempt, the line's `report` names that
+store and turn instead.
+
+The same fields, without `report`, go to the interfaces as one `provider_failure` event per line, with a `log`
+reference (`path` within the session and the line's `id`). The terminal prints a notice, `--json` output and
+the web event stream carry the event, and the final error says how many attempts were made, over how long, and
+where the log is. ACP clients get the existing retry notice and that final error. None of this is added to the
+transcript or sent to the model. `direct.sh` and plain `mlld agent.mld` apply the same retries but have no
+session owner to write the log or show the event.
 
 Run `uv run pytest -q --real-mlld tests/agent` with mlld installed. Tests compare requests, replies and tool arguments
 against Python reference behavior using loopback fake providers and a mocked Copilot bridge.

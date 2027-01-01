@@ -50,14 +50,16 @@ def test_http_retries_end_without_spending_the_stream_budget(runner):
 
 
 @pytest.mark.parametrize("edited", [False, True])
-def test_interrupted_stream_has_five_reconnections_and_preserves_input(runner, edited):
+def test_interrupted_stream_has_twelve_reconnections_and_preserves_input(runner, edited):
     mod, agent, waits, events, sends, script = runner
     agent.edited_pending = edited
-    script([mod.StreamInterrupted("cut")] * 6)
+    script([mod.StreamInterrupted("cut")] * 13)
     assert agent.run_turn()[0] == "error"
-    assert len(sends) == 6 and all(items == sends[0] for items in sends)
-    assert waits == pytest.approx([.2, .4, .8, 1.6, 3.2], rel=.11)
-    assert all(e["layer"] == "stream" and e["max_retries"] == 5 for k, e in events if k == "retry")
+    assert len(sends) == 13 and all(items == sends[0] for items in sends)
+    # Waits double to a one-minute cap, about five minutes in all.
+    assert waits == pytest.approx([min(60, .2 * 2 ** n) for n in range(12)], rel=.11)
+    assert all(wait <= 60 for wait in waits) and 240 < sum(waits) < 300
+    assert all(e["layer"] == "stream" and e["max_retries"] == 12 for k, e in events if k == "retry")
 
 
 def test_unrelated_stream_validation_keeps_its_retry_budget(runner):

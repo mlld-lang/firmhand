@@ -82,10 +82,21 @@ exe @transportFailure(error) = [
   => { status: "failed", category: @category }
 ]
 
+>> A native reply has no kind. A cut stream, an uncoded stream failure and a bare HTTP 400 dispatched nothing,
+>> and identical requests have succeeded moments later, so the same request is sent again on the stream
+>> schedule. A recognized code, a repairable rejection or a finished response with an unusable call is not
+>> retried here, and capacity without advice still stops: the provider asked for no more traffic.
+exe @nativeLayer(failure) = [
+  if @failure.status == "interrupted" && @failure.cut == true [ => "stream" ]
+  if @failure.status != "failed" || @failure.code != null || @failure.permanent || @failure.repair [ => null ]
+  let @stream = @failure.category == "provider" && @failure.http == null
+  => @stream || @failure.http == 400 ? "stream" : null
+]
+
 >> Request retries reuse the open authentication batch. A reconnect, refresh or new stream starts a new one.
 exe @retryLayer(cfg, failure, counters) = [
   if @failure.layer [ => @failure.layer ]
-  if !@failure.kind [ => null ]
+  if !@failure.kind [ => @nativeLayer(@failure) ]
   let @kind = @failure.kind
   let @http = @failure.http
   let @advised = @failure.after != null
@@ -156,11 +167,14 @@ exe @delayPlan(failure, previous, clock, limit, budget, deadline) = [
   if @limit != null && @count > @limit [ => null ]
   let @base = @prior.delay ?? 0.2
   let @jitter = 0.9 + (@clock.nanos % 1000000) / 5000000
-  let @wait = @failure.after ?? (@base * @jitter)
+  >> Only provider advice may exceed the cap: a long outage should cost a try a minute, not an hour's wait.
+  let @cap = 60
+  let @backoff = @base * @jitter > @cap ? @cap : @base * @jitter
+  let @wait = @failure.after ?? @backoff
   let @total = (@previous.waited ?? 0) + @wait
   >> Never shorten server advice to squeeze in another try before the host deadline.
   if (@deadline != null && @total >= @deadline) || (@budget != null && @total > @budget) [ => null ]
-  let @next = { count: @count, delay: @count > 32 ? @base : @base * 2 }
+  let @next = { count: @count, delay: @base * 2 > @cap ? @cap : @base * 2 }
   let @counters = { ...@previous, [@layer]: @next, waited: @total }
   let @reason = match @failure.status [
     "network" => "network error"
@@ -173,4 +187,29 @@ exe @delayPlan(failure, previous, clock, limit, budget, deadline) = [
   => { state: @counters, event: @event }
 ]
 
-export { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure, @retryPlan, @delayPlan }
+>> What a person or a UI may learn about one failed attempt: fixed names and numbers, never provider text.
+exe @failureEvent(turn, failure, plan, repaired, previous) = [
+  let @status = @failure.http
+  let @http = @status.isNumber() && @status >= 400 && @status <= 599 && @status % 1 == 0 ? @status : null
+  let @offline = @failure.status == "network" || ["network", "auth"].includes(@failure.kind)
+  let @hostSide = ["transport", "certificate", "policy"]
+  let @onHost = @hostSide.includes(@failure.category)
+  let @stage = match [
+    @offline || @onHost => "transport"
+    @http != null => "http"
+    * => "stream"
+  ]
+  let @attempt = (@previous.failures ?? 0) + 1
+  let @base = { turn: @turn, attempt: @attempt, stage: @stage, "http"?: @http,
+                "code"?: @providerCode(@failure.code).code }
+  if @plan [
+    let @act = @plan.action
+    let @counts = { "retry"?: @act.attempt, "limit"?: @act.max_retries }
+    => { ...@base, ...@counts, next: "retry", layer: @act.layer, wait_s: @act.wait_s ?? 0 }
+  ]
+  if @repaired [ => { ...@base, next: "repair" } ]
+  => { ...@base, next: "stop", attempts: @attempt, waited_s: @previous.waited ?? 0 }
+]
+
+export { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure, @retryPlan, @delayPlan,
+         @failureEvent }

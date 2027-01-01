@@ -318,6 +318,8 @@ def test_tui_interrupt_retry_after_tool(launch, monkeypatch):
         send(b"Begin.\r")
         expect(b"Get number")
         expect(b"429")
+        # The failure notice names the status before the wait starts. Interrupt the countdown itself.
+        expect(b"Retrying in")
         send(b"\x03")
         expect(b"Interrupted.")
         # The launcher warns about workspace changes before the inbox settles old submissions.

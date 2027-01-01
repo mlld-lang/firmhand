@@ -172,6 +172,9 @@ def test_interrupted_stream(commands, handoff):
 
 
 def test_failed_stream(commands, handoff, monkeypatch):
+    config = handoff[1].parent / "config.json"
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), stream_max_retries=2)))
+
     def reject(handler, events):
         fakes.send_json(handler, 400, {"error": {"message": "private diagnostic"}})
 
@@ -180,7 +183,8 @@ def test_failed_stream(commands, handoff, monkeypatch):
     rows = compare(session, records[0]["instance"])
     assert [row["kind"] for row in rows] == ["session_started", "input_accepted", "final", "session_ended"]
     assert rows[-2]["status"] == "failed" and rows[-2]["reason"] == "failed"
-    assert len(handoff[0].requests) == 1 and "private diagnostic" not in str(rows)
+    # A bare 400 and its retries up to the stream limit. None of them adds a row or a turn.
+    assert len(handoff[0].requests) == 3 and "private diagnostic" not in str(rows)
 
 
 def test_missing_receipt_cannot_become_success(pending_session, agent_mlld):

@@ -1840,7 +1840,7 @@
       const data = await request("advanced");
       if (!active(body)) return;
       const values = data.values, nodes = {};
-      const defaults = { request_max_retries: 4, stream_max_retries: 5, stream_idle_timeout_ms: 300000 };
+      const defaults = { request_max_retries: 4, stream_max_retries: 12, stream_idle_timeout_ms: 300000 };
       const number = (key, title, detail, word = "") => {
         const node = textBox(values[key] ?? defaults[key] ?? "", "number", "");
         node.setAttribute("aria-label", title);
@@ -2032,7 +2032,7 @@
       const fields = {};
       const numbers = new Set(["bash_timeout_s", "retry_budget_s", "request_max_retries", "stream_max_retries",
         "stream_idle_timeout_ms", "context_window", "max_output_tokens"]);
-      const defaults = { request_max_retries: 4, stream_max_retries: 5, stream_idle_timeout_ms: 300000 };
+      const defaults = { request_max_retries: 4, stream_max_retries: 12, stream_idle_timeout_ms: 300000 };
       let network = values.unbounded_connection_retries ?? true;
       const entry = (key, title, detail, placeholder = "", word = "") => {
         const node = textBox(values[key] ?? defaults[key] ?? "", numbers.has(key) ? "number" : "text", placeholder);

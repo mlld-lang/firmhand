@@ -367,7 +367,8 @@ def test_message_rejection_merged_tool(launch, tmp_path, monkeypatch, claude):
         server, provider = fake.FakeChat([first, failure]), run.providers.CHAT
     monkeypatch.setattr(run.Driver, "tool_mlld", Mock(return_value="ok"))
     with contextlib.closing(server) as api:
-        configure_api(tmp_path, monkeypatch, provider, api.url, model="fixture")
+        # One rejection, one report. Retried rejections are covered in test_recovery.
+        configure_api(tmp_path, monkeypatch, provider, api.url, model="fixture", stream_max_retries=0)
         assert run.main() == 1
         assert len(api.requests) == 2
     directory, = (tmp_path / ".firmhand/sessions").iterdir()
@@ -380,7 +381,8 @@ def test_message_rejection_merged_tool(launch, tmp_path, monkeypatch, claude):
 def test_chat_rejection_line_chat(launch, tmp_path, monkeypatch, capsys):
     error = {"message": "Invalid role.", "param": "messages[0].role", "request_id": "req_linechat"}
     with contextlib.closing(fake.FakeChat([("error", 400, {"error": error})])) as api:
-        configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="fixture")
+        # One rejection, one report. Retried rejections are covered in test_recovery.
+        configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="fixture", stream_max_retries=0)
         chat(monkeypatch, "Hello.\n")
         assert len(api.requests) == 1
     directory, = (tmp_path / ".firmhand/sessions").iterdir()
@@ -502,9 +504,11 @@ def test_anthropic_no_unfinished_tool(launch, tmp_path, monkeypatch, stop):
     entry = ("cut", blocks) if stop == "cut" else (blocks, stop)
     execute = Mock(side_effect=AssertionError("ran a tool from an unfinished Claude response"))
     monkeypatch.setattr(run.Driver, "tool_mlld", execute)
-    with contextlib.closing(fake.FakeAnthropic([entry])) as api:
-        configure_api(tmp_path, monkeypatch, run.providers.ANTHROPIC, api.url, model="claude-haiku-4-5")
-        assert run.main() == 1 and len(api.requests) == 1
+    with contextlib.closing(fake.FakeAnthropic([entry] * 2)) as api:
+        configure_api(tmp_path, monkeypatch, run.providers.ANTHROPIC, api.url, model="claude-haiku-4-5",
+                      stream_max_retries=1)
+        # A cut stream is sent once more here; a response that finished without its tool is not.
+        assert run.main() == 1 and len(api.requests) == (2 if stop == "cut" else 1)
         assert "thinking" not in api.requests[0] and api.requests[0]["max_tokens"] == 64000
         execute.assert_not_called()
 
@@ -568,7 +572,8 @@ def setup_sdk(tmp_path, monkeypatch, **options):
 
 @pytest.mark.parametrize("unsafe", [False, True])
 def test_copilot_private_rejection(launch, tmp_path, monkeypatch, capsys, unsafe):
-    bridge = setup_sdk(tmp_path, monkeypatch)
+    # One rejection, one report. Retried rejections are covered in test_recovery.
+    bridge = setup_sdk(tmp_path, monkeypatch, stream_max_retries=0)
     calls = []
     path = "events[2].data.arguments"
 
@@ -612,8 +617,8 @@ def test_copilot_host_protocol(launch, tmp_path, monkeypatch):
     from firmhand.runtime import copilot
 
     # A transient failure triggers the timer, but a bare SDK 400 must not request history rollback.
-    bridge = setup_sdk(tmp_path, monkeypatch)
-    failures = iter([503, 400])
+    bridge = setup_sdk(tmp_path, monkeypatch, stream_max_retries=2)
+    failures = iter([503, 400, 400, 400])
 
     def sdk(operation, body=None):
         if operation == "status":
@@ -642,8 +647,9 @@ def test_copilot_host_protocol(launch, tmp_path, monkeypatch):
     directory, = (tmp_path / ".firmhand/sessions").iterdir()
     assert "HTTP 400" in fakes.meta(directory)["finish_summary"]
     assert len(executions) == 1
-    # SDK, pause, SDK plus the console gates, input receipts and lifecycle acknowledgements.
-    assert len(results) == len(set(results)) == 13
+    # Four SDK calls behind the console gate, each reporting its failure, and three retry pauses (one for the 503,
+    # two stream retries for the bare 400), plus input receipts and lifecycle acknowledgements. No repair.
+    assert len(results) == len(set(results)) == 25
     assert not receipts
 
 
