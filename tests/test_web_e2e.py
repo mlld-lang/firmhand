@@ -703,7 +703,7 @@ def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_pa
         srv.close()
 
 
-def test_web_e2e_the_page_an_error_names_can_be_opened(tmp_path, isolated_home, chrome_page):
+def test_web_e2e_provider_errors_do_not_publish_private_text_or_links(tmp_path, isolated_home, chrome_page):
     from test_failures import failing
     from test_runtime import serve
     api, url = serve(failing(402, {"error": {"message": "Add credits at https://example.com/credits."}}, []))
@@ -722,10 +722,11 @@ def test_web_e2e_the_page_an_error_names_can_be_opened(tmp_path, isolated_home, 
         })()""")
         chrome_page.wait_for("Boolean(document.querySelector('.receipt.err'))")
         links = chrome_page.eval("[...document.querySelectorAll('.receipt.err a')].map(a => [a.href, a.target])")
-        assert links == [["https://example.com/credits", "_blank"]]         # the full stop is not part of the link
+        assert links == []
         said = "(() => { const r = document.querySelector('.receipt.err').cloneNode(true); "
         said += "r.querySelector('.again')?.remove(); return r.textContent; })()"     # less its "Try again"
-        assert chrome_page.eval(said).endswith("credits.")
+        receipt = chrome_page.eval(said)
+        assert "HTTP 402" in receipt and "Add credits" not in receipt and "example.com" not in receipt
         assert "Not resent" in chrome_page.eval("document.querySelector('.receipt.uncertain').textContent")
     finally:
         httpd.shutdown()

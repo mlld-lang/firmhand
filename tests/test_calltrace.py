@@ -5,6 +5,7 @@ import json
 from http.server import BaseHTTPRequestHandler
 
 from fakes import load_runtime, make_session, say, send_json, send_sse, stream_events, shell_script
+from firmhand.host import diagnostics
 from firmhand.runtime import calltrace
 from test_runtime import serve
 
@@ -53,7 +54,9 @@ def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut
     for n in r.requests:                                       # exactly the bytes that went over the wire
         assert r.check(n) and json.dumps(r.body(n), separators=(",", ":"), ensure_ascii=False).encode() == sent[n - 1]
     first = r.responses[1][0]
-    assert not first["ok"] and first["status"] == 503 and "overloaded" in first["error"]
+    assert not first["ok"] and first["status"] == 503 and "error" not in first
+    report, = diagnostics.read(h)
+    assert report["http"] == 503 and "overloaded" in report["message"]
     assert r.requests[2]["keep"] == r.requests[2]["items"] and r.requests[2]["add"] == []   # the retry: same list
     assert r.output(4)[1]["content"][0]["text"] == "done " + "很长" * 3000      # nothing cut
     journal = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
