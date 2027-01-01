@@ -105,8 +105,8 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' && github.workflow == 'CI' &&
           github.ref == 'refs/heads/main' && inputs.candidate_mlld && env.CAN_BUILD == 'true'
-        # Reviewed mlld main through #762, including #760 live imports and callback scope.
-        run: echo 'MLLD_REV=8b40a74ffd507878ab7c9611ead11338220497d6' >> "$GITHUB_ENV"
+        # Reviewed mlld main through #772: foreground observation and #771 redacted status.
+        run: echo 'MLLD_REV=8a57c28efcb7dbdcb3be131ea1dbb8410acce208' >> "$GITHUB_ENV"
       # Forks can read main's cache. Share only the executable, never the checkout or Cargo build tree.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: binary
