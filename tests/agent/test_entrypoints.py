@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import fakes
@@ -215,6 +216,11 @@ def test_in_process_print_and_terminal_fork_share_verified_history(launch, tmp_p
 
 def test_live_check_exercises_real_native_loop_in_temporary_workspace(launch, tmp_path, monkeypatch, capsys):
     from firmhand import cli
+
+    # macOS commonly supplies /var while the session owner sees /private/var.
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(alias))
     server, store = launch
     store.active.return_value = {"subject": "test", "refresh_token": True}
     monkeypatch.setattr(cli.auth, "list_models", lambda *_: [{"slug": "gpt-5"}])

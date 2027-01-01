@@ -1627,7 +1627,8 @@ def live_check(store, preset, model, effort, task):
             events.update(data)
 
     with tempfile.TemporaryDirectory(prefix="firmhand-check-") as td:
-        directory, work = Path(td) / "20000101-000000-000000", Path(td) / "work"
+        root = Path(td).resolve(strict=True)
+        directory, work = root / "20000101-000000-000000", root / "work"
         directory.mkdir()
         work.mkdir()
         (work / "check_token.txt").write_text("ok\n", encoding="utf-8")
