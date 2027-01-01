@@ -238,8 +238,9 @@ class Responses:
         agent.sending(body, "input")
         ws = _wsclient()
         try:
-            return agent.ws_reader(self.ws_responses(agent, url, headers, body))
+            return agent.ws_reader(self.ws_responses(agent, url, headers, body, token))
         except ws.HandshakeError as exc:
+            agent.report_rejection(None, "handshake", exc.body, status=exc.status, headers=exc.headers, access=token)
             if exc.status in (401, 429) or exc.status >= 500:
                 raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
             agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).")
@@ -270,7 +271,7 @@ class Responses:
         auto = rules["automatic"]
         return host == auto["host"] and bool(re.match(auto["model"], slug))
 
-    def ws_responses(self, agent: Any, url: str, headers: dict[str, str], body: dict[str, Any]):
+    def ws_responses(self, agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], token: str | None):
         """Yield a response with committed input or a parent awaiting explicit tool results."""
         ws_mod = _wsclient()
         with _SocketTracker(agent) as tracker:
@@ -288,7 +289,8 @@ class Responses:
             watch = _StallWatch(tracker, stall_timeout(agent))
             try:
                 agent._steer = steering.offer
-                ws.send_json(request)
+                sent = request
+                ws.send_json(sent)
                 watch.start()
                 while True:
                     try:
@@ -318,9 +320,16 @@ class Responses:
                                 agent.tool_steered(committed)
                                 tools = False
                             elif final is not None:
+                                # An automatic steer continuation has no client-side response.create body.
+                                sent = None
                                 yield final, committed, None
                                 items, final = [], None
-                        agent._on_stream(kind, d)
+                        if kind in ("response.failed", "error"):
+                            rejection = d.get("response") if kind == "response.failed" else d
+                            agent.report_rejection(sent, kind, rejection, access=token)
+                        else:
+                            agent._on_stream(kind, d)
+
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
                             items.append((int(d.get("output_index", len(items))), d["item"]))
                         elif kind in ("response.completed", "response.incomplete"):
@@ -346,7 +355,8 @@ class Responses:
                         items, final, tools = [], None, True
                         watch = _StallWatch(tracker, stall_timeout(agent)).start()
                         try:
-                            ws.send_json({**request, "previous_response_id": steering.parent, "input": delta})
+                            sent = {**request, "previous_response_id": steering.parent, "input": delta}
+                            ws.send_json(sent)
                         except (ws_mod.Closed, OSError) as exc:
                             raise StreamInterrupted("WebSocket tool continuation interrupted") from exc
 
@@ -774,6 +784,7 @@ class Anthropic:
                     finally:
                         agent._resp = None
         except anthropic.APIStatusError as exc:
+            agent.report_rejection(wire, "http", exc.body, status=exc.status_code, access=token)
             body = json.dumps(exc.body) if isinstance(exc.body, (dict, list)) else str(exc.body or exc.message)
             raise HTTPStatusError(exc.status_code, body, _retry_after(getattr(exc.response, "headers", None))) from None
         except anthropic.APITimeoutError:
@@ -876,8 +887,8 @@ class Copilot(Chat):
                 agent._on_stream("progress", {})
 
         try:
-            result = self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
-                                         check=agent._check_cancel)
+            result = self.bridge.request("call", dict(body, private_report=True), timeout=response_timeout(agent),
+                                         notify=notify, check=agent._check_cancel)
             result = agent.sdk_reply(result)
             if not result.get("refusal"):
                 text = result["output"].get("content")
@@ -887,6 +898,8 @@ class Copilot(Chat):
                 agent._on_stream("response.completed", {})
             return result
         except copilot.CopilotError as exc:
+            if exc.rejection:
+                agent.report_rejection(body, "sdk", exc.rejection, status=exc.rejection.get("http"))
             agent._check_cancel()
             raise HTTPStatusError(exc.status, str(exc)) from None
         finally:

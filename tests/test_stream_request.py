@@ -10,7 +10,7 @@ from fakes import FakeResponses, call, make_session, say
 from firmhand import copilot_bridge
 from firmhand.runtime import copilot, providers
 from firmhand.runtime.agent import Cancelled
-from firmhand.host import stream as adapter
+from firmhand.host import diagnostics, stream as adapter
 from firmhand.host.history import History, HistoryError
 from firmhand.host.stream import StreamingClient
 from firmhand.runtime.calltrace import mark_cache_points
@@ -277,7 +277,8 @@ def test_chat_generated_ids_reserve_later_ids_and_pair_results(tmp_path, stream)
 
 
 def test_chat_rebuilds_in_mlld_after_gateway_rejects_options(tmp_path, monkeypatch):
-    srv = FakeChat([("error", 400, {"error": {"message": "unsupported stream_options"}}),
+    error = dict(message="unsupported stream_options", param="messages[1].content", request_id="req_first")
+    srv = FakeChat([("error", 400, {"error": error}),
                     ("json", {"content": "done"})])
     try:
         root = make_session(tmp_path, srv.url, provider="openai-chat", auth="none", model="gpt-6",
@@ -289,6 +290,9 @@ def test_chat_rebuilds_in_mlld_after_gateway_rejects_options(tmp_path, monkeypat
         assert first == dict(retry, stream_options={"include_usage": True})
         assert "stream_options" not in retry and retry["temperature"] == 0.25
         assert type(retry["max_completion_tokens"]) is int
+        row, = diagnostics.read(root)
+        assert row["request_id"] == "req_first" and row["input"]["transcript_index"] == 0
+        assert row["input_count"] == len(first["messages"]) and "req_first" not in str(retry)
     finally:
         srv.close()
 
@@ -327,6 +331,27 @@ def test_anthropic_native_history_and_cache_points(tmp_path, model, effort, mark
     assert len(body["messages"][4]["content"]) == 2 and body["messages"][5]["role"] == "user"
     assert body.get("output_config") == ({"effort": effort} if effort == "high" else None)
     assert client.items == before
+
+
+def test_anthropic_rejection_maps_merged_results(tmp_path, monkeypatch):
+    error = dict(code="invalid_request_error", param="messages[4].content[1].tool_use_id",
+                 message="Invalid field.", request_id="req_merged")
+    srv = FakeAnthropic([("error", 400, {"error": error})])
+    try:
+        monkeypatch.setenv("FH_ANTHROPIC_KEY", "fake")
+        root = make_session(tmp_path, srv.url, provider="anthropic", api_key_env="FH_ANTHROPIC_KEY",
+                            model="claude-opus-5")
+        client = StreamingClient(root)
+        client.start()
+        client.before_submit()
+        anthropic_history(client)
+        assert client.run_turn()[0] == "error"
+        request, = srv.requests
+        row, = diagnostics.read(root)
+        assert row["input_count"] == len(request["messages"]) and row["wire_type"] == "string"
+        assert row["input"] == dict(kind="user", index=4, transcript_index=6)
+    finally:
+        srv.close()
 
 
 def test_anthropic_traced_breakpoints_match_wire(tmp_path, monkeypatch):
@@ -404,6 +429,7 @@ def test_copilot_delivers_validated_answer_once_with_login_only_at_bridge(tmp_pa
             if operation == "status":
                 return {"authenticated": True, "login": "fixture-user"}
             assert operation == "call" and body.pop("expected_login") == "fixture-user"
+            assert body.pop("private_report") is True
             assert "stream" not in body and traced == [(body, "events")]
             assert body["events"][-1]["data"]["content"].endswith("hello")
             kwargs["notify"]({"event": "progress"})
@@ -418,6 +444,27 @@ def test_copilot_delivers_validated_answer_once_with_login_only_at_bridge(tmp_pa
                     ("response.output_item.done", {}), ("response.completed", {})]
     assert client.meta["input_tokens"] == 8 and client.meta["last_context_tokens"] == 99
     assert client.cfg["context_window"] == 50000
+
+
+def test_copilot_rejection_maps_imported_events_privately(tmp_path):
+    client = copilot_client(tmp_path)
+    calls = []
+
+    class Bridge:
+        def request(self, operation, body=None, **kwargs):
+            if operation == "status":
+                return {"authenticated": True, "login": "fixture-user"}
+            calls.append(body)
+            raise copilot_bridge.service_error(dict(statusCode=403, param="events[0].data.content",
+                                                    requestId="req_copilot", message="Policy violation."))
+
+    client.provider.bridge = Bridge()
+    status, message = client.submit("hello")
+    assert status == "error" and "Policy violation" not in message
+    assert len(calls) == 1 and calls[0]["private_report"]
+    row, = diagnostics.read(client.h)
+    assert row["stage"] == "sdk" and row["request_id"] == "req_copilot"
+    assert row["input"]["transcript_index"] == 0 and row["wire_type"] == "string"
 
 
 def test_copilot_stream_rejects_missing_chunks_before_dispatch(tmp_path):

@@ -1,4 +1,4 @@
-import { @save, @read, @image } from @firmhand/session
+import { @save, @read, @image, @rejection_report } from @firmhand/session
 import { @workspaceStart } from "./workspace-start.mld"
 import { @openSession } from "./session.mld"
 import { @openProject, @checkProject, @recordProject, @proof } from "./project-owner.mld"
@@ -16,7 +16,7 @@ const @start = @openSession(@initial, { ...@data, projectRecord: @record }, @sav
 
 llm @firmhand(prompt, config) = [
   let @harness = @mx.llm.harness
-  => @drive({ ...@start, projectPolicy: @policy }, @harness, null)
+  => @drive({ ...@start, projectPolicy: @policy, report: @rejection_report }, @harness, null)
 ]
 const @result = @firmhand(@start.questions[0], { tools: [@scripts] })
 => { ...@result, session: @data.id }

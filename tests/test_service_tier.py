@@ -9,6 +9,7 @@ import pytest
 from fake_ws import FakeResponsesWS
 from fakes import FakeResponses, load_runtime, make_session, meta, say, send_json
 from firmhand import session
+from firmhand.host import diagnostics
 from fakes import native_request
 from firmhand.runtime import providers
 from test_connections import add, post, state
@@ -108,7 +109,9 @@ def test_rejected_tier_does_not_retry_downgrade_or_switch_credentials(tmp_path, 
     assert len(requests) == 1 and requests[0]["service_tier"] == "priority"
     assert headers == ["Bearer " + ("fixture-plan-token" if auth == "chatgpt" else "fixture-api-key")]
     assert json.loads((h / "config.json").read_text())["service_tier"] == "priority"
-    assert "service_tier priority is not supported" in meta(h)["finish_summary"]
+    assert "service_tier priority is not supported" not in meta(h)["finish_summary"]
+    row, = diagnostics.read(h)
+    assert row["http"] == 400 and row["param"] == "service_tier" and row["wire_type"] == "string"
 
 
 @pytest.mark.parametrize("default", [None, "priority"])

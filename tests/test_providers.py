@@ -9,6 +9,7 @@ import pytest
 from fake_providers import FakeAnthropic, FakeChat, text, thinking, tool_use
 from fakes import convert_view, expected_prompt, load_runtime, make_session, meta, transcript
 from firmhand import session
+from firmhand.host import diagnostics
 from firmhand.host.stream import StreamingClient
 from fakes import native_request, result_row
 from firmhand.runtime import providers
@@ -82,7 +83,9 @@ def test_rejected_effort_preserves_the_selection_and_earlier_thinking(tmp_path, 
     assert json.loads((h / "config.json").read_text())["reasoning_effort"] == "xhigh"
     blocks = [b for item in transcript(h) if item.get("role") == "assistant" for b in item["content"]]
     assert thinking("Keep this reasoning.", "valid-sig") in blocks
-    assert message in meta(h)["finish_summary"]
+    assert message not in meta(h)["finish_summary"] and "HTTP 400" in meta(h)["finish_summary"]
+    row, = diagnostics.read(h)
+    assert row["type"] == "invalid_request_error" and row["turn"] == 2
 
 
 def test_a_rejected_thinking_signature_is_stripped_and_the_turn_retried(tmp_path, monkeypatch):

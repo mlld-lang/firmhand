@@ -1,4 +1,4 @@
-"""A lossless record of what the model was sent and what came back, cheap enough to keep for every call.
+"""A record of model requests, successful outputs and failure status, cheap enough to keep for every call.
 
 The trace lives outside every directory the model reads or edits (trace_dir()): it holds the context the model
 removed, so the model must not be able to look it up there. Two files:
@@ -8,7 +8,7 @@ removed, so the model must not be able to look it up there. Two files:
         {"n": 7, "kind": "request", "ts": ..., "turn": 5, "frame": h, "key": "input", "keep": 41, "add": [h, ...],
          "items": 43, "sha": ..., "bytes": ...}
         {"n": 7, "kind": "response", "ts": ..., "ok": true, "latency_s": ..., "output": [h, ...], "usage": {...}}
-        {"n": 8, "kind": "response", "ts": ..., "ok": false, "status": 429, "error": "<the whole error body>"}
+        {"n": 8, "kind": "response", "ts": ..., "ok": false, "status": 429, "error_type": "HTTPStatusError"}
                      per context edit, the hashes it removed, added (what the model wrote) and the list after it:
         {"kind": "edit", "ts": ..., "turn": 9, "when": "mid-turn", "removed": [h, ...], "added": [h, ...], "after": [...]}
                      and notes about a request, such as a streamed reasoning summary:

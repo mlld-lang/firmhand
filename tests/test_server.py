@@ -1421,7 +1421,8 @@ def test_streaming_controller_uses_native_tool_plans_and_turn_limits(project, mo
         if method == "process" and params.get("hostModules") == {}:
             probes.append(req.id)
         if method == "execute" and params["filepath"].endswith("display.mld"):
-            assert params["hostModules"] == {"@firmhand/provider": {"sending": ["wire"]}}
+            callbacks = {"sending": ["wire"], "rejection_report": ["wire"]}
+            assert params["hostModules"] == {"@firmhand/provider": callbacks}
             preflight.append((self, req.id))
             posts.append((params["payload"]["provider"], params["tape"]))
         if method == "execute" and params["filepath"].endswith("hosted-agent.mld"):

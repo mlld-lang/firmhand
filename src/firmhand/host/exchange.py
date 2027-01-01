@@ -35,7 +35,7 @@ HOST_FUNCTIONS = {
     "open_batch": ["wire"], "save_result": ["packet"], "turn_facts": ["turn"], "commit": ["plan"],
 }
 HOSTED = Interface("hosted-agent.mld", HOST_MODULE, HOST_FUNCTIONS)
-DISPLAY = Interface("hosted-display.mld", "@firmhand/provider", {"sending": ["wire"]})
+DISPLAY = Interface("hosted-display.mld", "@firmhand/provider", {"sending": ["wire"], "rejection_report": ["wire"]})
 INCOMPATIBLE = ("Incompatible mlld: install a build with hostModules, @http.stream and host_session.author "
                 "(mlld-lang/mlld#762 or later), or set FIRMHAND_MLLD_BIN to its path.")
 

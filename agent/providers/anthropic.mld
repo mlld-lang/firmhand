@@ -118,12 +118,14 @@ exe @wireBlock(block) = [
   => @block
 ]
 
+exe @appendNative(messages, row, system, extra) = [
+  let @parts = @row.content
+  let @clean = @parts.isArray() ? { ...@row, content: @parts.filter(@sendable(@item)).map(@wireBlock(@item)) } : @row
+  => @clean.content ? @joinResults(@messages, @clean) : @messages
+]
+
 exe @nativeMessages(items, system) = [
-  let @clean = for @row in @items [
-    let @parts = @row.content
-    => @parts.isArray() ? { ...@row, content: @parts.filter(@sendable(@item)).map(@wireBlock(@item)) } : @row
-  ]
-  let @rows = @clean.filter(@item.content).reduce(@joinResults(@acc, @item), [])
+  let @rows = @items.reduce(@appendNative(@acc, @item, @system, false), [])
   let @messages = for @msg in @rows [
     let @next = @mx.for.index + 1
     let @allowed = @system && (@next == @rows.length || @rows[@next].role == "assistant")
@@ -161,6 +163,9 @@ exe @modelFlags(cfg) = [
 
 >> Thinking, text and tool blocks can share a message. Cache markings never change block positions.
 exe @anthropicSource(report, index, parts) = [
+  if @report.cfg.provider_history [
+    => @messageSource(@report.items, @index, @parts, "content", @appendNative, null, false)
+  ]
   let @flags = @modelFlags(@report.cfg)
   => @messageSource(@report.items, @index, @parts, "content", @append, @flags.system, false)
 ]

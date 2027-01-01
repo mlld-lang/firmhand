@@ -29,6 +29,21 @@ if @event.module != "@firmhand/session" || @event.requestId != 1 || !@event.call
   bail "Unexpected standalone session callback"
 ]
 const @receipt = { requestId: 1, callId: @event.callId, labels: [".untrusted"] }
+if @event.function == "rejection_report" [
+  >> Run storage separately: a missing or unsafe trace must not interrupt recovery or advance the tape.
+  if @input.cli.diagnostic == true [
+    let @wire = @event.args.wire
+    if !@wire.isString() || @wire.length > 3072 [ bail "Invalid report" ]
+    let @record = @wire | @parse.strict
+    let @path = @input.env.MLLD_FIRMHAND_REPORT
+    let @rows = @path ? <@path> : []
+    if !@rows.isArray() || @rows.length > 16 || @rows.some(!@item.isObject()) [ bail "Invalid reports" ]
+    let @prior = @rows.length == 16 ? [@rows[0], ...@rows.slice(2)] : @rows
+    => [...@prior, { ...@record, timestamp: @now.parseTime().seconds }]
+  ]
+  show "diagnostic reply"
+  => { method: "host:result", id: 2, params: { ...@receipt, value: true } }
+]
 if @event.function == "image" [
   let @arg = @event.args
   >> A command in the agent project's sandbox cannot write the user's session directory.

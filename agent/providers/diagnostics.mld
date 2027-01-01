@@ -7,7 +7,8 @@ exe @field(value) = [
   let @rootName = @value.split(".")[0].split("[")[0]
   let @roots = ["input", "tools", "model", "instructions", "reasoning", "include", "stream", "max_output_tokens",
                 "messages", "system", "max_tokens", "max_completion_tokens", "stream_options", "tool_choice",
-                "temperature", "reasoning_effort", "thinking", "output_config", "events", "prompt", "effort"]
+                "temperature", "reasoning_effort", "thinking", "output_config", "events", "prompt", "effort",
+                "service_tier"]
   let @keys = ["content", "type", "role", "name", "id", "text", "image_url", "call_id", "encrypted_content",
                "summary", "arguments", "output", "effort", "parameters", "description", "strict", "detail",
                "tool_calls", "tool_call_id", "function", "url", "reasoning_content", "reasoning_details", "input",
@@ -114,7 +115,9 @@ exe @location(report, rootName, path) = [
 ]
 
 exe @recordRejection(report, body, stage, http, headers) = [
-  let @error = @body.isObject() ? (@body.error ?? @body) : @body
+  let @entry = @body.isArray() && @body.length == 1 ? @body[0] : @body
+  let @envelope = @entry.isObject() ? @entry : {}
+  let @error = @envelope.error ?? @entry
   let @fields = @error.isObject() ? @error : {}
   let @raw = @error.isString() ? @error : @fields.message
   let @shortCode = @error.isString() ? @providerCode(@error).code : null
@@ -125,17 +128,20 @@ exe @recordRejection(report, body, stage, http, headers) = [
   let @wire = @report.body | @pretty
   let @lower = @wire.toLowerCase()
   let @message = @shortCode ? null : @explanation(@raw, @lower, @path)
-  let @id = @headers["x-request-id"] ?? @headers["request-id"] ?? @fields.request_id ?? @body.request_id
+  let @id = @headers["x-request-id"] ?? @headers["request-id"] ?? @fields.request_id ?? @envelope.request_id
   let @valid = @id.isString() && @id.match(/^(req[_-][a-zA-Z0-9_-]{1,80}|[0-9a-fA-F-]{32,36})$/)
   let @request = @valid && !@lower.includes(@id.toLowerCase()) ? @id : (@id == null ? null : "withheld")
   let @code = @protocolCode(@fields.code ?? @shortCode)
   let @type = @fields.type == "error" && @stage == "error" ? null : @protocolCode(@fields.type)
-  let @sent = @wireType(@report.body, @path)
+  let @sent = @report.body == null ? null : @wireType(@report.body, @path)
   let @rootName = @stage == "sdk" ? "events" : (@report.body.messages.isArray() ? "messages" : "input")
-  let @origin = @location(@report, @rootName, @path)
+  let @origin = @report.body == null ? null : @location(@report, @rootName, @path)
+  >> A keyed standalone launch has no credential-aware storage callback to check free text for echoes.
+  let @blind = @report.cfg.directKey || @report.body == null
   let @record = { provider: @report.provider, stage: @stage, http: @http, code: @code, type: @type,
-                  message: @message, param: @path, wire_type: @sent, input_count: @report.body[@rootName].length,
-                  input: @origin, request_id: @request } | @pretty
+                  message: @blind && @message ? "withheld" : @message, param: @path, wire_type: @sent,
+                  input_count: @report.body[@rootName].length, input: @origin,
+                  request_id: @blind && @request ? "withheld" : @request, "turn"?: @report.cfg.reportTurn } | @pretty
   => @report.save(@record)
 ]
 

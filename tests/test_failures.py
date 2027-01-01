@@ -10,6 +10,7 @@ import pytest
 
 from fakes import load_runtime, make_session, meta, say, send_json, send_sse, stream_events
 from firmhand import cli, session
+from firmhand.host import diagnostics
 from test_runtime import serve
 
 
@@ -48,27 +49,32 @@ def run_against(tmp_path, handler, **config):
 
 @pytest.mark.parametrize("status, body, expected", [
     (401, {"error": {"message": "Incorrect API key provided: sk-te****1234.", "code": "invalid_api_key"}},
-     ["did not accept the API key (HTTP 401): Incorrect API key provided", "$OPENAI_API_KEY", "firmhand login"]),
+     ["did not accept the API key (HTTP 401)", "$OPENAI_API_KEY", "firmhand login"]),
     (402, {"error": {"message": "Add credits at https://example.com/credits", "code": 402}},
-     ["no credit or quota left (HTTP 402): Add credits at https://example.com/credits"]),
+     ["no credit or quota left (HTTP 402)"]),
     (403, [{"error": {"message": "User location is not supported.", "status": "FAILED_PRECONDITION"}}],
-     ["refused the request (HTTP 403): User location is not supported."]),
+     ["refused the request (HTTP 403)"]),
     (404, {"error": {"message": "The model `x` does not exist.", "code": "model_not_found"}},
      ["does not know the model", "/model"]),
     # LiteLLM wraps the service's own body in its message, with blank lines and a note of its own
     (402, {"error": {"message": 'litellm.APIError: APIError: OpenAIException - {"error":{"message":"You have '
                                 'exceeded your monthly quota","code":"quota_exceeded"}}\n\n\nLiteLLM: model group '
                                 "'gw/gpt@x' failed with the error above. No fallback was attempted."}},
-     ["no credit or quota left (HTTP 402): You have exceeded your monthly quota."]),
+     ["no credit or quota left (HTTP 402)"]),
 ])
-def test_a_rejected_call_is_told_in_words_with_the_services_own_message(tmp_path, status, body, expected):
+def test_a_rejected_call_has_guidance_without_the_services_own_message(tmp_path, status, body, expected):
     hits = []
     rc, summary = run_against(tmp_path, failing(status, body, hits), api_key_env="OPENAI_API_KEY")
     assert rc == 1 and len(hits) == 1
     assert summary.startswith("127.0.0.1 ")                    # who answered
     for words in expected:
         assert words in summary
-    assert "{" not in summary                                   # the body itself stays in the trace
+    assert "Provider rejected the request." in summary
+    assert not any(s in summary for s in ("{", "Incorrect", "example.com", "User location", "monthly quota", "`x`"))
+    row, = diagnostics.read(tmp_path / "session")
+    assert row["http"] == status and "sk-te" not in str(row)
+    if status == 403:
+        assert row["message"] == "User location is not supported."
 
 
 def test_a_failing_service_is_reported_once_the_retry_budget_is_spent(tmp_path):
@@ -77,7 +83,10 @@ def test_a_failing_service_is_reported_once_the_retry_budget_is_spent(tmp_path):
     rc, summary = run_against(tmp_path, failing(502, page, hits), retry_budget_s=1.0)
     assert rc == 1 and len(hits) == 3
     assert summary.startswith("127.0.0.1 is failing (HTTP 502), still after retrying for")
-    assert summary.endswith(": 502 Bad Gateway.")
+    assert "502 Bad Gateway" not in summary
+    rows = diagnostics.read(tmp_path / "session")
+    assert len(rows) == len(hits) and all(row["http"] == 502 for row in rows)
+    assert "nginx" not in str(rows)
 
 
 def test_without_a_wait_budget_http_errors_still_have_a_retry_count(tmp_path):
@@ -160,7 +169,9 @@ def test_a_reply_cut_off_and_retried_is_on_the_screen_once(tmp_path):
     assert renderer.retrying is None
 
 
-def test_a_message_that_ends_with_a_link_gets_no_full_stop_after_it(tmp_path):
+def test_a_service_link_is_masked_even_in_offline_diagnostics(tmp_path):
     body = {"error": {"message": "Add credits at https://example.com/credits"}}
     rc, summary = run_against(tmp_path, failing(402, body, []))
-    assert summary.endswith("https://example.com/credits")
+    assert rc == 1 and "example.com" not in summary
+    row, = diagnostics.read(tmp_path / "session")
+    assert "example.com" not in str(row) and "withheld" in row["message"]
