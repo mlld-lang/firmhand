@@ -25,7 +25,7 @@ from . import AGENT_DIR, diagnostics, failurelog, pinned_project, project, rejec
 from .application import Application
 from .connection import Connection, SetupNeeded, Stop
 from .exchange import HOSTED, INCOMPATIBLE, LAUNCHER, Exchange, HostedBatch, display_event, expected_ask, retry_event
-from .history import History, HistoryError
+from .history import History, HistoryError, HistoryUnavailable
 from .sessions import SESSION_ID, conversation, has_history, native_context, pending_prefix, resume, status_facts
 from .transfer import base_tag
 from .workspace import WorkspaceTools, bind_session, witness_checkpoint
@@ -621,10 +621,19 @@ class Driver(WorkspaceTools):
             outcome = receipt["outcome"]
             entry = self.entry["receipt"]
             client = "json" if self.printing and self.printing.json else "terminal"
-            with conversation(self.host.cfg["mlld_bin"], self.host.h) as reader:
-                final = reader.client_final(self.owner["cache"], client, entry)
-            if any(final[key] != outcome[key] for key in ("instance", "interaction", "submission",
-                                                          "turn", "status", "reason")):
+            facts = ("instance", "interaction", "submission", "turn", "status", "reason")
+            try:
+                with conversation(self.host.cfg["mlld_bin"], self.host.h) as reader:
+                    final = reader.client_final(self.owner["cache"], client, entry)
+            except HistoryUnavailable:
+                # Machine output promises a confirmed frame. A person still gets the answer this owner has
+                # already recorded: a reader that did not answer says nothing against it.
+                if client == "json":
+                    raise
+                final = {key: outcome[key] for key in facts}
+                self.notice("Could not confirm this prompt's recorded outcome in time. Its answer was saved and "
+                            "the session can be resumed.")
+            if any(final[key] != outcome[key] for key in facts):
                 raise Stop("Inconsistent console outcome.")
             self.final = final
             self.owner = receipt["owner"]

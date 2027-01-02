@@ -18,6 +18,10 @@ class HistoryError(Exception):
     pass
 
 
+class HistoryUnavailable(HistoryError):
+    """The reader did not answer. Nothing was learned about the tape, neither good nor bad."""
+
+
 def interpreter():
     binary = shutil.which(os.environ.get("FIRMHAND_MLLD_BIN") or "mlld")
     if not binary:
@@ -80,11 +84,11 @@ class History:
         try:
             frame = self.live.request(method, **params).wait(timeout_s, on_wait=self.on_wait)
         except TimeoutError:
-            raise HistoryError(f"Session history request timed out after {timeout_s}s ({method})") from None
+            raise HistoryUnavailable(f"Session history request timed out after {timeout_s}s ({method})") from None
         except ConnectionError:
-            raise HistoryError(f"Lost connection to mlld while accessing session history ({method})") from None
+            raise HistoryUnavailable(f"Lost connection to mlld while accessing session history ({method})") from None
         except OSError:
-            raise HistoryError(f"Session history unavailable ({method})") from None
+            raise HistoryUnavailable(f"Session history unavailable ({method})") from None
         if "error" in frame:
             # RPC errors can quote the record that was refused.
             raise HistoryError(f"Cannot access session history ({method})")
