@@ -33,6 +33,15 @@ exe @expired(body) = [
   => @codes.includes(@code)
 ]
 
+>> The subscription endpoint answers a lapsed access token with this bare 400, not with a 401 or a code.
+>> Nothing else about it says so, so the shape is matched exactly and only ever earns one renewal.
+exe @lapsed(body) = [
+  if !@body.isObject() [ => false ]
+  let @error = @body.error
+  if !@error.isObject() [ => false ]
+  => @error.message == "Bad Request" && @error.code == null && @error.type == null && @error.param == null
+]
+
 exe @failure(body, http, advice) = [
   let @error = @body.isObject() ? (@body.error ?? @body) : @body
   let @fields = @error.isObject() ? @error : {}
@@ -319,7 +328,7 @@ exe @complete(cfg, items) = [
     if @refused.held [
       let @facts = @sentFacts(@owner, @url, @refused)
     ]
-    => @refused
+    => @r.status == 400 && @lapsed(@r.body) ? { ...@refused, lapsed: true } : @refused
   ]
   let @elapsed = @end.seconds - @start.seconds + (@end.nanos - @start.nanos) / 1000000000
   let @reply = @r.reply ?? @assemble(@r.body, @cfg.diagnostic, @r, @owner.report)

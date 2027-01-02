@@ -393,6 +393,19 @@ def test_chat_rejection_line_chat(launch, tmp_path, monkeypatch, capsys):
     assert report["input"] == {"index": 0, "transcript_index": None, "kind": "system"}
 
 
+def test_bare_400_renews_no_login_for_a_keyed_provider(launch, tmp_path, monkeypatch):
+    _, store = launch
+    lapsed = {"error": {"message": "Bad Request", "type": None, "code": None, "param": None}, "status": 400}
+    with contextlib.closing(fake.FakeChat([("error", 400, lapsed)] * 2)) as api:
+        configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="fixture", rejection_max_retries=1)
+        assert run.main() == 1
+        # Only the subscription endpoint answers a lapsed login this way. Here it is an ordinary code-less 400.
+        assert len(api.requests) == 2 and not store.access_token.called
+    directory, = (tmp_path / ".firmhand/sessions").iterdir()
+    rows = [json.loads(line) for line in (directory / "log/provider-failures.jsonl").read_text().splitlines()]
+    assert [(row["next"], row.get("layer")) for row in rows] == [("retry", "stream"), ("stop", None)]
+
+
 def test_chat_gateway_fallback_without_key(launch, tmp_path, monkeypatch):
     with contextlib.closing(fake.FakeChat([("error", 400, {"error": "stream_options"}), {"content": "OK"}])) as api:
         home = tmp_path / ".firmhand"

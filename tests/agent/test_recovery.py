@@ -947,6 +947,91 @@ def test_error_store_is_bounded(tmp_path):
                             "stream_events": 2, "last_events": ["response.created"]}
 
 
+LAPSED = {"error": {"message": "Bad Request", "type": None, "code": None, "param": None}, "status": 400}
+
+
+def answer_400(server, monkeypatch, numbers, body):
+    original = fakes.send_sse
+
+    def send(handler, events):
+        if len(server.requests) in numbers:
+            return fakes.send_json(handler, 400, body)
+        return original(handler, events)
+
+    monkeypatch.setattr(fakes, "send_sse", send)
+
+
+def bearer(server, number):
+    return server.headers[number]["Authorization"]
+
+
+def test_bare_400_renews_a_lapsed_login_once_and_resends(launch, tmp_path, monkeypatch, capsys):
+    server, store = launch
+    events = observed(monkeypatch)
+    execute = Mock(return_value="one result")
+    monkeypatch.setattr(run.Driver, "tool_mlld", execute)
+    answer_400(server, monkeypatch, (2,), LAPSED)
+    server.script = [[fakes.call("mlld", 1, source="show 1")], [], [fakes.say("Finished.")]]
+    assert run.main() == 0
+    execute.assert_called_once()
+    # One renewal, and the same request goes out again under the new login.
+    assert len(server.requests) == 3 and server.requests[1] == server.requests[2]
+    assert store.access_token.call_count == 2
+    store.access_token.assert_called_with(force_refresh=True)
+    assert bearer(server, 0) == bearer(server, 1) != bearer(server, 2)
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    rows = failure_log(directory)
+    assert [(row["next"], row.get("layer"), row.get("http")) for row in rows] == [
+        ("retry", "refresh", 400), ("recovered", None, None)]
+    assert rows[0]["wait_s"] == 0 and rows[1]["attempts"] == 1 and set(rows[0]) <= LOG_FIELDS
+    assert events[0]["layer"] == "refresh" and all(set(event) <= EVENT_FIELDS for event in events)
+    out, err = capsys.readouterr()
+    assert "request failed (HTTP 400): attempt 1; renewing the login" in err
+    tokens = [bearer(server, n).split()[-1] for n in range(3)]
+    shown = out + err + json.dumps(events) + (directory / "log" / "provider-failures.jsonl").read_text()
+    assert not any(token in shown for token in tokens)
+    assert fakes.meta(directory)["turn"] == 2
+
+
+def test_bare_400_that_outlives_the_renewal_takes_its_ordinary_schedule(launch, tmp_path, monkeypatch):
+    server, store = launch
+    retry_config(tmp_path, rejection_max_retries=2)
+    answer_400(server, monkeypatch, range(1, 20), LAPSED)
+    server.script = [[fakes.say("never")]] * 6
+    assert run.main() == 1
+    # The renewal, then the two ordinary retries: one renewal only, and no advice to log in again.
+    assert len(server.requests) == 4 and store.access_token.call_count == 2
+    assert bearer(server, 0) != bearer(server, 1) == bearer(server, 2) == bearer(server, 3)
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    summary = fakes.meta(directory)["finish_summary"]
+    assert "request failed (HTTP 400)" in summary and "Stopped after 4 attempts over" in summary
+    assert "firmhand login" not in summary and "rejected the login" not in summary
+    rows = failure_log(directory)
+    assert [(row["next"], row.get("layer")) for row in rows] == [
+        ("retry", "refresh"), ("retry", "stream"), ("retry", "stream"), ("stop", None)]
+    assert [row["attempt"] for row in rows] == [1, 2, 3, 4]
+    folder, names = kept_requests(tmp_path, directory)
+    assert len([name for name in names if re.fullmatch(r"[0-9a-f]{16}\.json", name)]) == 1
+
+
+@pytest.mark.parametrize("body", [
+    {"error": {"message": "Bad Request", "type": None, "code": "bad_request", "param": None}},
+    {"error": {"message": "Bad request body", "type": None, "code": None, "param": None}},
+    {"error": {"message": "Bad Request", "type": None, "code": None, "param": "input"}},
+    {"error": {"message": "Bad Request", "type": "invalid_request_error", "code": None, "param": None}},
+    {"detail": "Bad Request"}, "Bad Request",
+])
+def test_other_400_bodies_do_not_renew_the_login(launch, tmp_path, monkeypatch, body):
+    server, store = launch
+    retry_config(tmp_path, rejection_max_retries=1)
+    answer_400(server, monkeypatch, range(1, 20), body)
+    server.script = [[fakes.say("never")]] * 3
+    assert run.main() == 1
+    assert store.access_token.call_count == 1 and len({bearer(server, n) for n in range(len(server.requests))}) == 1
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    assert not any(row.get("layer") == "refresh" for row in failure_log(directory))
+
+
 def test_failure_log_refuses_a_shared_file(tmp_path):
     record = {"turn": 1, "attempt": 1, "stage": "stream", "next": "stop", "attempts": 1, "waited_s": 0}
     path = tmp_path / failurelog.NAME

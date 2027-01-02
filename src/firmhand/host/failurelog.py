@@ -97,7 +97,9 @@ def describe(provider, record):
         what += f" (HTTP {record['http']})"
     if record.get("code"):
         what += f" · {record['code']}"
-    if record["next"] == "retry":
+    if record["next"] == "retry" and record["layer"] == "refresh":
+        step = f"attempt {record['attempt']}; renewing the login"
+    elif record["next"] == "retry":
         count = f", {record['layer']} retry {record['retry']} of {record['limit']}" if record.get("limit") else ""
         step = f"attempt {record['attempt']}{count}; retrying in {record['wait_s']:.2g}s"
     elif record["next"] == "repair":

@@ -1079,7 +1079,8 @@ function failureText(ev) {
     const tries = ev.attempts > 1 ? `${ev.attempts} attempts over ${Math.round(ev.waited_s)}s of waiting` : "1 attempt";
     return `Provider ${what}${status}: stopped after ${tries}${where}`;
   }
-  return `Provider ${what}${status}: attempt ${ev.attempt}${where}`;
+  const renewing = ev.layer === "refresh" ? ", renewing the login" : "";
+  return `Provider ${what}${status}: attempt ${ev.attempt}${renewing}${where}`;
 }
 
 function providerFailure(ev) {

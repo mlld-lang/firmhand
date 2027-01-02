@@ -230,6 +230,15 @@ exe @request(start, cfg, harness, services, prior, balance) = [
   ]
   let @expired = @problem.http == 401 || @problem.status == "login_rejected"
   if @expired && @canRenew [ => { stop: @renew(@prior) } ]
+  >> A bare 400 from the subscription endpoint can be a login that lapsed unnoticed. Renew once per run of
+  >> failures, whatever the prompt has already renewed: the mark travels with the retry state, so a login
+  >> that was not the cause cannot start a renewal loop, and the 400 then takes its ordinary schedule.
+  let @renewable = !@cfg.provider && !@cfg.auxiliary && !@start.standalone && @start.connection == null
+  if @problem.lapsed == true && @renewable && !@prior.retries.renewed [
+    if @tell [ @tell(@failureEvent(@turn, @problem, { action: { layer: "refresh" } }, false, @prior.retries)) ]
+    let @marks = { failures: @before + 1, kept: @prior.retries.kept || @problem.held == true, renewed: true }
+    => { stop: @renew({ ...@prior, retries: { ...@prior.retries, ...@marks } }) }
+  ]
   let @rotate = @expired && @problem.refreshable && !@prior.refreshed && !@prior.retries.refreshed
   let @plan = match [
     @rotate => { state: { ...@prior.retries, request: null, refreshed: true }, action: { layer: "refresh" } }

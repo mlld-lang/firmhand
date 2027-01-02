@@ -599,9 +599,12 @@ forget them; `firmhand sessions rm SESSION_ID` removes it with the rest of the t
 A completed reply without text or calls
 gets up to two retries, counting usage but not adding blank messages. Refusals and interrupted streams stop immediately.
 Before a ChatGPT request enters the five-minute expiry margin, or on HTTP 401 or an explicit invalid/expired
-access token code on HTTP 400, mlld can request one credential refresh per prompt. Other 400s do not rotate
-credentials. The host checks for an account change, reuses an already rotated login or refreshes it, and starts
-a fresh driver with the saved transcript, token totals and retry counters.
+access token code on HTTP 400, mlld can request one credential refresh per prompt. The subscription endpoint
+answers a lapsed token with a bare HTTP 400 (`Bad Request`, no code, type or param), so that exact reply
+renews the login once per run of failures and resends the request; if it still fails it is retried as any
+code-less 400. Other 400s do not rotate credentials. The host checks for an account change, reuses an
+already rotated login or refreshes it, and starts a fresh driver with the saved transcript, token totals and
+retry counters.
 This does not rerun completed tools. There is no automatic compaction.
 
 Each submission, merge, repair and accepted reply carries its own edit transition. Accepting a reply clears
