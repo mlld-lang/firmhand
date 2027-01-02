@@ -294,7 +294,7 @@ Counts apply only to visible evidence. Reports omit prompts, source, results and
 
 ## Runtime baseline
 
-[mlld #762](https://github.com/mlld-lang/mlld/pull/762) merged as `8b40a74ffd`. This is the minimum build for
+[mlld #772](https://github.com/mlld-lang/mlld/pull/772) merged as `8a57c28efc`. This is the minimum build for
 both hosts. It includes [#752](https://github.com/mlld-lang/mlld/pull/752), which accounts for untrusted
 `log`, stderr and `bail` diagnostics on the project session, not just stdout. A clean result or untrusted data
 written only to a file does not by itself influence the next check. The parent can still restrict both results.
@@ -302,10 +302,16 @@ written only to a file does not by itself influence the next check. The parent c
 - **Live imports:** mlld can reuse parsed source across live requests, not evaluated modules or policy decisions.
 - **Working directory:** use `commandCwd: "invocation"` for live requests and `workspaceRun.invocationDirectory`
   for child files and commands. Neither moves the project policy root. The outer setting does not configure the child.
-- **Output:** `@mlld/run` supports `{ effects: true }` for ordered output and stderr, including output before failure,
-  or `{ redacted: true }` for a restricted view. Choose one per launch. Both return at completion, and a withheld
-  view is not proof of failure. This baseline suffices for the private handoff tests, not the
-  [production switch](native-application-roadmap.md#requirements-for-the-production-switch).
+- **Output:** `@process` from `@mlld/run` supports ordered effects or a redacted view, not both. With
+  `{ redacted: true, status: true }` ([#771](https://github.com/mlld-lang/mlld/pull/771)), `ok` is always null.
+  Use `redacted` for permitted entries and `status` for the independently authorized ending: `success`, `failure`
+  (public `bail`), `timeout` (child budget) or `unavailable`. The last proves neither success nor failure. Parent
+  cancellation and lost replies are separate. Do not infer status from a command diagnostic, text or elapsed time.
+- **Progress:** live stdio `workspaceRun.observer: { version: 1 }` opts into a person-only view of one launch.
+  Match `ready`, `entry` and `closing` frames by request ID and invocation. A permitted prefix can arrive live;
+  the closing view may repeat it, add entries or withhold the view. Render each ordinal once. Never persist or
+  forward these frames to a model. Only the ordinary reply supplies the result. Missing frames do not justify a
+  retry. The [production switch](native-application-roadmap.md#requirements-for-the-production-switch) is separate.
 - **Policy:** [#744](https://github.com/mlld-lang/mlld/issues/744) confirms that a constant outcome marker can pair
   a call with a successful child run already accounted for on the same project session. It cannot replace classification
   of actual result data. Test both clean and explicitly `.untrusted` output.

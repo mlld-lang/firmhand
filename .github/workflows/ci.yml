@@ -91,7 +91,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
-      MLLD_REV: 8b40a74ffd507878ab7c9611ead11338220497d6 # #762, including #760 live imports and callback scope
+      MLLD_REV: 8a57c28efcb7dbdcb3be131ea1dbb8410acce208 # #772 observer and #771 redacted status
       CAN_BUILD: >-
         ${{ github.repository == 'mlld-lang/firmhand' &&
             (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&

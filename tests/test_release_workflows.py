@@ -87,8 +87,13 @@ def test_core_and_browser_use_the_same_pinned_minimum_mlld():
     build = job(source, "mlld")
     assert "repository: mlld-lang/mlld" in build and "persist-credentials: false" in build
     revision = re.search(r"MLLD_REV: ([a-f0-9]{40})\b", build).group(1)
+    minimum = re.search(r"#(\d+)", build.split(revision, 1)[1].splitlines()[0]).group(1)
     for doc in ("README.md", "agent/README.md", "docs/benchmarks.md", "docs/native-application.md"):
-        assert revision[:10] in (ROOT / doc).read_text()
+        text = (ROOT / doc).read_text()
+        assert any(revision[:10] in line and f"#{minimum}" in line for line in text.splitlines())
+    for hint in ("host/exchange.py", "integrations/harbor.py"):
+        assert f"#{minimum} or later" in (ROOT / "src/firmhand" / hint).read_text()
+
     assert "cargo build --locked --release -p mlld-cli" in build
     assert "actions/upload-artifact@" in build
     assert "name: mlld-${{ matrix.os }}" in build
