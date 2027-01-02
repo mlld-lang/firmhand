@@ -72,8 +72,7 @@ exe @apiComplete(cfg, items, trace = null) = [
       ]
       => { http: @r.status, body: @r.body, after: @after }
     ]
-    let @took = @end.seconds - @start.seconds + (@end.nanos - @start.nanos) / 1000000000
-    => @rejected(@r.body, @r.status, @after, "http", @r, @owner.report, @took)
+    => @rejected(@r.body, @r.status, @after, "http", @r, @owner.report)
   ]
   let @reply = @decoded(@owner, @r)
   if @cfg.provider_history [

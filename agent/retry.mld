@@ -100,14 +100,6 @@ exe @nativeLayer(failure) = [
   => @stream || @failure.http == 400 ? "stream" : null
 ]
 
->> A bare 400 that comes straight back with the same reply, attempt after attempt, has been a condition on the
->> session rather than a verdict on the request. Count only an unbroken run: any other failure starts it again.
-exe @repeated(failure, previous) = [
-  if !@failure.print || @failure.quick != true [ => null ]
-  let @run = @previous.same
-  => { print: @failure.print, count: @run.print == @failure.print ? @run.count + 1 : 1 }
-]
-
 >> Request retries reuse the open authentication batch. A reconnect, refresh or new stream starts a new one.
 exe @retryLayer(cfg, failure, counters) = [
   if @failure.layer [ => @failure.layer ]
@@ -203,7 +195,7 @@ exe @delayPlan(failure, previous, clock, limit, budget, deadline) = [
 ]
 
 >> What a person or a UI may learn about one failed attempt: fixed names and numbers, never provider text.
-exe @failureEvent(turn, failure, plan, repaired, previous, key = null) = [
+exe @failureEvent(turn, failure, plan, repaired, previous) = [
   let @status = @failure.http
   let @http = @status.isNumber() && @status >= 400 && @status <= 599 && @status % 1 == 0 ? @status : null
   let @offline = @failure.status == "network" || ["network", "auth"].includes(@failure.kind)
@@ -220,11 +212,11 @@ exe @failureEvent(turn, failure, plan, repaired, previous, key = null) = [
   if @plan [
     let @act = @plan.action
     let @counts = { "retry"?: @act.attempt, "limit"?: @act.max_retries }
-    => { ...@base, ...@counts, next: "retry", layer: @act.layer, wait_s: @act.wait_s ?? 0, "key"?: @key }
+    => { ...@base, ...@counts, next: "retry", layer: @act.layer, wait_s: @act.wait_s ?? 0 }
   ]
   if @repaired [ => { ...@base, next: "repair" } ]
   => { ...@base, next: "stop", attempts: @attempt, waited_s: @previous.waited ?? 0 }
 ]
 
 export { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure, @retryPlan, @delayPlan,
-         @failureEvent, @repeated }
+         @failureEvent }

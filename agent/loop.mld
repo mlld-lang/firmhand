@@ -11,7 +11,7 @@ import { @sdkBody, @sdkReply, @sdkRejection } from "./providers/copilot.mld"
 import { @complete, @digest, @failure, @tokenUsage } from "./providers/openai.mld"
 import { @apiComplete } from "./providers/completion.mld"
 import { @settings } from "./settings.mld"
-import { @retryPlan, @providerCode, @diagnose, @failureEvent, @repeated } from "./retry.mld"
+import { @retryPlan, @providerCode, @diagnose, @failureEvent } from "./retry.mld"
 import { @received, @responsePlan } from "./response.mld"
 import { @openingPlan, @commitPlan } from "./turn.mld"
 import { @advance, @recoveryNotes, @turnRoute } from "./transcript.mld"
@@ -168,8 +168,7 @@ exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
   let @owed = @start.host.keep_accepted == true && !@prior.settled
   let @options = {
     ...@cfg, no_options: @prior.no_options, display: @display, report: @report, reportTurn: @turn,
-    "saveRequest"?: @keep, "keepAccepted"?: @keep && (@prior.retries.kept || @owed) ? true : null,
-    "freshKey"?: @prior.retries.fresh == true ? true : null
+    "saveRequest"?: @keep, "keepAccepted"?: @keep && (@prior.retries.kept || @owed) ? true : null
   }
   let @reply = match [
     @cfg.provider == "copilot" => @copilot(@options, @items, @services)
@@ -225,35 +224,27 @@ exe @request(start, cfg, harness, services, prior, balance) = [
   let @before = @prior.retries.failures ?? 0
   if !@problem [
     if @tell && @before > 0 && @attempted.batch [
-      let @with = @prior.retries.fresh == true ? "fresh_key" : "normal_key"
-      @tell({ turn: @turn, next: "recovered", attempts: @before, waited_s: @prior.retries.waited ?? 0,
-              recovered_with: @with })
+      @tell({ turn: @turn, next: "recovered", attempts: @before, waited_s: @prior.retries.waited ?? 0 })
     ]
     => @attempted
   ]
   let @expired = @problem.http == 401 || @problem.status == "login_rejected"
   if @expired && @canRenew [ => { stop: @renew(@prior) } ]
   let @rotate = @expired && @problem.refreshable && !@prior.refreshed && !@prior.retries.refreshed
-  >> The same request has been accepted later unchanged, so three identical, immediate rejections say nothing
-  >> about its content. Send the next attempt once under a fresh cache key, to learn whether the key matters.
-  let @same = @repeated(@problem, @prior.retries)
-  let @keyed = @cfg.prompt_cache_key && !@cfg.provider && @start.connection == null
-  let @swap = @same.count == 3 && !@prior.retries.rotated && @keyed ? true : false
   let @plan = match [
     @rotate => { state: { ...@prior.retries, request: null, refreshed: true }, action: { layer: "refresh" } }
     * => @retryPlan(@cfg, @problem, @prior.retries ?? {}, @now.parseTime())
   ]
   if @plan [
-    if @tell [ @tell(@failureEvent(@turn, @problem, @plan, false, @prior.retries, @swap ? "fresh" : null)) ]
-    let @kept = @prior.retries.kept || @problem.print != null
-    let @marks = { failures: @before + 1, same: @same, kept: @kept, fresh: @swap,
-                   rotated: @prior.retries.rotated || @swap }
-    let @counted = { ...@plan, state: { ...@plan.state, ...@marks } }
+    if @tell [ @tell(@failureEvent(@turn, @problem, @plan, false, @prior.retries)) ]
+    >> A kept rejection is owed the first accepted request of this episode, for comparison.
+    let @kept = @prior.retries.kept || @problem.bare == true
+    let @counted = { ...@plan, state: { ...@plan.state, failures: @before + 1, kept: @kept } }
     => @schedule(@start, @prior, @turn, @attempted, @counted, @services)
   ]
   let @fix = @recoverRequest(@start, @prior, @items, @turn, @attempted, @problem, @services, @harness)
   if @tell [ @tell(@failureEvent(@turn, @problem, null, @fix ? true : false, @prior.retries)) ]
-  if @fix [ => { retry: { ...@fix, retries: { ...@prior.retries, failures: @before + 1, fresh: false } } } ]
+  if @fix [ => { retry: { ...@fix, retries: { ...@prior.retries, failures: @before + 1 } } } ]
   => { stop: @attempted.rejected }
 ]
 

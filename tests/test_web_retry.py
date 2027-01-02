@@ -97,10 +97,6 @@ def test_provider_failure_names_the_attempt_and_log_without_markup(page):
     assert page.eval("log.querySelectorAll('.provider-failure').length") == 1
     text = page.eval("log.querySelector('.provider-failure').textContent")
     assert "stream failed: stopped after 3 attempts over 1s of waiting" in text and "pf_1" in text
-    show(page, {"type": "provider_failure", "turn": 1, "attempt": 3, "stage": "http", "http": 400, "next": "retry",
-                "layer": "stream", "retry": 3, "limit": 22, "wait_s": 0.8, "key": "fresh", "log": None})
-    text = page.eval("log.querySelector('.provider-failure').textContent")
-    assert "request failed (HTTP 400): attempt 3, retrying with a fresh cache key" in text
     show(page, {"type": "provider_failure", "turn": 1, "next": "recovered", "attempts": 2, "waited_s": 0.6,
                 "log": {"path": "log/provider-failures.jsonl", "id": "pf_2"}})
     assert not page.eval("Boolean(log.querySelector('.provider-failure'))")

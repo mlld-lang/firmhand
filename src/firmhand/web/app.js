@@ -1079,8 +1079,7 @@ function failureText(ev) {
     const tries = ev.attempts > 1 ? `${ev.attempts} attempts over ${Math.round(ev.waited_s)}s of waiting` : "1 attempt";
     return `Provider ${what}${status}: stopped after ${tries}${where}`;
   }
-  const fresh = ev.key === "fresh" ? ", retrying with a fresh cache key" : "";
-  return `Provider ${what}${status}: attempt ${ev.attempt}${fresh}${where}`;
+  return `Provider ${what}${status}: attempt ${ev.attempt}${where}`;
 }
 
 function providerFailure(ev) {

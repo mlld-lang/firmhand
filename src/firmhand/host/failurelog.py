@@ -26,8 +26,7 @@ def event(value, turn, codes, error):
         raise error("Unexpected provider failure from agent.mld")
     after = value.get("next")
     if after == "recovered":
-        if (set(value) != {"turn", "next", "attempts", "waited_s", "recovered_with"}
-                or value["recovered_with"] not in ("fresh_key", "normal_key")):
+        if set(value) != {"turn", "next", "attempts", "waited_s"}:
             raise error("Invalid provider recovery from agent.mld")
         fields = {}
     else:
@@ -47,10 +46,6 @@ def event(value, turn, codes, error):
                 or (limit is not None and not _count(limit, 0, 100))):
             raise error("Invalid provider retry from agent.mld")
         fields.update(layer=value["layer"], wait_s=value["wait_s"])
-        if value.get("key") is not None:
-            if value["key"] != "fresh":
-                raise error("Invalid provider retry from agent.mld")
-            fields["key"] = "fresh"
         if attempt is not None:
             fields["retry"] = int(attempt)
         if limit is not None:
@@ -59,8 +54,6 @@ def event(value, turn, codes, error):
         if not _count(value.get("attempts"), 1, 10 ** 6) or not _seconds(value.get("waited_s")):
             raise error("Invalid provider outcome from agent.mld")
         fields.update(attempts=int(value["attempts"]), waited_s=round(value["waited_s"], 3))
-        if after == "recovered":
-            fields["recovered_with"] = value["recovered_with"]
     elif after != "repair":
         raise error("Invalid provider failure from agent.mld")
     return {"turn": int(turn), **fields, "next": after}
@@ -106,8 +99,7 @@ def describe(provider, record):
         what += f" · {record['code']}"
     if record["next"] == "retry":
         count = f", {record['layer']} retry {record['retry']} of {record['limit']}" if record.get("limit") else ""
-        fresh = " with a fresh cache key" if record.get("key") else ""
-        step = f"attempt {record['attempt']}{count}; retrying in {record['wait_s']:.2g}s{fresh}"
+        step = f"attempt {record['attempt']}{count}; retrying in {record['wait_s']:.2g}s"
     elif record["next"] == "repair":
         step = f"attempt {record['attempt']}; repairing the request"
     else:
