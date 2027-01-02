@@ -567,8 +567,9 @@ shared events and exports. The owner writes `$FIRMHAND_HOME/trace/SESSION_ID/rej
 `~/.firmhand`) privately, keeping the first rejection and the latest 15 others, at most 64 KiB total. Remove the
 file to forget the reports, or use `firmhand sessions rm SESSION_ID` to delete the session and its trace.
 
-An HTTP 400 that names no code cannot be explained by its report, so for terminal, line chat and headless
-sessions the owner also keeps the rejected request itself, in `$FIRMHAND_HOME/trace/SESSION_ID/rejected/`:
+An HTTP 400 that names no code, a stream `error` or `response.failed` that is not a permanent verdict, and a
+stream cut before its end cannot be explained by the report, so for terminal, line chat and headless sessions
+the owner also keeps the request itself, in `$FIRMHAND_HOME/trace/SESSION_ID/rejected/`:
 
 - `<first 16 hex of sha256>.json` is the JSON request body the adapter sent, as serialized by the adapter. Its
   report entry (`request_sha256`, `request_store`) and its `log/provider-failures.jsonl` lines (`request`)
@@ -576,8 +577,16 @@ sessions the owner also keeps the rejected request itself, in `$FIRMHAND_HOME/tr
 - `<same prefix>.meta.json` has the hash, the turn, the first and last time, how many times that body was
   rejected and the `Content-Type` and `session_id` request headers. No other header is kept: credentials are
   added outside the adapter and never reach the store, and a body that contains the credential is not kept.
+  For ChatGPT requests `sent` adds the URL, the names of the headers the adapter set (the interpreter adds
+  its own, which the adapter cannot see), the body's size in bytes, and for a stream how many events were read
+  and the names of the last three.
 - `accepted-after-<same prefix>.json` is the first request the provider accepted after that rejection, in the
   same or a later run of the session. Only that one is kept.
+- `error-<first 16 hex of sha256>.json` is the provider's own error (its `code`, `type`, `message` and
+  `param`, with the event's name and sequence number), kept whenever the report had to write `withheld` and for
+  every stream error. It is cut at 16 KiB, the ten most recent distinct ones are kept, and one that contains
+  the credential is not. The report entry (`error_sha256`, `error_store`) and the failure log line (`error`)
+  carry only the hash and path. Treat the text as untrusted, and do not share it.
 
 The store holds the five most recent distinct rejected bodies of a session, each at most 32 MiB, in owner-only
 files. These are full request bodies, with the prompt and the conversation: compare them locally, for example
@@ -619,10 +628,11 @@ code, are also stream retries: nothing from such a response is dispatched, so th
 A finished response with an unusable tool call is not retried. In the terminal, line chat, headless and
 standalone runs, an HTTP 400 with no recognized code and no applicable repair is a stream retry too: identical
 requests have succeeded moments later. A 400 or stream error with a recognized code, such as `invalid_prompt`,
-still stops at once. Web and ACP keep their own handling of HTTP 400. A code-less 400 says nothing about the
-request, which has been accepted unchanged later, so it has its own limit, `rejection_max_retries` (default
-22, about fifteen minutes of waiting on the same backoff). Every attempt is the same request under the
-session's own cache key. The stop message says where the rejected request was saved.
+still stops at once. Web and ACP keep their own handling of HTTP 400. These three failures say nothing about
+the request, which has been accepted unchanged later, so they share their own limit, `rejection_max_retries`
+(default 22, about fifteen minutes of waiting on the same backoff), while a recognized transient stream error
+keeps `stream_max_retries`. Every attempt is the same request under the session's own cache key. The stop
+message says where the rejected request was saved.
 Subscription exhaustion, quota and context errors are terminal even with retry advice. Without server advice,
 waits start at 0.2 seconds and double with ±10% jitter up to 60 seconds, about five minutes for the default 12
 stream retries. Server advice is honored even above that cap. `retry_budget_s` optionally caps cumulative waits

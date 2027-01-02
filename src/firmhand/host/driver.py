@@ -68,7 +68,7 @@ class Driver(WorkspaceTools):
         self.bound_tag = None
         self.input_recovery = None
         self.owner = self.entry = self.final = None
-        self.attempt_report = self.failure_stop = self.kept_request = None
+        self.attempt_report = self.failure_stop = self.kept_request = self.kept_error = None
         self.failure_noted = False
         self.return_drafts = None
         self.interrupted = False
@@ -573,11 +573,15 @@ class Driver(WorkspaceTools):
         record = failurelog.event(value, turn, codes, Stop)
         private, self.attempt_report = self.attempt_report or {}, None
         kept, self.kept_request = self.kept_request, None
+        words, self.kept_error = self.kept_error, None
         if record["next"] == "recovered":
             private = {}
-        elif kept:
-            # The hash and the place in the private store, never the request itself.
-            private = dict(private, request=kept)
+        else:
+            # The hash and the place in the private store, never the request or the provider's words.
+            if kept:
+                private = dict(private, request=kept)
+            if words:
+                private = dict(private, error=words)
         # The log is written before anything is shown, so the reference in the event always resolves.
         record["log"] = failurelog.append(self.host.h, record, **private)
         self.failure_stop = dict(record, request=private.get("request")) if record["next"] == "stop" else None
@@ -710,11 +714,15 @@ class Driver(WorkspaceTools):
                 kept = rejected.save(self.host.h, argument, self.host.meta["turn"] + 1, access)
                 if kept and argument.get("kind") == "rejected":
                     self.kept_request = kept
+                elif kept and argument.get("kind") == "error":
+                    self.kept_error = kept
                 return kept is not None
             if name == "rejection_report" and self.auxiliary is None and not self.diagnostic:
                 turn = self.host.meta["turn"] + 1
                 kept = self.kept_request
-                extra = {"request_sha256": kept["sha256"], "request_store": kept["store"]} if kept else None
+                extra = {"request_sha256": kept["sha256"], "request_store": kept["store"]} if kept else {}
+                if self.kept_error:
+                    extra.update(error_sha256=self.kept_error["sha256"], error_store=self.kept_error["store"])
                 self.report_saved = diagnostics.save(self.host.h, turn, argument, access, extra)
                 if self.report_saved:
                     # The private store holds the provider's words and request ID. Session files, which can be
@@ -890,7 +898,7 @@ class Driver(WorkspaceTools):
                                       "elapsed_s": round(elapsed, 1)}, cwd=cwd, blocking=False)
 
     def run_turn(self, interactive=False):
-        self.report_saved = self.attempt_report = self.failure_stop = self.kept_request = None
+        self.report_saved = self.attempt_report = self.failure_stop = self.kept_request = self.kept_error = None
         self.failure_noted = False
         self.turn_started = time.monotonic()
         status = "error"

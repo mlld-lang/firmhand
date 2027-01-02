@@ -86,11 +86,10 @@ exe @transportFailure(error) = [
 >> and identical requests have succeeded moments later, so the same request is sent again on the stream
 >> schedule. A recognized code, a repairable rejection or a finished response with an unusable call is not
 >> retried here, and capacity without advice still stops: the provider asked for no more traffic.
->> A bare 400 has cleared by itself after several minutes, on a request the provider accepted unchanged later.
->> It gets its own, longer limit so that one session's condition does not set the patience for every stream.
-exe @codeless(failure) = [
-  if @failure.kind || @failure.layer || @failure.status != "failed" || @failure.http != 400 [ => false ]
-  => @failure.code == null && !@failure.permanent && !@failure.repair
+>> These failures have lasted several minutes on one session and then cleared, on a request the provider
+>> accepted unchanged later. They share a longer limit than a recognized transient stream error.
+exe @unexplained(failure) = [
+  => !@failure.kind && !@failure.layer
 ]
 
 exe @nativeLayer(failure) = [
@@ -137,7 +136,7 @@ exe @retryPlan(cfg, failure, previous, clock) = [
   let @limit = match @layer [
     "connection" => null
     "request" => @requestLimit
-    * => @codeless(@failure) ? (@cfg.rejection_max_retries ?? @cfg.stream_max_retries) : @cfg.stream_max_retries
+    * => @unexplained(@failure) ? (@cfg.rejection_max_retries ?? @cfg.stream_max_retries) : @cfg.stream_max_retries
   ]
   let @exhausted = @layer == "stream" && (@prior.stream.count ?? 0) >= @limit
   let @fallback = @exhausted && @failure.websocket && @failure.kind != "auth"

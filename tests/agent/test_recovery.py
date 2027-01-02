@@ -125,7 +125,7 @@ def test_provider_errors_are_sanitized(launch, tmp_path, monkeypatch, capsys, ki
     call = fakes.call("mlld", 1, source="show 1")
     server.script = [[call]] * 5
     retried = kind in ("error", "spoofed", "unrecognized")
-    retry_config(tmp_path, stream_max_retries=2)
+    retry_config(tmp_path, stream_max_retries=2, rejection_max_retries=2)
     execute = Mock(side_effect=AssertionError("ran a tool from a failed response"))
     monkeypatch.setattr(run.Driver, "tool_mlld", execute)
     assert run.main() == 1
@@ -543,7 +543,7 @@ def test_image_rejection_stops_without_images(launch, monkeypatch):
 
 EVENT_FIELDS = {"turn", "attempt", "stage", "http", "code", "next", "layer", "retry", "limit", "wait_s",
                 "attempts", "waited_s", "log"}
-LOG_FIELDS = (EVENT_FIELDS - {"log"}) | {"id", "timestamp", "outcome", "report", "request"}
+LOG_FIELDS = (EVENT_FIELDS - {"log"}) | {"id", "timestamp", "outcome", "report", "request", "error"}
 
 
 def fail_requests(server, monkeypatch, kind, numbers, marker, code=None):
@@ -601,8 +601,8 @@ def test_transient_provider_failure_recovers(launch, tmp_path, monkeypatch, caps
     assert all(row["turn"] == 2 and set(row) <= LOG_FIELDS for row in rows)
     assert all(row["stage"] == stage and row["layer"] == "stream" and row["wait_s"] > 0 for row in rows[:2])
     assert [row["retry"] for row in rows[:2]] == [1, 2]
-    # A code-less 400 has its own, longer limit.
-    assert [row["limit"] for row in rows[:2]] == ([22, 22] if kind == "http400" else [12, 12])
+    # Failures the reply does not explain share a longer limit than a recognized transient stream error.
+    assert [row["limit"] for row in rows[:2]] == [22, 22]
     assert rows[2]["outcome"] == "recovered" and rows[2]["attempts"] == 2
     assert rows[2]["waited_s"] == pytest.approx(rows[0]["wait_s"] + rows[1]["wait_s"], abs=0.01)
     # The provider's words stay in the private diagnostics store. The log only says where that report is.
@@ -616,9 +616,11 @@ def test_transient_provider_failure_recovers(launch, tmp_path, monkeypatch, caps
                                                    for row in rows]
     for event, row in zip(events, rows):
         assert all(row[key] == value for key, value in event.items() if key != "log")
-    # A code-less 400 also points at the kept request; an event never does.
-    assert [set(row.get("request", ())) for row in rows] == (
-        [{"sha256", "store"}, {"sha256", "store"}, set()] if kind == "http400" else [set()] * 3)
+    # A failure the reply does not explain also points at the kept request; an event never does.
+    assert [set(row.get("request", ())) for row in rows] == [{"sha256", "store"}, {"sha256", "store"}, set()]
+    # The provider's own words are kept for the owner whenever the report had to withhold them.
+    assert [set(row.get("error", ())) for row in rows] == (
+        [set()] * 3 if kind == "cut" else [{"sha256", "store"}, {"sha256", "store"}, set()])
     out, err = capsys.readouterr()
     token = store.load.return_value["accounts"]["original"]["access_token"]
     text = path.read_text()
@@ -685,7 +687,7 @@ def test_recognized_provider_rejection_stops_at_once(launch, tmp_path, monkeypat
 
 def test_terminal_shows_failed_attempts_and_the_log(launch, tmp_path, monkeypatch):
     server, _ = launch
-    retry_config(tmp_path, stream_max_retries=1)
+    retry_config(tmp_path, rejection_max_retries=1)
     fail_requests(server, monkeypatch, "cut", (1, *range(3, 20)), "untrusted provider detail")
     server.script = [[fakes.say("lost")], [fakes.say("Recovered.")]] + [[fakes.say("lost")]] * 6
     with terminal_client() as (send, expect):
@@ -853,6 +855,98 @@ def test_rejected_store_is_bounded_private_and_refuses_links(tmp_path):
     assert not (tmp_path / "rejected").exists() and not rejected.pending(other)
 
 
+@pytest.mark.parametrize("message", ["Nicht unterstützt: \u00e9\u4e2d\u6587", "x" * 40000, "holds the credential"])
+def test_stream_error_keeps_the_provider_words_and_the_request_privately(launch, tmp_path, monkeypatch, capsys,
+                                                                         message):
+    server, store = launch
+    retry_config(tmp_path, rejection_max_retries=1)
+    events = observed(monkeypatch)
+    original = fakes.send_sse
+    leaked = message == "holds the credential"
+
+    def send(handler, frames):
+        token = store.load.return_value["accounts"]["original"]["access_token"]
+        text = f"{message} {token}" if leaked else message
+        failed = {"type": "error", "code": "unlisted_code", "message": text, "param": "input[3]",
+                  "sequence_number": 4}
+        original(handler, [*list(frames)[:2], failed])
+
+    monkeypatch.setattr(fakes, "send_sse", send)
+    server.script = [[fakes.say("never")]] * 3
+    monkeypatch.setattr(sys, "argv", ["firmhand", "-p", "Compute a number.", "--json"])
+    assert run.main() == 1
+    assert len(server.requests) == 2 and server.requests[0] == server.requests[1]
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    folder, names = kept_requests(tmp_path, directory)
+    reports = run.diagnostics.read(directory)
+    rows = failure_log(directory)
+    # The sanitized report is what it was: nothing of the provider's words.
+    assert [(row["stage"], row["code"], row["message"]) for row in reports] == [("error", "withheld", "withheld")] * 2
+    body, = (name for name in names if re.fullmatch(r"[0-9a-f]{16}\.json", name))
+    assert json.loads((folder / body).read_text()) == server.requests[0]
+    assert all(row["request_store"] == f"trace/{directory.name}/rejected/{body}" for row in reports)
+    assert all(row["request"]["store"] == f"trace/{directory.name}/rejected/{body}" for row in rows)
+    note = json.loads((folder / body.replace(".json", ".meta.json")).read_text())
+    sent = note["sent"]
+    assert sent["url"].endswith("/v1/responses") and sent["body_bytes"] == (folder / body).stat().st_size
+    assert sent["header_names"] == ["Content-Type", "session_id"] and note["count"] == 2
+    assert sent["stream_events"] == 3 and len(sent["last_events"]) == 3 and sent["last_events"][-1] == "error"
+    errors = [name for name in names if name.startswith("error-")]
+    if leaked:
+        # Words that carry the credential are not kept anywhere.
+        assert not errors and not any("error_store" in row for row in reports)
+        assert not any("error" in row for row in rows)
+    else:
+        name, = errors
+        path = folder / name
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        assert name == f"error-{digest[:16]}.json" and path.stat().st_mode & 0o777 == 0o600
+        assert len(data) <= 16 * 1024
+        ref = {"sha256": digest, "store": f"trace/{directory.name}/rejected/{name}"}
+        assert all((row["error_sha256"], row["error_store"]) == (digest, ref["store"]) for row in reports)
+        assert all(row["error"] == ref for row in rows)
+        if len(message) < 1000:
+            kept = json.loads(data)
+            assert kept == {"stage": "error", "event": "error", "sequence_number": 4, "error": {
+                "code": "unlisted_code", "type": "error", "message": message, "param": "input[3]"}}
+        else:
+            assert b"unlisted_code" in data and b"x" * 1000 in data
+    # Nothing raw leaves the private store.
+    out, err = capsys.readouterr()
+    shown = out + err + json.dumps(events)
+    assert "unlisted_code" not in shown and message[:20] not in shown and "input[3]" not in shown
+    assert all(set(event) <= EVENT_FIELDS for event in events)
+    for item in directory.rglob("*"):
+        if item.is_file():
+            text = item.read_text(errors="replace")
+            assert "unlisted_code" not in text and message[:20] not in text, item
+
+
+def test_error_store_is_bounded(tmp_path):
+    from firmhand.host import rejected
+
+    directory = tmp_path / "home" / "sessions" / "example"
+    directory.mkdir(parents=True)
+    folder = tmp_path / "home" / "trace" / "example" / "rejected"
+    refs = []
+    for n in range(13):
+        refs.append(rejected.save(directory, {"kind": "error", "body": json.dumps({"error": n})}, n, None))
+        os.utime(folder / refs[-1]["store"].rsplit("/", 1)[1], (n, n))
+    kept = sorted(path.name for path in folder.iterdir())
+    assert kept == sorted(ref["store"].rsplit("/", 1)[1] for ref in refs[3:]) and len(kept) == 10
+    assert all((folder / name).stat().st_mode & 0o777 == 0o600 for name in kept)
+    # The same words are one file, and a body's own bound is separate.
+    assert rejected.save(directory, {"kind": "error", "body": json.dumps({"error": 12})}, 14, None) == refs[-1]
+    assert rejected.save(directory, {"kind": "rejected", "body": "{}"}, 14, None)
+    assert len([path for path in folder.iterdir() if path.name.startswith("error-")]) == 10
+    assert rejected.save(directory, {"kind": "sent", "url": "https://example.invalid/v1", "header_names": ["A b"],
+                                     "events": 2, "recent": ["response.created", "not a name!"]}, 14, None)
+    note, = (json.loads(path.read_text()) for path in folder.iterdir() if path.name.endswith(".meta.json"))
+    assert note["sent"] == {"body_bytes": 2, "url": "https://example.invalid/v1", "header_names": [],
+                            "stream_events": 2, "last_events": ["response.created"]}
+
+
 def test_failure_log_refuses_a_shared_file(tmp_path):
     record = {"turn": 1, "attempt": 1, "stage": "stream", "next": "stop", "attempts": 1, "waited_s": 0}
     path = tmp_path / failurelog.NAME
@@ -909,16 +1003,17 @@ def test_native_retry_policy(provider_call):
     cfg = provider_call("settings", module="./settings.mld", options={"model": "gpt-6.1-sol"}, prices={}, host={})
     assert (cfg["request_max_retries"], cfg["stream_max_retries"], cfg["retry_budget_s"]) == (4, 12, None)
     cut = {"status": "interrupted", "cut": True}
+    transient = {"layer": "stream", "status": "failed", "code": "server_error"}
     state, waits = {}, []
     for n in range(12):
-        plan = retry("retryPlan", cfg=cfg, failure=cut, previous=state, clock=clock)
+        plan = retry("retryPlan", cfg=cfg, failure=transient, previous=state, clock=clock)
         assert plan["action"] == {"layer": "stream", "attempt": n + 1, "max_retries": 12, "fallback": False,
                                   "wait_s": plan["event"]["wait_s"]}
         waits.append(plan["event"]["wait_s"])
         state = plan["state"]
     assert waits == pytest.approx([min(60, 0.2 * 2 ** n) for n in range(12)])
     assert 270 < sum(waits) < 300 and state["waited"] == pytest.approx(sum(waits))
-    assert retry("retryPlan", cfg=cfg, failure=cut, previous=state, clock=clock) is None
+    assert retry("retryPlan", cfg=cfg, failure=transient, previous=state, clock=clock) is None
     advised = {"layer": "stream", "status": "rate_limit", "after": 90}
     assert retry("retryPlan", cfg=cfg, failure=advised, previous={}, clock=clock)["event"]["wait_s"] == 90
     assert retry("retryPlan", cfg={**cfg, "retry_budget_s": 1}, failure=cut,
@@ -941,10 +1036,10 @@ def test_native_retry_policy(provider_call):
              {"kind": "http", "http": 400}, {"kind": "http", "http": 422}]
     for stop in stops:
         assert retry("retryPlan", cfg=cfg, failure=stop, previous={}, clock=clock) is None, stop
-    # An uncoded stream failure follows the schedule of a cut stream. A bare 400 has cleared only after several
-    # minutes, so it backs off the same way for longer: 22 retries, about fifteen minutes.
+    # A cut stream, an uncoded stream failure and a bare 400 have cleared only after several minutes, so they
+    # back off the same way for longer: 22 retries, about fifteen minutes.
     assert cfg["rejection_max_retries"] == 22
-    for bare, limit in [({"status": "failed", "category": "provider"}, 12),
+    for bare, limit in [({"status": "failed", "category": "provider"}, 22), (cut, 22),
                         ({"status": "failed", "category": "http", "http": 400}, 22)]:
         state, again = {}, []
         for n in range(limit):
@@ -954,7 +1049,7 @@ def test_native_retry_policy(provider_call):
             again.append(plan["event"]["wait_s"])
             state = plan["state"]
         assert again == pytest.approx([min(60, 0.2 * 2 ** n) for n in range(limit)]) and max(again) == 60
-        assert limit == 12 or 14 * 60 < sum(again) < 16 * 60
+        assert 14 * 60 < sum(again) < 16 * 60
         assert retry("retryPlan", cfg=cfg, failure=bare, previous=state, clock=clock) is None
     assert retry("retryPlan", cfg={**cfg, "rejection_max_retries": 0},
                  failure={"status": "failed", "category": "http", "http": 400}, previous={}, clock=clock) is None

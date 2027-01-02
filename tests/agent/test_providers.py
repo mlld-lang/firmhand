@@ -506,7 +506,7 @@ def test_anthropic_no_unfinished_tool(launch, tmp_path, monkeypatch, stop):
     monkeypatch.setattr(run.Driver, "tool_mlld", execute)
     with contextlib.closing(fake.FakeAnthropic([entry] * 2)) as api:
         configure_api(tmp_path, monkeypatch, run.providers.ANTHROPIC, api.url, model="claude-haiku-4-5",
-                      stream_max_retries=1)
+                      rejection_max_retries=1)
         # A cut stream is sent once more here; a response that finished without its tool is not.
         assert run.main() == 1 and len(api.requests) == (2 if stop == "cut" else 1)
         assert "thinking" not in api.requests[0] and api.requests[0]["max_tokens"] == 64000

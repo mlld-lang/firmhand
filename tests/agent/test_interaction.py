@@ -176,7 +176,7 @@ def test_ambiguous_request_is_not_replayed_after_handoff(commands, handoff, monk
     server, sessions = handoff
     # One lost request: a cut stream is otherwise sent again within the same interaction (see test_recovery).
     config = sessions.parent / "config.json"
-    config.write_text(json.dumps(dict(json.loads(config.read_text()), stream_max_retries=0)))
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), rejection_max_retries=0)))
     server.script = [[fakes.say("Lost")], [fakes.say("Fresh")]]
 
     def lose_reply(handler, events):

@@ -138,6 +138,19 @@ exe @recordRejection(report, body, stage, http, headers) = [
   let @origin = @report.body == null ? null : @location(@report, @rootName, @path)
   >> A keyed standalone launch has no credential-aware storage callback to check free text for echoes.
   let @blind = @report.cfg.directKey || @report.body == null
+  >> What the sanitized report has to withhold is what an owner needs most when the cause is unknown. The
+  >> owner keeps the provider's own words privately, and the report only says where.
+  let @shown = @blind && @message ? "withheld" : @message
+  let @filtered = [@code, @type, @shown].includes("withheld") || ["error", "response.failed"].includes(@stage)
+  if @filtered && @report.cfg.saveRequest [
+    let @named = { "code"?: @fields.code, "type"?: @fields.type, "message"?: @fields.message,
+                   "param"?: @fields.param }
+    let @own = @error.isString() ? @error : @named
+    let @said = { stage: @stage, "event"?: @envelope.type, "sequence_number"?: @envelope.sequence_number,
+                  error: @envelope.error ?? @own }
+    let @words = @said | @pretty
+    let @stored = try @report.cfg.saveRequest({ kind: "error", body: @words })
+  ]
   let @record = { provider: @report.provider, stage: @stage, http: @http, code: @code, type: @type,
                   message: @blind && @message ? "withheld" : @message, param: @path, wire_type: @sent,
                   input_count: @report.body[@rootName].length, input: @origin,

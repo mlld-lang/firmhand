@@ -284,7 +284,7 @@ def test_early_done_marker_never_dispatches_later_calls(launch, tmp_path, monkey
     monkeypatch.setattr(fakes, "send_sse", send)
     home = tmp_path / ".firmhand"
     home.mkdir()
-    (home / "config.json").write_text(json.dumps({"stream_max_retries": 2}))
+    (home / "config.json").write_text(json.dumps({"rejection_max_retries": 2}))
     server.script = [[fakes.call("mlld", 1, source="show 1")]] * 3
     assert run.main() == 1
     execute.assert_not_called()

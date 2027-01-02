@@ -238,7 +238,7 @@ exe @request(start, cfg, harness, services, prior, balance) = [
   if @plan [
     if @tell [ @tell(@failureEvent(@turn, @problem, @plan, false, @prior.retries)) ]
     >> A kept rejection is owed the first accepted request of this episode, for comparison.
-    let @kept = @prior.retries.kept || @problem.bare == true
+    let @kept = @prior.retries.kept || @problem.held == true
     let @counted = { ...@plan, state: { ...@plan.state, failures: @before + 1, kept: @kept } }
     => @schedule(@start, @prior, @turn, @attempted, @counted, @services)
   ]

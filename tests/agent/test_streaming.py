@@ -224,7 +224,7 @@ def test_unaccepted_stream_never_commits_tools(launch, tmp_path, monkeypatch, ca
     home = tmp_path / ".firmhand"
     home.mkdir()
     settings = {"stream_idle_timeout_ms": 150} if ending == "idle" else {}
-    (home / "config.json").write_text(json.dumps({**settings, "stream_max_retries": 1}))
+    (home / "config.json").write_text(json.dumps({**settings, "rejection_max_retries": 1}))
     marker = "discarded-stream-data"
     closed = threading.Event()
 

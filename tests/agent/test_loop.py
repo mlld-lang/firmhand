@@ -471,7 +471,7 @@ def test_only_dispatch_completed_items(launch, tmp_path, monkeypatch, ending):
     monkeypatch.setattr(fakes, "send_sse", send)
     home = tmp_path / ".firmhand"
     home.mkdir()
-    (home / "config.json").write_text(json.dumps({"stream_max_retries": 2}))
+    (home / "config.json").write_text(json.dumps({"rejection_max_retries": 2}))
     call = fakes.call("mlld", 1, source='file "forbidden" = "ran"', description="Write marker")
     server.script = [[call], [call], [call]]
     assert run.main() == 1
