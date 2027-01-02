@@ -74,7 +74,7 @@ def test_intro_uses_the_live_binary_even_on_a_different_script_path(tmp_path, mo
         monkeypatch.setenv("PATH", str(folder) + os.pathsep + path)
     policy = {"set": {"PATH": path, "FIRMHAND_MLLD_BIN": "wrong"}}
     out = run_intro(tmp_path, mlld_bin="../custom tools/mlld" if configured else None, shell_environment_policy=policy)
-    assert out.startswith("selected intro\n[exit 0"), out
+    assert out.startswith("selected intro\n[status unavailable,"), out
 
 
 def test_missing_or_incompatible_mlld_reports_the_problem(tmp_path):
@@ -83,8 +83,10 @@ def test_missing_or_incompatible_mlld_reports_the_problem(tmp_path):
     binary = tmp_path / "mlld"
     binary.write_text("#!/bin/sh\nexit 1\n")
     binary.chmod(0o755)
-    out = run_intro(tmp_path / "unsupported", mlld_bin=str(binary))
-    assert "serve live --stdio" in out and "[exit 1" in out
+    from firmhand.host.history import HistoryError
+
+    with pytest.raises(HistoryError, match="Lost connection to mlld"):
+        run_intro(tmp_path / "unsupported", mlld_bin=str(binary))
 
 
 def test_failed_lookup_reports_the_executables_diagnostic(tmp_path):
@@ -103,4 +105,4 @@ def test_installed_intro_matches_the_cli(tmp_path, installed_mlld):
         pytest.skip("mlld not installed")
     expected = subprocess.check_output([binary, "howto", "intro"], text=True, cwd=tmp_path, timeout=20).strip()
     out = run_intro(tmp_path, mlld_bin=binary, tool_output_max_chars=len(expected) + 1024)
-    assert expected and out.startswith(expected) and "[exit 0" in out
+    assert expected and out.startswith(expected) and "[status unavailable," in out

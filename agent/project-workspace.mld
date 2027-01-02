@@ -11,7 +11,7 @@ const @data = @input.sdk
 const @initial = @workspaceStart(@data)
 const @record = @openProject()
 exe @witness() = @proof(@record.data)
-const @policy = { check: @checkProject, record: @recordProject, witness: @witness, view: @data.view }
+const @policy = { check: @checkProject, record: @recordProject, witness: @witness }
 const @start = @openSession(@initial, { ...@data, projectRecord: @record }, @save, @read, @image)
 
 llm @firmhand(prompt, config) = [

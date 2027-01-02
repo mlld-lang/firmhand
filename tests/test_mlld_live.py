@@ -5,7 +5,6 @@ import json
 import os
 import sys
 import threading
-import time
 
 import pytest
 
@@ -21,24 +20,19 @@ def server(tmp_path, body):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_secret_effect_never_reaches_output_or_transcript(tmp_path, fail):
-    binary = server(tmp_path, '''
-for line in sys.stdin:
-    rid = json.loads(line)["id"]
-    for kind, content, labels in [("both", "public", []), ("stderr", "orchid", [".secret"])]:
-        effect = {"type": kind, "content": content, "security": {"labels": labels}}
-        print(json.dumps({"event": {"type": "effect", "requestId": rid, "effect": effect}}))
-    reply = {"error": {"code": "RUNTIME_ERROR", "message": "orchid"}} if FAIL else {"result": {"output": "orchid"}}
-    print(json.dumps(dict(reply, id=rid)), flush=True)
-'''.replace("FAIL", str(fail)))
-    srv = FakeResponses([[call("mlld", 1, source='show "public"')], [say("done")]])
+def test_secret_effect_never_reaches_output_or_transcript(tmp_path, installed_mlld, fail):
+    if not installed_mlld:
+        pytest.skip("mlld not installed")
+    source = 'const .secret @x = <private>\nshow @x' + ('\nbail @x' if fail else '')
+    srv = FakeResponses([[call("mlld", 1, source=source)], [say("done")]])
     try:
-        h = make_session(tmp_path, srv.url, mlld_bin=binary)
+        h = make_session(tmp_path, srv.url, mlld_bin=installed_mlld)
         agent = load_runtime(h).Agent(h)
+        (tmp_path / "work" / "private").write_text("orchid")
         try:
             assert agent.run() == 0
         finally:
-            agent._live.close()
+            agent.close()
     finally:
         srv.close()
     result = next(i["output"] for i in transcript(h) if i.get("type") == "function_call_output")
@@ -109,6 +103,39 @@ def test_cancel_fallback_releases_all_waiters(tmp_path, monkeypatch):
         live.close()
 
 
+def test_cancel_during_workspace_preparation_never_sends_execute(tmp_path, installed_mlld, monkeypatch):
+    from firmhand.host import workspace
+
+    h = make_session(tmp_path, "", mlld_bin=installed_mlld)
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    agent.start()
+    tools = workspace.WorkspaceTools()
+    tools.host, tools.project_evidence, tools.tool_hidden = agent, None, False
+    prepare, send = workspace.child_options, mlldlive.LiveMlld.request
+    launches = []
+
+    def interrupted(*args, **kwargs):
+        options = prepare(*args, **kwargs)
+        agent.cancel()
+        return options
+
+    def observe(server, method, **params):
+        if "workspaceRun" in params:
+            launches.append(method)
+        return send(server, method, **params)
+
+    monkeypatch.setattr(workspace, "child_options", interrupted)
+    monkeypatch.setattr(mlldlive.LiveMlld, "request", observe)
+    try:
+        with pytest.raises(mod.Cancelled):
+            agent.execute_script({"source": 'append "late" to "late.txt"'}, 1, tools.dispatch)
+        assert launches == []
+        assert not (tmp_path / "work" / "late.txt").exists()
+    finally:
+        agent.close()
+
+
 def test_cancel_agent_reuses_live_process(tmp_path, installed_mlld):
     if not installed_mlld:
         pytest.skip("mlld not installed")
@@ -130,24 +157,25 @@ def test_cancel_agent_reuses_live_process(tmp_path, installed_mlld):
             execute({"source": 'show "ready"\nrun cmd { sleep 10 }'}, 1)
         stopped.set()
 
+    ready = threading.Event()
+    agent.workspace_progress = lambda text: ready.set() if "ready" in text else None
+    tools.project_evidence = None
+    tools.tool_hidden = False
     thread = threading.Thread(target=run)
     thread.start()
     try:
-        deadline = time.monotonic() + 5
-        while not agent.out_path(1).exists() or not agent.out_path(1).read_text().endswith("ready\n"):
-            assert time.monotonic() < deadline
-            time.sleep(0.01)
-        proc = agent._request.proc
+        assert ready.wait(5)
+        live = agent._live
         agent.cancel()
         thread.join(4)
         assert stopped.is_set()
         agent.reset_cancel()
         assert execute({"source": 'show "after"'}, 2).startswith("after\n[exit 0")
-        assert agent._live.proc is proc
+        assert agent._live is live
     finally:
         agent.close()
         thread.join(5)
-    assert proc.poll() is not None
+    assert live.proc is None or live.proc.poll() is not None
 
 
 def test_command_warning_does_not_classify_user_output_or_redacted_diagnostics():
@@ -183,11 +211,11 @@ def test_failed_command_warns_but_script_can_still_succeed(tmp_path, installed_m
     finally:
         srv.close()
     results = [e for e in export.journal(h) if e["kind"] == "tool_result"]
-    assert [(r["exit_code"], r["command_failures"]) for r in results] == [(0, [1]), (0, [])]
+    assert [(r["exit_code"], r["command_failures"]) for r in results] == [(None, [1]), (None, [])]
     ends = [e for kind, e in events if kind == "tool_end"]
     assert [e["command_failures"] for e in ends] == [[1], []]
-    assert "continued\n[exit 0" in ends[0]["result"]
+    assert "continued\n[status unavailable" in ends[0]["result"]
     steps = [e for e in control.history(h) if e["type"] == "tool"]
     warning = "1 command failed (exit 1)"
-    assert steps[0]["ok"] and warning in steps[0]["status"] and "failed" not in steps[1]["status"]
+    assert steps[0]["ok"] is None and warning in steps[0]["status"] and "failed" not in steps[1]["status"]
     assert warning in export.export_html(h) and warning in session.export_markdown(h)

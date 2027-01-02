@@ -34,9 +34,8 @@ exe @admit(args, timeout, project, harness, view) = [
 ]
 
 >> An owner may already have withheld this provider ID. Never send even the diagnostic fields to its log.
-exe @govern(args, timeout, project, harness = null, hidden = false, view = "effects") = [
-  let @mode = @project == null ? @view : (@project.view ?? "redacted")
-  if !["effects", "redacted"].includes(@mode) [ bail "Invalid workspace projection" ]
+exe @govern(args, timeout, project, harness = null, hidden = false) = [
+  let @mode = @project == null && @harness != null ? "effects" : "redacted"
   let @run = @admit(@args, @timeout, @project, @harness, @mode)
   if @hidden || @run.withheld [
     => { status: @run.status, withheld: true, security: { secret: true, labels: [".secret"] },

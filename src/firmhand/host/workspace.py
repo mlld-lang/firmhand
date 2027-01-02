@@ -34,68 +34,6 @@ def child_options(planner, cwd, *, storage=None):
     return planner.pure("workspace-run.mld", "workspaceOptions", **paths)
 
 
-class Project(mlldlive.HostSession):
-    # Reuse the runtime's conservative write check and classification-only result records.
-    # A script needs exclusive ownership of the file-backed session between these two operations.
-    def __init__(self, live, session):
-        self.live = live
-        self.key = dict(name="firmhand", host="firmhand", session=session)
-
-    def _persist(self, req):
-        return self._result(req)
-
-    @contextlib.contextmanager
-    def opened(self, parent=None):
-        req = self.live.request("tape:open", **self.key, basePath=self.live.cwd, forkedFrom=parent, lockWaitMs=0)
-        try:
-            self.tape = self._result(req)["tape"]
-            try:
-                yield
-            finally:
-                self.close()
-        except BaseException:
-            self.live.kill(req.proc)
-            raise
-
-    def verify(self, session, **options):
-        params = {**self.key, "session": session, "basePath": self.live.cwd}
-        result = self._result(self.live.request("tape:verify", **params, **options))
-        if not result.get("verified") or not result.get("files"):
-            raise RuntimeError("Missing or invalid project policy tape")
-        return result["files"]
-
-    @classmethod
-    def for_tool(cls, worker, live):
-        current = worker.meta.get("mlld_session")
-        if not current:
-            if policy_root(Path(live.cwd).resolve()) or worker.meta.get("mlld_parent_session"):
-                raise RuntimeError("Missing verified project ownership")
-            return None
-        project = cls(live, current)
-        project.verify(current)
-        return project
-
-    @classmethod
-    def execute(cls, host, live, args, cmd, timeout, write):
-        project = cls.for_tool(host, live)
-        if not project:
-            return host.process_script(live, cmd, timeout, write)
-        with project.opened(host.meta.get("mlld_parent_session")):
-            host.meta.update(mlld_session=project.key["session"], mlld_store=False)
-            host.save_meta()
-            key, check = project.check(args)
-            verdict = check.get("verdict")
-            if verdict != "allow":
-                reason = "requires approval" if verdict == "ask" else "denied"
-                write(f"mlld: project policy {reason}; the script was not run\n")
-                return {"status": "denied", "denials": [{"verdict": verdict, "check": check.get("check")}]}
-        result = host.process_script(live, cmd, timeout, write, host_session={**project.key, "author": "model"})
-        if (result.get("error") or {}).get("code") != "INVALID_REQUEST":
-            with project.opened():
-                project.record(key, result)
-        return result
-
-
 class ChildProgress:
     """One request, one foreground invocation. The final reply remains authoritative."""
 
@@ -133,10 +71,35 @@ class ChildProgress:
                 self.display = None
 
 
-class GovernedProject(Project):
-    """Private binding for the two-host gate. Do not replace the production runner before parity."""
+class Project(mlldlive.HostSession):
+    # Reuse the runtime's conservative write check and classification-only result records.
+    # A script needs exclusive ownership of the file-backed session between these two operations.
+    def __init__(self, live, session):
+        self.live = live
+        self.key = dict(name="firmhand", host="firmhand", session=session)
 
-    view = "redacted"
+    def _persist(self, req):
+        return self._result(req)
+
+    @contextlib.contextmanager
+    def opened(self, parent=None):
+        req = self.live.request("tape:open", **self.key, basePath=self.live.cwd, forkedFrom=parent, lockWaitMs=0)
+        try:
+            self.tape = self._result(req)["tape"]
+            try:
+                yield
+            finally:
+                self.close()
+        except BaseException:
+            self.live.kill(req.proc)
+            raise
+
+    def verify(self, session, **options):
+        params = {**self.key, "session": session, "basePath": self.live.cwd}
+        result = self._result(self.live.request("tape:verify", **params, **options))
+        if not result.get("verified") or not result.get("files"):
+            raise RuntimeError("Missing or invalid project policy tape")
+        return result["files"]
 
     def check(self, host, key, args):
         with self.opened(host.meta.get("mlld_parent_session")):
@@ -163,7 +126,7 @@ class GovernedProject(Project):
                 raise ValueError("Missing project record")
 
     @classmethod
-    def execute(cls, host, live, args, cmd, timeout, write, *, binding, hidden):
+    def run(cls, host, live, args, timeout, write, *, binding, hidden):
         # Only an owner binding enables policy callbacks. Never silently downgrade a changed workspace.
         invocation = Path(live.cwd).resolve(strict=True)
         root = policy_root(invocation)
@@ -215,12 +178,14 @@ class GovernedProject(Project):
         env = {k: v for k, v in live.env.items() if k not in reserved}
         with contextlib.closing(mlldlive.LiveMlld(live.argv, str(agent_project()), env, os.devnull)) as owner:
             rpc = Exchange(owner, WORKSPACE, service, poll, RuntimeError)
-            payload = dict(args=args, timeout=timeout, view=cls.view, project=bool(project), hidden=hidden)
+            payload = dict(args=args, timeout=timeout, project=bool(project), hidden=hidden)
             display = getattr(host, "workspace_progress", None)
             observer = None
             if display and not hidden:
                 options["workspaceRun"]["observer"] = {"version": 1}
                 observer = ChildProgress(display)
+            # Preparing the grant can outlast the client. Polling a sent request is too late to prevent launch.
+            host._check_cancel()
             frame = rpc.execute(payload, workspace=options, timeout=timeout + 60, observer=observer)
         result = json.loads(frame["result"]["output"])
         if project and (not status or result["status"] != status):
@@ -285,16 +250,12 @@ class WorkspaceTools:
     def dispatch(self, live, args, cmd, timeout, write):
         self.host._check_cancel()
         try:
-            options = {}
-            if Project is GovernedProject:
-                evidence = getattr(self, "project_evidence", None)
-                options = dict(binding=evidence and evidence["binding"], hidden=self.tool_hidden)
-            result = Project.execute(self.host, live, args, cmd, timeout, write, **options)
+            evidence = self.project_evidence
+            result = Project.run(self.host, live, args, timeout, write,
+                                 binding=evidence and evidence["binding"], hidden=self.tool_hidden)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             self.host._check_cancel()
             raise Stop("Cannot verify or update workspace policy history; check mlld and the project tape.") from exc
-        if (result.get("error") or {}).get("code") == "INVALID_REQUEST":
-            raise Stop("Model-authored workspace sessions require mlld with host_session.author support.")
         self.tool_security = dict(result.get("security") or {}, command_failures=result.get("command_failures"),
                                   denials=result.get("denials"))
         self.tool_status = result["status"]

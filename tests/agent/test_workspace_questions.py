@@ -220,9 +220,7 @@ def governed_questions(request, handoff, host_env, monkeypatch):
     Path("rules.mld").write_text('''policy @rules = { * { fs: { protect: ["@root/blocked"] } } }
 export { @rules }
 ''')
-    if terminal:
-        monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
-    else:
+    if not terminal:
         controls.bind_fray_project(Path.cwd())
         host_env.update(MLLD_BOX="on", QUESTION_BRIDGE="yes")
 

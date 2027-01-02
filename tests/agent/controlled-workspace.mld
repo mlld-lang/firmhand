@@ -12,7 +12,7 @@ const @data = @input.sdk
 const @initial = @workspaceStart(@data)
 const @record = @openProject()
 exe @witness() = @proof(@record.data)
-const @policy = { check: @checkProject, record: @recordProject, witness: @witness, view: @data.view }
+const @policy = { check: @checkProject, record: @recordProject, witness: @witness }
 const @accepted = @enter(@data.id, @data.meta.session_id, @data.restored.turn ?? 0,
                          @data.args.session, @initial.questions[0])
 const @control = @accepted ? @transport(@accepted, @save) : null

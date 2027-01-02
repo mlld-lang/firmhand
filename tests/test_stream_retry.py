@@ -45,7 +45,7 @@ def client(tmp_path, monkeypatch):
 
 
 def test_stream_host_has_no_legacy_agent_fallback(client):
-    for name in ("account", "receive_stream", "tool_mlld", "_run_mlld", "_mlld_host",
+    for name in ("account", "receive_stream", "tool_mlld", "process_script", "_run_mlld", "_mlld_host",
                  "compact_context", "call_model", "_summary_request"):
         assert not hasattr(client, name), name
 
@@ -932,7 +932,7 @@ def test_parseable_cut_off_call_is_not_executable(client, monkeypatch, provider)
     assert "cut off before this call was complete" in str(client.items)
 
 
-def test_mixed_tool_output_is_withheld_before_formatting_and_on_replay(client, tmp_path, installed_mlld):
+def test_mixed_tool_output_is_redacted_before_formatting_and_on_replay(client, tmp_path, installed_mlld):
     from firmhand import export
 
     client.cfg["mlld_bin"] = installed_mlld
@@ -945,15 +945,16 @@ def test_mixed_tool_output_is_withheld_before_formatting_and_on_replay(client, t
         assert client.run_turn() == ("replied", "done")
     finally:
         client.close()
-    marker = "[withheld: secret]"
     facts, = [r for a, r in client.actions if a["op"] == "workspace" and a["number"]]
-    assert facts["withheld"] and facts["output"] is None
-    assert "outside line" not in str(client.actions) and "inside line" not in str(client.actions)
+    assert not facts["withheld"] and facts["status"] == "withheld"
+    assert facts["output"]["text"] == "outside line\nafter\n"
+    assert "inside line" not in str(client.actions)
+    marker, = [data["result"] for kind, data in client.events if kind == "tool_end"]
+    assert marker == "outside line\nafter\n[status unavailable, untrusted]"
     for items in (client.sends[1], fakes.transcript(client.h)):
         assert [i["output"] for i in items if i.get("type") == "function_call_output"] == [marker]
-    assert [data["result"] for kind, data in client.events if kind == "tool_end"] == [marker]
     entry, = [e for e in export.timeline(client.h) if e["kind"] == "mlld"]
-    assert export.bash_output(entry) == marker
+    assert export.bash_output(entry) == facts["output"]["text"]
     log = (client.out_dir / "t001_c1.txt").read_text()
     assert "outside line" in log and "inside line" not in log
 
@@ -962,12 +963,8 @@ def test_stream_formatter_clips_public_windows_and_formats_hook_errors(client, m
     client.cfg.update(tool_output_max_chars=4)
     client.pre_bash_hook = lambda source: "local rule" if source == "show 2" else None
 
-    def run(live, cmd, timeout, write):
-        write("🍎abcdef🍏\n")
-        return dict(status="ok", denials=[], security=dict(untrusted=True, labels=[".example"]))
-
-    monkeypatch.setattr(client, "process_script", run)
-    calls = [fakes.call("mlld", i, source=f"show {i}") for i in (1, 2)]
+    calls = [fakes.call("mlld", 1, source='const .untrusted @x = "🍎abcdef🍏"\nshow @x'),
+             fakes.call("mlld", 2, source="show 2")]
     client.script = [{"status": "completed", "output": calls}, "done"]
     try:
         assert client.run_turn() == ("replied", "done")
@@ -975,9 +972,9 @@ def test_stream_formatter_clips_public_windows_and_formats_hook_errors(client, m
         client.close()
     first, second = [a["item"]["output"] for a, _ in client.actions if a["op"] == "save_result"]
     assert first.startswith("🍎a\n…[5 chars truncated; full output: ") and "]…\n🍏\n[exit 0," in first
-    assert first.endswith("s, untrusted, labels .example]")
+    assert "s, untrusted, labels " in first and ".untrusted" in first
     assert second == "mlld: blocked by hook: local rule"
-    assert "abcdef" not in str(client.actions)
+    assert "abcdef" not in first
     assert [i["output"] for i in client.sends[1] if i.get("type") == "function_call_output"] == [first, second]
 
 
@@ -1000,9 +997,7 @@ def test_stream_rejects_replaced_withheld_marker_before_next_call(client, monkey
     ran = []
     service = stream.StreamTurn.service
 
-    def run(live, cmd, timeout, write):
-        ran.append(cmd)
-        return dict(status="ok", denials=[], security={"labels": [".secret:local"]})
+    client.pre_bash_hook = ran.append
 
     def corrupt(self, name, action):
         if name == "save_result":
@@ -1010,16 +1005,16 @@ def test_stream_rejects_replaced_withheld_marker_before_next_call(client, monkey
             action = {**action, "item": {**action["item"], "output": "unexpected replacement"}}
         return service(self, name, action)
 
-    monkeypatch.setattr(client, "process_script", run)
     monkeypatch.setattr(stream.StreamTurn, "service", corrupt)
-    calls = [fakes.call("mlld", i, source=f"show {i}") for i in (1, 2)]
+    secret = 'const .secret @x = "hidden"\nshow @x'
+    calls = [fakes.call("mlld", 1, source=secret), fakes.call("mlld", 2, source="show 2")]
     client.script = [{"status": "completed", "output": calls}, "unexpected"]
     try:
         with pytest.raises(stream.HistoryError, match="Invalid streamed tool outcome"):
             client.run_turn()
     finally:
         client.close()
-    assert ran == ["show 1"] and len(client.sends) == 1
+    assert ran == [secret] and len(client.sends) == 1
     assert not any(kind == "tool_end" for kind, _ in client.events)
 
 
@@ -1285,10 +1280,7 @@ def test_stream_protected_ids_survive_new_turns_edits_and_restart(client, provid
     client.cfg.update(max_turns=1)
     client.script = [{"status": "completed", "output": [call]}]
 
-    def protected(*args):
-        return dict(status="ok", denials=[], security={"labels": [".secret:local"]})
-
-    monkeypatch.setattr(client, "process_script", protected)
+    call["arguments"] = json.dumps(dict(source='const .secret @x = "hidden"\nshow @x'))
     assert client.run_turn()[0] == "stopped_max_turns"
     assert "[withheld: secret]" in str(fakes.transcript(client.h))
     replacement = fakes.result_row(provider, key, "replaced private result")
@@ -1309,7 +1301,7 @@ def test_stream_protected_ids_survive_new_turns_edits_and_restart(client, provid
     assert fresh.start()
     assert fresh.items == [masked, public]
     monkeypatch.setattr(fresh.provider, "send", client.provider.send)
-    monkeypatch.setattr(fresh, "process_script", lambda *args: dict(status="ok", denials=[], security={}))
+    call = fakes.call("mlld", 1, source="show 1")
     client.script = [{"status": "completed", "output": [call]}, "done"]
     assert fresh.run_turn() == ("replied", "done")
     assert "replaced private result" not in str(client.sends)

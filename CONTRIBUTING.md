@@ -168,6 +168,8 @@ tests/                   offline tests against scripted fake model APIs
 The installed CLI and streaming clients use `agent/loop.mld`. See [the agent README](agent/README.md) for
 the minimum mlld build. Harbor stages the standalone launcher and packaged mlld project in task
 containers, not a second Python runner. Implement agent behavior in mlld, not in the host primitives.
+Exercise `agent/governed.mld` through the shipped clients. Do not replace the workspace executor or rewrite
+a launcher for handoff tests. Compare the full prepared result with the receipt and next provider input.
 
 ## Reporting bugs
 

@@ -1490,6 +1490,7 @@ def run_session(args, link, binary, screen, read):
             # Direct stderr writes move the cursor behind the full-screen renderer’s back.
             worker.host.log_to_stderr = False
             worker.host.observer = screen.event
+            worker.host.workspace_progress = lambda text: screen.event("preview", {"text": text})
             worker.steering = screen.steering
             worker.return_drafts = screen.recover_inputs
         elif (args.chat and os.name == "posix" and os.environ.get("TERM") != "dumb"

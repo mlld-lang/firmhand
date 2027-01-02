@@ -72,8 +72,11 @@ class PrivatePolicyFixture(StreamingClient):
                 reason = "requires approval" if verdict == "ask" else "denied"
                 write(f"{TOOL}: project policy {reason}; the script was not run\n")
                 denial = {"verdict": verdict, "check": check.get("check")}
-                return {"status": "denied", "denials": [denial]}
-        result = self.process_script(live, cmd, timeout, write)
+                return {"status": "denied", "denials": [denial], "exit_code": 1, "killed": False}
+        # Generate historical evidence only. Production never submits model scripts to process.
+        path = str(Path(live.cwd) / "firmhand-script.mld")
+        result = live.request("process", script=cmd, filePath=path).run(timeout, write)
+        result.update(exit_code=int(result["status"] != "ok"), killed=result["status"] == "timeout")
         if host and not self._cancel.is_set():
             # A hard timeout may have ended the connection that owned the check.
             live.host_session(host.session, host.parent, host.store).record(call_id, result)
@@ -100,3 +103,11 @@ class PrivatePolicyFixture(StreamingClient):
             self.meta.update(mlld_session=host.session, mlld_store=True)
             self.save_meta()
         return host
+
+
+def private_store(directory):
+    """Mark a completed history as requiring a private policy store instead of swapping the executor."""
+    from firmhand.runtime.agent import read_json, write_json
+
+    path = directory / ".state/meta.json"
+    write_json(path, dict(read_json(path, None), mlld_store=True))

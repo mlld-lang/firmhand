@@ -557,8 +557,7 @@ class SessionHost:
             "session_id": uuid.uuid4().hex, "auth": None,
         }
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
-        self._cancel_lock = threading.Lock() # synchronizes cancel() with _request / _abort registration
-        self._request: _mlldlive.Request | None = None
+        self._cancel_lock = threading.Lock() # synchronizes cancel() with _abort registration
         self._live: Any = None                         # the long-running mlld server, started on the first script
         self._live_key: tuple[str, ...] | None = None
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
@@ -826,15 +825,7 @@ class SessionHost:
                 f.flush()
 
             res = dispatch(live, args, cmd, timeout, write)
-            # A governed child can withhold even whether it failed or timed out.
-            killed = res.get("killed", res["status"] == "timeout")
-            rc = res.get("exit_code", 0 if res["status"] == "ok" else 1)
-            if res["status"] == "error" and res.get("error"):
-                err = res["error"]
-                write(f"mlld: {err.get('code')}: {err.get('message')}\n")
-            elif res["status"] == "gone" and not self._cancel.is_set():
-                write(f"mlld: server exited during this script; check that {live.argv[0]} supports "
-                      f"'serve live --stdio'. See {live.stderr_path}. The next script starts a new server.\n")
+            killed, rc = res["killed"], res["exit_code"]
             security = res.get("security") or {}
         self._check_cancel()                   # a stopped turn does not show its output to the model
         dur = now() - t1
@@ -872,20 +863,6 @@ class SessionHost:
 
     def _cache_keepalive(self) -> Callable[[threading.Event, float], None] | None:
         return None
-
-    def process_script(self, live: _mlldlive.LiveMlld, cmd: str, timeout: int, write: Callable[[str], None],
-                       **options: Any) -> dict[str, Any]:
-        on_wait = self._cache_keepalive()
-        with self._cancel_lock:
-            self._check_cancel()
-            # The virtual path anchors relative loads in the workdir, not the session log directory.
-            path = str(Path(live.cwd) / "firmhand-script.mld")
-            self._request = live.request("process", script=cmd, filePath=path, **options)
-        try:
-            return self._request.run(timeout, write, on_wait=on_wait)
-        finally:
-            with self._cancel_lock:
-                self._request = None
 
     def close(self) -> None:
         if self._live is not None:
@@ -1037,9 +1014,7 @@ class StreamHost(SessionHost):
         """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
-            request, resp, abort = self._request, self._resp, self._abort
-        if request is not None:
-            request.cancel()
+            resp, abort = self._resp, self._abort
         if abort is not None:
             try:
                 abort()

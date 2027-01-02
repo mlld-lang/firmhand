@@ -14,7 +14,8 @@ from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.keys import Keys
 from rich.console import Console
 
-from fakes import FakeResponses, call, developer_texts, load_runtime, make_session, say, transcript, shell_script
+from fakes import FakeResponses, blocking_command, call, command_running, developer_texts, load_runtime
+from fakes import make_session, say, transcript, shell_script
 from repl_driver import Driver, wait_until
 from firmhand.host.stream import StreamingClient
 from firmhand import cli, session, ui
@@ -105,19 +106,20 @@ def test_an_interrupt_closes_open_tool_calls_and_tells_the_model(tmp_path):
     assert any("interrupted your previous turn" in t for t in developer_texts(sent))
 
 
-def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("echo $$ > pid; sleep 30"))]])
+@pytest.mark.parametrize("descendant", [False, True])
+def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path, descendant):
+    srv = FakeResponses([[call("mlld", 1, source=blocking_command(descendant=descendant))]])
     try:
         h = make_session(tmp_path, srv.url)
         agent = load_runtime(h).Agent(h)
         agent.start()
         # Deliver a real SIGINT only once the workspace command is running, never during interpreter startup.
-        pid_file = tmp_path / "work" / "pid"
+        work = tmp_path / "work"
         finished = threading.Event()
 
         def interrupt():
             while not finished.wait(0.02):
-                if pid_file.exists() and pid_file.read_text().strip():
+                if command_running(work):
                     os.kill(os.getpid(), signal.SIGINT)
                     return
 
@@ -129,9 +131,8 @@ def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
         finally:
             finished.set()
             watcher.join()
-        pid = int(pid_file.read_text())
-        time.sleep(0.2)
-        assert subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode == 1
+        wait_until(lambda: not command_running(work), timeout=3, what="the command group to exit")
+        assert not (work / "should-not-exist").exists()
     finally:
         srv.close()
 
@@ -323,21 +324,20 @@ def test_typing_while_the_model_works_is_delivered_at_its_next_step(tmp_path):
 
 
 def test_esc_stops_a_running_command_and_the_session_goes_on(tmp_path):
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("echo $$ > pid; sleep 30"))],
+    srv = FakeResponses([[call("mlld", 1, source=blocking_command())],
                          [say("Stopped, as you asked.")]])
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         drv.send("run the long job\r")
-        wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text().strip(), what="the command")
+        wait_until(lambda: command_running(tmp_path), what="the command")
         t0 = time.time()
         drv.send("\x1b")
         drv.wait_idle()
         assert time.time() - t0 < 5
         assert "Interrupted" in drv.out
-        pid = int((tmp_path / "pid").read_text())
-        wait_until(lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0,
-                   what="the command's process to exit")
+        wait_until(lambda: not command_running(tmp_path), timeout=3, what="the command group to exit")
+        assert not (tmp_path / "should-not-exist").exists()
         drv.turn("ok, what happened?")
         drv.quit()
     finally:

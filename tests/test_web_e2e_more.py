@@ -673,7 +673,7 @@ def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, 
 
 
 def test_stopping_returns_a_queued_image_to_the_composer(tmp_path, isolated_home, page):
-    srv = FakeResponses([[call("mlld", 1, source="run cmd { echo begun }\nrun cmd { sleep 30 }")]])
+    srv = FakeResponses([[call("mlld", 1, source="show \"begun\"\nrun cmd { sleep 30 }")]])
     httpd, hub = serve(tmp_path, srv.url, page)
     try:
         send(page, "wait")

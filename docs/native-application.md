@@ -311,7 +311,7 @@ written only to a file does not by itself influence the next check. The parent c
   Match `ready`, `entry` and `closing` frames by request ID and invocation. A permitted prefix can arrive live;
   the closing view may repeat it, add entries or withhold the view. Render each ordinal once. Never persist or
   forward these frames to a model. Only the ordinary reply supplies the result. Missing frames do not justify a
-  retry. The [production switch](native-application-roadmap.md#requirements-for-the-production-switch) is separate.
+  retry. See [the shared governor](#one-governed-execution-path).
 - **Policy:** [#744](https://github.com/mlld-lang/mlld/issues/744) confirms that a constant outcome marker can pair
   a call with a successful child run already accounted for on the same project session. It cannot replace classification
   of actual result data. Test both clean and explicitly `.untrusted` output.
@@ -322,7 +322,7 @@ written only to a file does not by itself influence the next check. The parent c
 ## One governed execution path
 
 Project and non-project calls use the same [governor](../agent/governed.mld) in the standalone path and the
-private hosted comparison. Only the owner can grant the optional project callbacks. Without them there is no
+hosted clients. Only the owner can grant the optional project callbacks. Without them there is no
 policy tape to check, not permission to ignore a project. Refuse a missing or changed binding before launch.
 
 The hosted adapter keeps the snapshot gate ahead of the pre-hook. A block runs neither a child nor a post-hook.
@@ -330,14 +330,17 @@ A project refusal skips the post-hook too. The host applies its own shell filter
 full output to the tool log and supplies bounded windows for the shared Unicode clipper. A standalone writer
 need not offer hooks or full logs. Neither the log nor the journal replaces the conversation receipt.
 
-The executor substitution in the [handoff tests](../tests/agent/test_handoff.py) is private. At
-[production cutover](https://github.com/mlld-lang/firmhand/issues/126), remove that substitution and the
-superseded [host process path](../src/firmhand/host/workspace.py), after verifying incremental output and
-status under redaction. Until then the production hosted runner remains in use and the shipped
-[standalone launcher](../agent/direct.sh) requires the private owner grant for projects.
-There is no runtime selector or retry through another executor.
+The production switch removed Python’s `Project.execute` verdict handling, `process_script` model requests,
+the raw file tailer, the comparison selector and executor swaps. [Workspace I/O](../src/firmhand/host/workspace.py)
+verifies the owner binding and paired callbacks; mlld decides admission, projection and outcome. The host retains
+transport, rendering, hooks, storage, cancellation and cache refresh. Live `process` for history operations is not
+a model executor. Both hosts rely on verified checkpoints, not separate recovery rules. Refuse private legacy
+policy stores, missing or divergent project tapes, mismatched bindings and unverifiable histories without writes.
+There is no migration, fallback executor or replay. The [standalone launcher](../agent/direct.sh) requires an
+independent grant for projects. Without a project, standalone uses aggregate ordered effects; the hosted path
+always requests independently redacted output and status.
 
-A web owner can request `workspaceRun.observer` version 1. Route only frames matching the live request and its
+Web and TUI owners can request `workspaceRun.observer` version 1. Route only frames matching the live request and its
 ready invocation. Reconcile closing entries by ordinal **before** clipping; the completed tool panel replaces the
 preview. Progress goes only to current subscribers, not the replay buffer, log, transcript, tape or provider. It
 is a permitted prefix, not a stream of subprocess bytes. It can stop before a command or file operation. Losing
@@ -611,8 +614,9 @@ On browser reconnect, `application` is the authorized snapshot or null. Only the
 restore editable drafts. An unconfirmed write does not publish success or return input from the in-memory
 queue. Reopen the session to check durable evidence; do not automatically repeat the submission.
 
-Provider previews and transport receipts stay local. The prepared governed adapter uses the verified workspace
-binding; the production script executor and incremental child output switch remain separate (#125 and #126).
+Provider previews and transport receipts stay local. ACP closes a call with undisclosed status as a completed
+exchange labelled `status unavailable`, not a failed command. The streaming adapter uses the verified workspace
+binding and routes permitted previews only to current web subscribers.
 
 ### Headless output
 
@@ -678,13 +682,6 @@ Run both directions and the non-project controls with `uv run pytest -q --real-m
 - Evaluate non-blocking delivery beyond the private owners. The feature-gated state waits from
   [#743](https://github.com/mlld-lang/mlld/pull/743) landed in #747. They are optional coordination, not durable
   receipts or a prerequisite for the first headless interaction.
-- [Converge production execution](native-application-roadmap.md#production-convergence-and-retirement). Replace
-  the hosted `Project.execute` path with the shared governor for project and non-project sessions. Keep host
-  checks on grants and storage. Repeat the standalone handoff tests without substituting the terminal executor.
-  Do not retry a failed launch through another executor.
-- Verify that all clients use the same application decisions for submission, steering, interruption, resume and
-  forks. Preserve verified history where existing readers suffice. Reject unsupported histories without replay,
-  resetting policy or maintaining a second execution path.
 
 Use the same [lifecycle hooks](plugins.md#application-lifecycle-hooks) in interactive and callable instances.
 A full UI API, a TUI rewrite and removing all Python code are not prerequisites for handoff. See the

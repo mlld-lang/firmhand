@@ -131,8 +131,22 @@ def test_a_miss_or_partial_rewrite_stops_refreshing(tmp_path, monkeypatch, read)
 def test_stop_when_another_read_would_cost_more_than_the_savings(tmp_path, monkeypatch):
     # 900 cached tokens save $0.0018 on a write. One refresh costs $0.001045; a second would lose money.
     prices = {**PRICES, "cache_write": 3e-6}
-    srv, h = run(tmp_path, monkeypatch, [[tool_use("mlld", 1, source="run cmd { sleep 1.1 }")], [text("done")]],
-                 pricing_per_token=prices)
+    # Start the second interval after the fake has answered, not a fixed time after workspace startup.
+    source = shell_script("while [ ! -f refreshed ]; do sleep 0.05; done; sleep 0.7; touch finished")
+    srv = FakeAnthropic([[tool_use("mlld", 1, source=source, timeout_s=10)], [text("done")]])
+    answer = srv.answer_keepalive
+
+    def refreshed(handler, body):
+        answer(handler, body)
+        (tmp_path / "work" / "refreshed").touch()
+
+    srv.answer_keepalive = refreshed
+    try:
+        h = claude(tmp_path, srv.url, monkeypatch, pricing_per_token=prices)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert (tmp_path / "work" / "finished").exists()
     assert len(srv.keepalives) == 1
     assert meta(h)["cache_keepalive_cost_usd"] == pytest.approx(0.001045)
 
@@ -155,7 +169,7 @@ def test_the_timeout_still_kills_a_command_that_is_being_kept_warm(tmp_path, mon
     srv, h = run(tmp_path, monkeypatch, [[tool_use("mlld", 1, source="run cmd { sleep 30 }", timeout_s=1)],
                          [text("done")]],
                  cache_keepalive_max=1)
-    assert "[killed after 1s timeout]" in json.dumps(transcript(h))
+    assert "[withheld: secret]" in json.dumps(transcript(h))
     assert len(srv.keepalives) == 1                              # cache_keepalive_max
 
 
@@ -210,7 +224,7 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
         module.write_text(script.replace("timeout: 1000 ", "timeout: 4000 "))
         monkeypatch.setattr(stream, "AGENT_DIR", root)
 
-    cmd = "sleep 0.7" if end == "exit" else "sleep 1.5; echo late"
+    cmd = "sleep 0.7; touch finished" if end == "exit" else "sleep 1.5; touch finished"
     srv = FakeAnthropic([[tool_use("mlld", 1, source=shell_script(cmd), timeout_s=1)], [text("done")]])
     h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0.15)
     mod = load_runtime(h)
@@ -243,8 +257,8 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
                 agent.run()
         else:
             assert agent.run() == 0
-            expected = "killed after 1s timeout" if end == "timeout" else "exit 0"
-            assert expected in json.dumps(transcript(h))
+            assert (tmp_path / "work" / "finished").exists() == (end == "exit")
+            assert "[withheld: secret]" in json.dumps(transcript(h))
         # Measure the tool itself, excluding mlld startup and the next inference.
         assert times.get("tool_end", time.monotonic()) - times["tool_start"] < 3
         assert len(srv.keepalives) == 1 and disconnected.wait(1)
@@ -277,6 +291,7 @@ def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_
   continue
 ]
 if !@fileExists("refreshed") [ bail "Missing cache receipts" ]
+append "ready" to "finished"
 show "ready"'''
     # A provider rejecting zero-output requests should not be asked again in the next batch.
     batches = 2 if mode == "unsupported" else 1
@@ -319,14 +334,14 @@ show "ready"'''
 
         monkeypatch.setattr(client, "journal", signal)
     if mode == "changed":
-        original = client.process_script
+        original = client.execute_script
 
         def changed(*args, **kwargs):
             with monkeypatch.context() as patch:
                 patch.setenv("FH_ANTHROPIC_KEY", "different-test-account")
                 return original(*args, **kwargs)
 
-        monkeypatch.setattr(client, "process_script", changed)
+        monkeypatch.setattr(client, "execute_script", changed)
     try:
         client.start()
         status, _ = client.submit("Run the command")
@@ -346,8 +361,10 @@ show "ready"'''
         entries = journal(h, "cache_keepalive")
         if mode == "hit":
             assert (tmp_path / "work/refreshed").exists()
-            assert any(block.get("type") == "tool_result" and "ready" in block["content"]
-                       for item in client.items for block in item["content"])
+            assert (work / "finished").read_text() == "ready\n"
+            results = [block["content"] for item in client.items if isinstance(item["content"], list)
+                       for block in item["content"] if block.get("type") == "tool_result"]
+            assert results == ["[withheld: secret]"]
             assert len(entries) == 2
             assert all(e["ok"] and e["hit"] and e["cached_tokens"] == 995 and not e["output_tokens"] for e in entries)
             assert client.meta["cache_keepalive_cost_usd"] == pytest.approx(0.00209)

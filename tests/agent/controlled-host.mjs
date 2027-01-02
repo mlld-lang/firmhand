@@ -7,7 +7,6 @@ const agent = dirname(fileURLToPath(import.meta.url));
 const env = process.env;
 
 function configure(params) {
-    params.payload.view = env.TEST_VIEW || 'redacted';
     if (env.TEST_COMMANDS === 'yes') params.filepath = join(agent, 'controlled-workspace.mld');
     if (env.TEST_WATCH === 'yes') params.hostModules['@firmhand/observer'] = {notify: ['instance']};
 }

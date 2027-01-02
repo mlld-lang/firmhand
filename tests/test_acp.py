@@ -11,7 +11,8 @@ import time
 
 import pytest
 
-from fakes import FakeResponses, call, say, shell_script
+from fakes import FakeResponses, blocking_command, call, command_running, say, shell_script
+from repl_driver import wait_until
 from firmhand import session
 
 
@@ -127,7 +128,7 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
 
 
 def test_prompt_mlld_stream_and_reload(peers, tmp_path):
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("printf acp-demo > result.txt; printf running"))],
+    srv = FakeResponses([[call("mlld", 1, source='output "acp-demo" to "result.txt"\nrun cmd { printf running }')],
                          [say("Done ✓")], [say("Resumed")]])
     configure(srv)
     try:
@@ -141,11 +142,14 @@ def test_prompt_mlld_stream_and_reload(peers, tmp_path):
         ends = updates(peer, "tool_call_update")
         assert starts[0]["kind"] == "execute"
         assert ends[-1]["toolCallId"] == starts[0]["toolCallId"] and ends[-1]["status"] == "completed"
+        assert ends[-1]["content"][0]["content"]["text"].endswith("[status unavailable]")
         peer.close()
         resumed = peers()
         resumed.initialize()
         resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert updates(resumed, "user_message_chunk") and updates(resumed, "tool_call")
+        final = updates(resumed, "tool_call_update")[-1]
+        assert final["status"] == "completed" and final["content"] == ends[-1]["content"]
         assert len(srv.requests) == 2
         assert resumed.response(resumed.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
         assert len(srv.requests) == 3
@@ -154,7 +158,7 @@ def test_prompt_mlld_stream_and_reload(peers, tmp_path):
 
 
 def test_cancel_running_command_and_continue(peers, tmp_path):
-    source = shell_script("echo started", "echo $$ > command.pid; sleep 20; touch should-not-exist")
+    source = blocking_command()
     srv = FakeResponses([[call("mlld", 1, source=source)], [say("Again")]])
     configure(srv)
     try:
@@ -163,17 +167,12 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         sid = peer.new(tmp_path)
         rid = peer.prompt(sid, "wait")
         peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
-        peer.until(lambda m: any(c.get("content", {}).get("text", "").strip() == "started"
-                                 for c in m.get("params", {}).get("update", {}).get("content", [])
-                                 if isinstance(c, dict)))
-        pid = int((tmp_path / "command.pid").read_text())
-        os.kill(pid, 0)
+        wait_until(lambda: command_running(tmp_path), timeout=10, what="the command")
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        wait_until(lambda: not command_running(tmp_path), timeout=3, what="the command group to exit")
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
     finally:
@@ -188,7 +187,7 @@ def test_session_mcp_stdio_is_real_private_and_literal(peers, tmp_path, monkeypa
     # The host's literal ${...} must not be expanded using the agent's environment.
     monkeypatch.setenv("LOCAL_VALUE", "must-not-expand")
     command = session.own_command() + ' mcp call host echo ' + shlex.quote('{"text": "from ACP"}')
-    srv = FakeResponses([[call("mlld", 1, source=shell_script(command))], [say("Called host")]])
+    srv = FakeResponses([[call("mlld", 1, source="run cmd { " + command + " }")], [say("Called host")]])
     configure(srv)
     try:
         peer = peers()
@@ -332,8 +331,10 @@ def test_cancel_model_wait_and_stream_then_continue(peers, tmp_path, monkeypatch
         srv.close()
 
 
-def test_eof_during_a_command_stops_it(peers, tmp_path):
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("sleep 20; touch should-not-exist"))]])
+@pytest.mark.parametrize("running", [False, True])
+def test_eof_during_a_command_stops_it(peers, tmp_path, running):
+    source = blocking_command() if running else shell_script("sleep 20; touch should-not-exist")
+    srv = FakeResponses([[call("mlld", 1, source=source)]])
     configure(srv)
     try:
         peer = peers()
@@ -341,7 +342,10 @@ def test_eof_during_a_command_stops_it(peers, tmp_path):
         sid = peer.new(tmp_path)
         peer.prompt(sid, "wait")
         peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        if running:
+            wait_until(lambda: command_running(tmp_path), timeout=10, what="the command")
         peer.close()
+        assert not command_running(tmp_path)
         assert not (tmp_path / "should-not-exist").exists()
     finally:
         srv.close()
@@ -350,11 +354,12 @@ def test_eof_during_a_command_stops_it(peers, tmp_path):
 def test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp(peers, tmp_path):
     from test_acp_mcp import http_server
     barrier = threading.Barrier(2)
-    command = session.own_command() + ' mcp call host echo "{}"; pwd > cwd.txt'
+    command = session.own_command() + ' mcp call host echo "{}"'
 
     def first(_):
         barrier.wait(4)
-        return [call("mlld", 1, source=shell_script(command))]
+        source = "run cmd { " + command + ' }\nconst @dir = run cmd { pwd }\noutput @dir to "cwd.txt"'
+        return [call("mlld", 1, source=source)]
 
     left, right = FakeResponses([first, [say("left finished")]]), FakeResponses([first, [say("right finished")]])
     a, b = tmp_path / "left", tmp_path / "right"

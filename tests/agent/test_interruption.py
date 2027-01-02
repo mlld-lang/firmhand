@@ -303,7 +303,7 @@ def test_live_steer_finishes_current_script_and_skips_rest(launch, tmp_path, mon
     context = server.requests[1]["input"]
     results = [i for i in context if i.get("type") == "function_call_output"]
     assert [i["call_id"] for i in results] == ["call_mlld_1", "call_mlld_2", "call_mlld_3"]
-    assert "exit 0" in results[0]["output"]
+    assert results[0]["output"].startswith("[status unavailable,")
     assert all("Not started" in i["output"] and "redirected" in i["output"] for i in results[1:])
     assert [i["content"][0]["text"] for i in context[-2:] if i["role"] == "user"] == [
         "Stop after this one.", "Explain instead."

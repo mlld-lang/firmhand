@@ -483,7 +483,7 @@ def test_documentation_discovery(launch):
     assert run.main() == 0
     result, = (item for item in server.requests[1]["input"] if item["type"] == "function_call_output")
     assert "mlld howto" in result["output"]
-    assert "[exit 0," in result["output"]
+    assert "[status unavailable," in result["output"]
 
 
 @pytest.mark.parametrize("timeout,reason", [(99999, "timeout_s must be between"), (12, "blocked by hook: refused")])

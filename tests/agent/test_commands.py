@@ -219,7 +219,9 @@ def test_tui_inspect_live_and_resumed_tools(launch, tmp_path):
         assert b"cat first" not in expect(b"Read first file")
         expect(b"Read second file")
         summary = expect(b"Both read.", final=True)
-        assert b"secondValue" not in summary and b"cat second" not in summary
+        # A transient preview may appear before the answer, but not in the completed view.
+        assert b"cat second" not in summary
+        assert b"secondValue" not in summary.split(b"Both read.", 1)[1]
         send(b"/tool\r")
         expect(b"secondValue")
         send(b"\x1b[D")

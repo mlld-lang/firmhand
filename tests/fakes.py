@@ -143,6 +143,34 @@ class FakeResponses:
         self.httpd.server_close()
 
 
+def blocking_command(*, descendant=False):
+    # A PID inside a Linux workspace may be 1. The host can observe the lock across PID namespaces.
+    # In the process-group test a sleeping child inherits the descriptor before we signal readiness.
+    return shell_script(f"""python3 - <<'PYTHON'
+import fcntl, subprocess, time
+with open('command.lock', 'w') as lock:
+    child = subprocess.Popen(['sleep', '30'], pass_fds=(lock.fileno(),)) if {descendant} else None
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if child:
+        child.wait()
+    else:
+        time.sleep(30)
+    open('should-not-exist', 'w').close()
+PYTHON""")
+
+
+def command_running(directory):
+    import fcntl
+    try:
+        with (directory / "command.lock").open("r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
 def shell_script(*commands):
     """Use the same mlld shell block for fixtures with redirects, heredocs or several shell commands."""
     policy = "policy @allow_sh = { * { capabilities: { sh: true } } }"
