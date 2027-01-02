@@ -670,7 +670,7 @@ def test_transient_provider_failure_exhausts(launch, tmp_path, monkeypatch, kind
 
 @pytest.mark.parametrize("kind, code", [
     ("http400", "content_policy_violation"), ("failed", "insufficient_quota"), ("failed", "invalid_request_error"),
-    ("http400", "invalid_prompt"), ("failed", "invalid_prompt"),
+    ("http400", "invalid_prompt"), ("failed", "invalid_prompt"), ("failed", "cyber_policy"),
 ])
 def test_recognized_provider_rejection_stops_at_once(launch, tmp_path, monkeypatch, kind, code):
     server, _ = launch
@@ -683,6 +683,9 @@ def test_recognized_provider_rejection_stops_at_once(launch, tmp_path, monkeypat
     assert row["next"] == "stop" and row["code"] == code and row["attempts"] == row["attempt"] == 1
     assert row["outcome"] == "stopped" and row["waited_s"] == 0
     assert "Stopped after 1 attempt." in fakes.meta(directory)["finish_summary"]
+    if code == "cyber_policy":
+        # The provider decides this on content. Say so, rather than "a failed response".
+        assert "flagged for possible cybersecurity risk (cyber_policy)" in fakes.meta(directory)["finish_summary"]
 
 
 def test_terminal_shows_failed_attempts_and_the_log(launch, tmp_path, monkeypatch):

@@ -838,6 +838,10 @@ class Driver(WorkspaceTools):
             raise Stop("ChatGPT rejected the login. Run `firmhand login`.")
         # Provider modules reduce untrusted errors to a fixed vocabulary before crossing the bridge.
         code = result.get("code")
+        if code == "cyber_policy":
+            # The provider's safety check decides on content, so the same request is refused again.
+            raise Stop(f"{provider} declined this request: its content was flagged for possible cybersecurity "
+                       "risk (cyber_policy). Retrying the same request will not help.")
         detail = f" · {code}" if code else ""
         if result.get("http"):
             raise Stop(f"{provider} request failed (HTTP {result['http']}){detail}")
