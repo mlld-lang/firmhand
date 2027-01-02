@@ -16,7 +16,7 @@ import pytest
 from fake_providers import FakeChat
 from fakes import FakeResponses, SERVER_POLL_INTERVAL, call, say, shell_script
 from repl_driver import wait_until
-from firmhand import server, session
+from firmhand import control, server, session
 
 
 class Client:
@@ -1923,3 +1923,68 @@ def test_account_pin_survives_restart_and_checks_actual_credential_on_refresh(pr
     finally:
         fresh.closed = True
         fresh.agent.close()
+
+
+@pytest.mark.parametrize("case", ["pass", "mismatch", "protected", "unobserved"])
+def test_governed_progress(project, monkeypatch, case, installed_mlld):
+    from firmhand.host import workspace
+
+    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
+    session.save_setting("mlld_bin", installed_mlld)
+    cwd = project.hub.cwd
+    (cwd / "mlld-config.json").write_text("{}")
+    ledger = cwd / "ledger.txt"
+    ledger.write_text("initial\n")
+    expected = "entry" if case == "pass" else "approved"
+    (cwd / "expected.txt").write_text(f"initial\n{expected}\n")
+    (cwd / "pause.py").write_text('''from pathlib import Path
+import time
+for _ in range(1000):
+    if Path("release").exists():
+        break
+    time.sleep(.02)
+''')
+    check = '''run cmd { diff expected.txt ledger.txt }
+show "Ledger after edit:"
+show <ledger.txt>'''
+    if case == "protected":
+        check = 'const .secret @check = true\nif @check [ show "sensitive" ]'
+    source = 'show "Checking ledger"\nrun cmd { python3 pause.py }\nappend "entry" to "ledger.txt"\n' + check
+    srv = FakeResponses([[call("mlld", 1, source=source)], [say("Done.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        controller = project.hub.controller(sid)
+        project.events(sid, seen)
+        release = cwd / "release"
+        if case == "unobserved":
+            controller.agent.workspace_progress = None
+            release.touch()
+        project.request(f"/api/sessions/{sid}/message", {"text": "check"})
+        if case != "unobserved":
+            wait_until(lambda: any(e["type"] in ("tool_output", "idle") for e in seen), what="the prefix")
+            prefix = [e for e in seen if e["type"] == "tool_output"]
+            assert prefix == [dict(type="tool_output", delta="Checking ledger\n")]
+            assert ledger.read_text() == "initial\n" and len(srv.requests) == 1
+            assert not any(e["type"] == "tool_output" for e in controller.buffer)
+            project.events(sid, [])
+            release.touch()
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the result")
+        assert ledger.read_text() == "initial\nentry\n" and len(srv.requests) == 2
+        live = "".join(e["delta"] for e in seen if e["type"] == "tool_output")
+        end, = [e for e in seen if e["type"] == "tool_end"]
+        output, = [v["output"] for v in srv.requests[1]["input"] if v.get("type") == "function_call_output"]
+        assert end["ok"] is None
+        saved, = [e for e in control.history(controller.dir) if e["type"] == "tool"]
+        assert saved["ok"] is None and saved["status"].startswith("status unavailable")
+        if case == "protected":
+            assert output == "[withheld: secret]" and live == "Checking ledger\n"
+        else:
+            assert output.count("Checking ledger") == 1 and "[status unavailable" in output
+            assert output.startswith(end["output"]) and "Ledger after edit:\ninitial\nentry" in output
+            assert end["command_failures"] == ([] if case == "pass" else [1])
+            assert live.count("Checking ledger") == int(case != "unobserved")
+    finally:
+        (cwd / "release").touch()
+        srv.close()

@@ -193,7 +193,7 @@ class Exchange:
         self.service, self.check, self.error = service, check, error
 
     def execute(self, payload, *, state=None, prompt=None, write=None, workspace=None, timeout=float("inf"),
-                questions: QuestionRoute | None = None):
+                questions: QuestionRoute | None = None, observer=None):
         api = self.interface
         options = {"hostModules": {api.module: api.functions}}
         if workspace is not None:
@@ -243,7 +243,7 @@ class Exchange:
                 send("ask:answer", askId=ask["askId"], **answer)
 
         try:
-            result = req.wait(timeout, receive, self.check)
+            result = req.wait(timeout, receive, self.check, observer=observer)
         finally:
             if questions is not None:
                 questions.owner.finish(req)

@@ -29,7 +29,12 @@ exe @result(text, last, chars, limit, path, exit, duration, timeout, security) =
   >> Public portions keep their native labels on the tape. Do not print internal provenance on a partial view.
   let @describe = @security.labels.length && !@security.released
   let @labels = @describe ? `, labels ${@security.labels.join(" ")}` : ""
-  let @tail = @timeout ? `[killed after ${@timeout}s timeout]` : `[exit ${@exit}, ${@duration}s${@marks}${@labels}]`
+  let @tail = match [
+    @timeout => `[killed after ${@timeout}s timeout]`
+    @exit == null => `[status unavailable${@marks}${@labels}]`
+    * => `[exit ${@exit}, ${@duration}s${@marks}${@labels}]`
+  ]
+
   >> Match Python str.strip(), including record separators but not the byte order mark.
   if !@shown.match(/[^\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/u) [ => @tail ]
   => [@shown.replace(/\n+$/, ""), @tail].join("\n")

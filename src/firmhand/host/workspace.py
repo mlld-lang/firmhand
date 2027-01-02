@@ -96,6 +96,43 @@ class Project(mlldlive.HostSession):
         return result
 
 
+class ChildProgress:
+    """One request, one foreground invocation. The final reply remains authoritative."""
+
+    def __init__(self, display):
+        self.display = display
+        self.invocation = None
+        self.ordinal = 0
+
+    def __call__(self, frame):
+        kind, invocation = frame.get("type"), frame.get("invocation")
+        if not self.display or not isinstance(invocation, str) or not invocation:
+            return
+        if kind == "ready" and self.invocation is None and frame.get("version") == 1:
+            self.invocation = invocation
+            return
+        if invocation != self.invocation:
+            return
+        if kind == "entry":
+            self.entry(frame.get("entry"))
+        elif kind == "closing":
+            entries = frame.get("entries")
+            if frame.get("withheld") is False and isinstance(entries, list):
+                for entry in entries:
+                    self.entry(entry)
+            self.display = None
+
+    def entry(self, entry):
+        if not self.display or not isinstance(entry, dict) or entry.get("ordinal") != self.ordinal:
+            return
+        self.ordinal += 1
+        if entry.get("redacted") is False and isinstance(entry.get("content"), str):
+            try:
+                self.display(entry["content"])
+            except Exception:  # Losing a viewer must not interrupt the owner or its receipt.
+                self.display = None
+
+
 class GovernedProject(Project):
     """Private binding for the two-host gate. Do not replace the production runner before parity."""
 
@@ -179,7 +216,12 @@ class GovernedProject(Project):
         with contextlib.closing(mlldlive.LiveMlld(live.argv, str(agent_project()), env, os.devnull)) as owner:
             rpc = Exchange(owner, WORKSPACE, service, poll, RuntimeError)
             payload = dict(args=args, timeout=timeout, view=cls.view, project=bool(project), hidden=hidden)
-            frame = rpc.execute(payload, workspace=options, timeout=timeout + 60)
+            display = getattr(host, "workspace_progress", None)
+            observer = None
+            if display and not hidden:
+                options["workspaceRun"]["observer"] = {"version": 1}
+                observer = ChildProgress(display)
+            frame = rpc.execute(payload, workspace=options, timeout=timeout + 60, observer=observer)
         result = json.loads(frame["result"]["output"])
         if project and (not status or result["status"] != status):
             raise ValueError("Missing verified project outcome")

@@ -34,7 +34,8 @@ class Request:
                 _send(self.proc, {"method": "cancel", "id": self.id})
 
     def wait(self, timeout_s: float, event: Callable[[dict[str, Any]], None] | None = None,
-             on_wait: Callable[[threading.Event, float], None] | None = None) -> dict[str, Any]:
+             on_wait: Callable[[threading.Event, float], None] | None = None, *,
+             observer: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_s
         try:
             while True:
@@ -51,6 +52,10 @@ class Request:
                 try:
                     frame = self.frames.get(timeout=0.05)
                 except queue.Empty:
+                    continue
+                if frame is not None and "observer" in frame:
+                    if observer and self.cancelled_at is None:
+                        observer(frame["observer"])
                     continue
                 if frame is not None and "event" in frame:
                     if event:
@@ -118,15 +123,21 @@ class LiveMlld:
                     continue
                 if not isinstance(frame, dict):
                     continue
+                observer = frame.get("observer")
                 event = frame.get("event")
-                rid = event.get("requestId") if isinstance(event, dict) else frame.get("id")
-                if not isinstance(rid, int):
+                if "observer" in frame:
+                    if not isinstance(observer, dict) or len(frame) != 1:
+                        continue
+                    rid = observer.get("requestId")
+                else:
+                    rid = event.get("requestId") if isinstance(event, dict) else frame.get("id")
+                if type(rid) is not int:
                     continue
                 with self._lock:
                     req = self._pending.get(rid)
                     if req is None or req.proc is not proc:
                         continue
-                    if event is None:
+                    if event is None and observer is None:
                         del self._pending[rid]
                         req.done.set()
                     req.frames.put(frame)

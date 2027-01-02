@@ -1192,3 +1192,50 @@ def test_web_transfer_cancel_keeps_draft_and_confirmation_sends_once(tmp_path, i
         httpd.server_close()
         first.close()
         second.close()
+
+
+def test_web_e2e_governed_ledger(tmp_path, isolated_home, chrome_page, monkeypatch, installed_mlld):
+    from firmhand.host import workspace
+
+    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
+    session.save_setting("mlld_bin", installed_mlld)
+    ledger = tmp_path / "ledger.txt"
+    ledger.write_text("initial\n")
+    (tmp_path / "expected.txt").write_text("initial\napproved\n")
+    (tmp_path / "mlld-config.json").write_text("{}")
+    release = tmp_path / "release"
+    (tmp_path / "pause.py").write_text('''from pathlib import Path
+import time
+for _ in range(1500):
+    if Path("release").exists():
+        break
+    time.sleep(.02)
+''')
+    source = '''show "Checking ledger"
+run cmd { python3 pause.py }
+append "entry" to "ledger.txt"
+run cmd { diff expected.txt ledger.txt }
+show "Ledger after edit:"
+show <ledger.txt>'''
+    srv = FakeResponses([[call("mlld", 1, source=source)], [say("All done.")]])
+    httpd = _serve_page(tmp_path, srv, chrome_page)
+    try:
+        _type(chrome_page, "check ledger")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("view.tool?.output.textContent.trim() === 'Checking ledger'")
+        assert ledger.read_text() == "initial\n" and len(srv.requests) == 1
+        chrome_page.eval("window.ledgerOutput = view.tool.output")
+        release.touch()
+        chrome_page.wait_for("!view.state.busy && document.body.innerText.includes('All done')", timeout=25)
+        displayed = chrome_page.eval("ledgerOutput.textContent")
+        assert displayed.count("Checking ledger") == 1 and displayed.rstrip().endswith("initial\nentry")
+        assert ledger.read_text() == "initial\nentry\n"
+        result, = [v["output"] for v in srv.requests[1]["input"] if v.get("type") == "function_call_output"]
+        assert result.startswith(displayed) and result.count("Checking ledger") == 1
+        assert result.index("command failed (exit 1)") < result.index("< approved") < result.index("> entry")
+        assert result.index("> entry") < result.index("Ledger after edit:") < result.index("[status unavailable")
+    finally:
+        release.touch()
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()

@@ -13,7 +13,7 @@ exe @workspaceOptions(workspace, invocation, storage = null) = [
 >> Never spread model arguments into @process options or forward the parent's payload.
 exe .op:tool:w @script(source, timeout_s, description, view = "effects") = [
   let @limit = @timeout_s * 1000
-  if @view == "redacted" [ => @process(@source, { timeoutMs: @limit, redacted: true }) ]
+  if @view == "redacted" [ => @process(@source, { timeoutMs: @limit, redacted: true, status: true }) ]
   if @view != "effects" [ bail "Invalid child view" ]
   => @process(@source, { timeoutMs: @limit, effects: true })
 ]

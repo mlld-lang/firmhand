@@ -568,7 +568,7 @@ def test_project_from_nested_directory(governed, monkeypatch):
     Path("input").write_text("nested")
     first, second = governed('append "once" to "mark"\nshow @root\nconst .untrusted @x = <input>\nlog @x',
                              'append "two" to "next"')
-    assert first.startswith(f"{root}\nnested\n[exit 0,")
+    assert first.startswith(f"{root}\nnested\n[status unavailable,")
     assert Path("mark").read_text() == "once\n" and not (root / "mark").exists()
     assert "project policy denied" in second and not Path("next").exists() and not (root / "next").exists()
     monkeypatch.chdir(root)
@@ -779,10 +779,11 @@ show "last"
 bail @note'''
     output, = governed(script, view=view)
     end = "notice" if view == "redacted" else "mlld: RUNTIME_ERROR"
-    assert output.startswith(f"line 1\nline 2\nnotice\nmiddle\nnotice\nlast\n{end}\n[exit 1,")
+    status = "status unavailable" if view == "redacted" else "exit 1"
+    assert output.startswith(f"line 1\nline 2\nnotice\nmiddle\nnotice\nlast\n{end}\n[{status},")
     assert ".src:file" in output and ".untrusted" in output
     assert Path("counter").read_text() == "one\n"
-    compare_projection(handoff, prepared, "tool_failed")
+    compare_projection(handoff, prepared, "tool_result" if view == "redacted" else "tool_failed")
 
 
 def compare_projection(handoff, prepared, kind):
@@ -807,7 +808,7 @@ const .secret:private @v = <private>
 show @v
 log @v
 show "after"''')
-    assert output.startswith("before\nafter\n[exit 0,") and ", untrusted]" in output
+    assert output == "before\nafter\n[status unavailable, untrusted]"
     assert not any(word in output for word in ("hidden", "private", ".secret", "REDACTED", ".src:file"))
     assert Path("counter").read_text() == "one\n"
     compare_projection(handoff, prepared, "tool_result")
@@ -820,27 +821,30 @@ def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env, v
     overrides = driver.Connection.overrides
     monkeypatch.setattr(driver.Connection, "overrides", lambda *a: dict(overrides(*a), mlld_box="off"))
     Path("mlld-config.json").write_text("{}")
-    outputs = governed('run cmd { false }\nshow "continued"', 'bail "failed"',
-                       'show "mlld: command failed (exit 2): false"', view=view, as_json=True)
-    assert "continued" in outputs[0], outputs
+    outputs = governed('bail "failed"', 'show "mlld: command failed (exit 2): false"',
+                       'run cmd { false }\nshow "continued"', view=view, as_json=True)
+    assert "continued" in outputs[2], outputs
     session, = handoff[1].iterdir()
-    view = read_history(session)
-    assert view["status"] == "ok", view
-    continued, failed, printed = view["calls"]
+    history = read_history(session)
+    assert history["status"] == "ok", history
+    failed, printed, continued = history["calls"]
     assert continued["status"] == "completed" and continued["command_failures"] == [1]
     assert failed["status"] == "failed" and failed["command_failures"] is None
     assert printed["status"] == "completed" and printed["command_failures"] is None
     rows = tool_journal(session)
-    assert [row["command_failures"] for row in rows] == [[1], [], []]
+    assert [row["command_failures"] for row in rows] == [[], [], [1]]
+    if view == "redacted":
+        assert rows[2]["exit_code"] is None and rows[2]["killed"] is None
+        assert "[status unavailable" in outputs[2]
     if governed.host == "terminal":
         live = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-        assert [e["command_failures"] for e in live if e["type"] == "tool_end"] == [[1], [], []]
+        assert [e["command_failures"] for e in live if e["type"] == "tool_end"] == [[], [], [1]]
     saved = [e["payload"] for e in history_events(session) if e["type"] in ("tool_result", "tool_failed")]
-    assert saved[0]["host_fields"]["command_failures"] == [1]
-    assert saved[0]["raw_value"]["data"] == outputs[0] and outputs[0].count("command failed") == 1
-    assert saved[1]["error"] == outputs[1] and saved[2]["raw_value"]["data"] == outputs[2]
+    assert saved[2]["host_fields"]["command_failures"] == [1]
+    assert saved[2]["raw_value"]["data"] == outputs[2] and outputs[2].count("command failed") == 1
+    assert saved[0]["error"] == outputs[0] and saved[1]["raw_value"]["data"] == outputs[1]
     events = [e for e in application_view(session)["events"] if e["kind"] == "tool_result"]
-    assert [e.get("command_failures") for e in events] == [[1], None, None]
+    assert [e.get("command_failures") for e in events] == [None, None, [1]]
 
 
 def test_withheld_result(governed, handoff):
@@ -874,7 +878,7 @@ def test_timeout_result(governed, handoff, tmp_path):
 show "before"
 const @pace = "4s"
 const @wait = for parallel(2, @pace) @i in [1, 2] => @i
-append "late" to "counter"''', view="effects", timeout=1)
+append "late" to "counter"''', timeout=1)
     assert output == "before\n[killed after 1s timeout]"
     assert Path("counter").read_text() == "one\n"
     compare_projection(handoff, prepared, "tool_failed")
@@ -934,7 +938,12 @@ def stop_project_writer(project, handoff, host_env, writer, opposite, tmp_path):
             dispatch.write_text(original)
     assert proc.returncode == 1 and len(server.requests) == 1
     prepared = json.loads(ready.read_text())
-    assert prepared["call_id"] == IDS[1] and prepared["output"].startswith("lost reply\n[exit 0,")
+    assert prepared["call_id"] == IDS[1]
+    # A single native request carries earlier unclassified child history into subsequent disclosure decisions.
+    if writer == "fray":
+        assert prepared["output"] == "[withheld: secret]"
+    else:
+        assert prepared["output"].startswith("lost reply\n[status unavailable,")
     ready.unlink()
     return session
 
@@ -944,7 +953,7 @@ def check_project_stop(session, before, policy):
     assert ".untrusted" in read["asserted_labels"]
     assert not any(label.startswith(".secret") for label in read["asserted_labels"])
     output = read["raw_value"]["data"]
-    assert re.fullmatch(r"initial\npublic\n\[exit 0, \d+\.\ds, untrusted\]", output)
+    assert output == "initial\npublic\n[status unavailable, untrusted]"
     # The second owner marker follows the model run that emitted untrusted output. A clean read need
     # not leave its own child tape; count project outcomes, not files or parent labels.
     events = [json.loads(line) for raw in policy.values() for line in raw.splitlines()]
@@ -957,7 +966,7 @@ def check_project_stop(session, before, policy):
     for event in markers:
         row = event["payload"]
         assert row["tool_use_id"] not in IDS and not row["asserted_labels"]
-        assert row["raw_value"]["data"] == {"outcome": "recorded"}
+        assert row["raw_value"]["data"] == {"outcome": "withheld"}
     return output
 
 
@@ -974,7 +983,7 @@ def exchange(number, calls, outputs):
     return [reasoning, *items, *results]
 
 
-def check_project_requests(requests, session, decoy, read, tail):
+def check_project_requests(requests, session, decoy, read, tail, reader):
     first, other, _, resumed, following, reopened = requests
     cache = fakes.meta(session)["session_id"]
     assert other["prompt_cache_key"] == fakes.meta(decoy)["session_id"] != cache
@@ -996,7 +1005,12 @@ def check_project_requests(requests, session, decoy, read, tail):
     denied, allowed = [e["payload"] for e in tail if e["type"] == "tool_result"]
     assert denied["result_withheld"] == "secret"
     output = allowed["raw_value"]["data"]
-    assert re.fullmatch(r"done\n\[exit 0, \d+\.\ds, untrusted influenced, labels \.influenced \.untrusted\]", output)
+    if reader == "fray":
+        assert allowed["result_withheld"] == "secret" and output == "[withheld: secret]"
+    else:
+        labels = ".influenced .src:env .src:host .src:host:firmhand-project:check .src:sdk .untrusted"
+        prefix = r"done\n\[exit 0, \d+\.\ds, untrusted influenced, labels "
+        assert re.fullmatch(prefix + re.escape(labels) + r"\]", output)
     expected.extend(exchange(3, PROBE, ["[withheld: secret]", output]))
     # The timed notes vary by run, but must be the ones committed with these turns.
     repair, second, third = [e["payload"]["data"] for e in tail if e["type"] == "firmhand.context"]
@@ -1116,7 +1130,7 @@ def test_project_lost_append_reply(project, handoff, host_env, writer, opposite,
     after, tail, policy = check_project_repair(agent_mlld, session, before, prior, old, opposite)
 
     assert project(writer, "Continue.", session) == session
-    check_project_requests(server.requests, session, decoy, read, tail)
+    check_project_requests(server.requests, session, decoy, read, tail, opposite)
     offline = snapshot(sessions), snapshot(root / ".llm/tapes")
     assert read_history(session)["calls"][:3] == view["calls"]
     reopened = application_view(session)

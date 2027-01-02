@@ -16,9 +16,9 @@ exe @diagnostics(entries) = [
 
 exe @projectChild(run, view) = [
   let @security = @run.outputSecurity
-  if !@run.ok.isBoolean() || !@security.labels.isArray() [ bail "Missing workspace outcome" ]
+  if !@security.labels.isArray() [ bail "Missing workspace outcome" ]
   if @view == "effects" [
-    if !@run.effects.isArray() [ bail "Missing workspace effects" ]
+    if !@run.ok.isBoolean() || !@run.effects.isArray() [ bail "Missing workspace effects" ]
     let @status = match [
       @run.ok => "ok"
       @run.error.code == "TIMEOUT" => "timeout"
@@ -33,9 +33,16 @@ exe @projectChild(run, view) = [
   ]
   let @entries = @run.redacted
   if !@entries.isArray() || !@entries.every(@item.redacted.isBoolean()) [ bail "Missing workspace projection" ]
-  >> A whole-view refusal deliberately hides even the outcome. Never infer failure from its fixed ok:false.
+  if @run.ok != null [ bail "Expected independent workspace status" ]
+  let @status = match @run.status [
+    "success" => "ok"
+    "failure" => "error"
+    "timeout" => "timeout"
+    "unavailable" => "withheld"
+    * => bail "Missing workspace status"
+  ]
+  >> A withheld ending does not invalidate independently released entries.
   if @entries.some(@item.type == "withheld") [ => { status: "withheld", security: @security, withheld: true } ]
-  let @status = @run.ok ? "ok" : "error"
   let @public = @entries.filter(!@item.redacted)
   if @public.length == @entries.length && !@protected(@security) [
     => { status: @status, security: @security, command_failures: @diagnostics(@public),

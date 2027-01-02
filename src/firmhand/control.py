@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from firmhand import attachments, export, hooks, inputs, session, ui
+from firmhand.host import workspace
 from firmhand.host.history import HistoryError
 from firmhand.host.stream import StreamingClient, stream_lifecycle
 from firmhand.runtime import auth, imagefiles, providers
@@ -146,10 +147,10 @@ def history(d: Path, *, accepted_only: bool = False) -> list[dict[str, Any]]:
                      "at": r.get("ts")}
             if k == "mlld" and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
-                ok = r.get("exit_code") == 0 and not r.get("killed")
+                ok = None if r.get("exit_code") is None else r["exit_code"] == 0 and not r.get("killed")
+                status = "status unavailable" if ok is None else took if ok else f"exit {r['exit_code']} · {took}"
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
-                             status=(f"killed after {took}" if r.get("killed") else took if ok
-                                     else f"exit {r.get('exit_code')} · {took}"))
+                             status=f"killed after {took}" if r.get("killed") else status)
                 if r.get("command_failures"):
                     entry["command_failures"] = r["command_failures"]
                     entry["status"] += export.command_warning(r["command_failures"])
@@ -232,6 +233,8 @@ class Controller:
         self._efforts = session.model_efforts(self.agent.cfg)
         self._preview: tuple[str, list[str]] | None = None
         self.agent.observer = self.observe
+        if client == "web":
+            self.agent.workspace_progress = self.progress
         self.fresh = not resumed or not self.agent.items
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
@@ -505,7 +508,8 @@ class Controller:
         elif kind == "tool_start":
             self._turn_tools += 1
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
-            if data["name"] == "mlld" and data.get("output"):
+            self.remaining = OUTPUT_MAX
+            if data["name"] == "mlld" and data.get("output") and workspace.Project is not workspace.GovernedProject:
                 self.follow_output(data["output"], data["args"]["source"])
         elif kind == "tool_end":
             if self.tail:
@@ -541,6 +545,20 @@ class Controller:
         elif kind == "transport_fallback":
             self._said = ""
             self.emit({"type": kind, **data})
+
+    def progress(self, text: str) -> None:
+        # Only current SSE subscribers see the prefix. Do not sequence or buffer it for reconnects.
+        text = text[:self.remaining]
+        if not text:
+            return
+        self.remaining -= len(text)
+        with self.lock:
+            listeners = list(self.listeners)
+        for listener in listeners:
+            try:
+                listener({"type": "tool_output", "delta": text})
+            except Exception:
+                pass
 
     def follow_output(self, path: str, source: str) -> None:
         """Tail the runtime's output file, skipping the entire (possibly multiline) script header."""
