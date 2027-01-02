@@ -414,13 +414,14 @@ exe @turns(start, cfg, harness, services, control) = [
     >> A committed response consumes a turn and clears request retries. Only a new prompt resets the limit.
     let @next = @saved.cost != null ? { ...@paid.balance, cost_usd: @saved.cost } : @paid.balance
     let @reset = !@control && @saved.newPrompt
-    let @refreshed = !@reset && @prior.refreshed
     continue {
       ...@saved.state, owner: @active ? { ...@active, steering: [] } : null,
       turn: @turn, totals: @paid.usage.totals, balance: @next,
       keepalive_off: @prior.keepalive_off || @results.cache.off,
       no_options: @prior.no_options, blanks: @saved.newPrompt ? 0 : @response.blanks, settled: true,
-      turns: @reset ? 0 : @spent + 1, refreshed: @saved.newPrompt ? false : @refreshed
+      >> The renewal guard only stops a renewed login from being renewed again before anything was accepted.
+      >> A prompt can outlive several logins, so an accepted response has to allow the next renewal.
+      turns: @reset ? 0 : @spent + 1, refreshed: false
     }
   ]
   => @result

@@ -1270,6 +1270,26 @@ def test_refresh_before_request_reaches_expiry_margin(launch):
     store.access_token.assert_called_with(force_refresh=True)
 
 
+def test_one_prompt_renews_the_login_each_time_it_nears_expiry(launch, monkeypatch):
+    server, store = launch
+    issue = store.access_token.side_effect
+    monkeypatch.setattr(run.Driver, "tool_mlld", Mock(return_value="one result"))
+
+    def expiring(**kwargs):
+        # Every login issued during this prompt is already inside the margin, as after an hour of work.
+        value = issue(**kwargs)
+        store.load.return_value["accounts"]["original"]["expires_at"] = time.time() + run.auth.REFRESH_MARGIN_S - 1
+        return value
+
+    store.access_token.side_effect = expiring
+    server.script = [[fakes.call("mlld", 1, source="show 1")], [fakes.call("mlld", 2, source="show 2")],
+                     [fakes.say("OK")]]
+    assert run.main() == 0
+    # One renewal before each of the three requests; a single renewal left the later requests on a lapsed login.
+    assert len(server.requests) == 3 and store.access_token.call_count == 4
+    assert len({headers["Authorization"] for headers in server.headers}) == 3
+
+
 @pytest.mark.parametrize("code, attempts", [("invalid_request_error", 1), ("invalid_token", 2)])
 def test_bad_request_refresh_is_specific_and_bounded(launch, monkeypatch, code, attempts):
     server, store = launch
