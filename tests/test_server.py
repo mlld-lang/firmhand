@@ -96,7 +96,7 @@ def test_a_session_started_in_the_web_interface_is_told_how_to_show_images(tmp_p
 
 
 def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client):
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("echo hi > made.txt && cat made.txt"))],
+    srv = FakeResponses([[call("mlld", 1, source='append "hi" to "made.txt"\nshow "hi"')],
                          [say("Made **made.txt**.")],
                          [say("Second answer.")]])
     try:
@@ -122,7 +122,8 @@ def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client
     assert tool["output"] == "hi" and tool["ok"] is True
     assert "".join(e["delta"] for e in seen if e["type"] == "text") == "Made **made.txt**."
     assert seen[-2]["status"] == "replied" and seen[-1]["state"]["busy"] is False
-    assert [e["seq"] for e in seen[1:]] == sorted(e["seq"] for e in seen[1:])
+    ordered = [e["seq"] for e in seen[1:] if e["type"] != "tool_output"]
+    assert ordered == sorted(ordered)
     assert (tmp_path / "made.txt").read_text() == "hi\n"
     first = srv.requests[0]["input"][0]["content"][0]["text"]
     assert first.startswith("<context>\n<environment>") and first.endswith("make a file")
@@ -445,7 +446,7 @@ def test_a_model_that_another_api_serves_is_picked_through_the_gateway(tmp_path,
 
 def test_what_a_turn_changed_is_shown_undone_and_rewound(project):
     cwd = project.hub.cwd
-    source = shell_script("echo one > a.txt; echo started", "sleep 1.2; echo finished")
+    source = 'show "started"\nappend "one" to "a.txt"\nrun cmd { sleep 1.2 }\nshow "finished"'
     srv = FakeResponses([[call("mlld", 1, source=source)],
                          [say("First.")], [call("mlld", 2, source=shell_script("echo two > b.txt"))], [say("Second.")]])
     try:
@@ -677,7 +678,7 @@ def test_every_file_of_the_page_is_served_and_the_page_names_them(client):
 
 
 def test_a_turn_is_stopped_and_a_message_sent_meanwhile_is_given_back(project):
-    srv = FakeResponses([[call("mlld", 1, source="run cmd { echo begun }\nrun cmd { sleep 30 }")], [say("never said")]])
+    srv = FakeResponses([[call("mlld", 1, source="show \"begun\"\nrun cmd { sleep 30 }")], [say("never said")]])
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(project.hub.cwd, True)
@@ -1261,7 +1262,7 @@ def test_images_sent_while_working_reach_the_next_call_and_history(project, monk
 
 @pytest.mark.parametrize("mode", ["steer", "queue"])
 def test_queued_images_can_be_withdrawn_or_returned_on_stop(project, mode):
-    srv = FakeResponses([[call("mlld", 1, source="run cmd { echo begun }\nrun cmd { sleep 30 }")]])
+    srv = FakeResponses([[call("mlld", 1, source="show \"begun\"\nrun cmd { sleep 30 }")]])
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(project.hub.cwd, True)

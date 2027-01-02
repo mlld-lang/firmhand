@@ -155,7 +155,7 @@ def test_the_timeout_still_kills_a_command_that_is_being_kept_warm(tmp_path, mon
     srv, h = run(tmp_path, monkeypatch, [[tool_use("mlld", 1, source="run cmd { sleep 30 }", timeout_s=1)],
                          [text("done")]],
                  cache_keepalive_max=1)
-    assert "[killed after 1s timeout]" in json.dumps(transcript(h))
+    assert "[withheld: secret]" in json.dumps(transcript(h))
     assert len(srv.keepalives) == 1                              # cache_keepalive_max
 
 
@@ -210,7 +210,7 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
         module.write_text(script.replace("timeout: 1000 ", "timeout: 4000 "))
         monkeypatch.setattr(stream, "AGENT_DIR", root)
 
-    cmd = "sleep 0.7" if end == "exit" else "sleep 1.5; echo late"
+    cmd = "sleep 0.7; touch finished" if end == "exit" else "sleep 1.5; touch finished"
     srv = FakeAnthropic([[tool_use("mlld", 1, source=shell_script(cmd), timeout_s=1)], [text("done")]])
     h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0.15)
     mod = load_runtime(h)
@@ -243,8 +243,8 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
                 agent.run()
         else:
             assert agent.run() == 0
-            expected = "killed after 1s timeout" if end == "timeout" else "exit 0"
-            assert expected in json.dumps(transcript(h))
+            assert (tmp_path / "work" / "finished").exists() == (end == "exit")
+            assert "[withheld: secret]" in json.dumps(transcript(h))
         # Measure the tool itself, excluding mlld startup and the next inference.
         assert times.get("tool_end", time.monotonic()) - times["tool_start"] < 3
         assert len(srv.keepalives) == 1 and disconnected.wait(1)

@@ -627,7 +627,7 @@ class Renderer:
         self.heard = False                   # a byte of this model call has come back
         self.server = "the server"           # who is waited for, by its host name
         self.tool_file: str | None = None    # where the running command's output is being written
-        self._tail: tuple[Any, list[str]] = (None, [])
+        self._preview = ""
         self.logc: Any = None                # the full screen's LogConsole: lets a retry take a cut reply back
         self.call_state: tuple[Any, ...] | None = None
         self.set_theme(style.detect(theme))
@@ -700,35 +700,17 @@ class Renderer:
             return "Processing script results"
         return self.title or {"writing": "Writing"}.get(self.phase or "", "Thinking")
 
+    def preview(self, text: str) -> None:
+        # Only runtime-authorized entries, never the script header or a raw log tail.
+        self._preview += text[:max(0, 40000 - len(self._preview))]
+
     def live_tail(self, limit: int) -> list[str]:
-        """The last lines the running command has written so far (read from its output file, at most every 0.2s)."""
-        path = self.tool_file
-        if not path or limit <= 0:
-            return []
-        try:
-            st = os.stat(path)
-        except OSError:
-            return []
-        key = (path, st.st_size, int(time.time() * 5))
-        if self._tail[0] != key:
-            with open(path, "rb") as f:
-                f.seek(max(st.st_size - 16384, 0))
-                text = f.read().decode("utf-8", "replace")
-            if st.st_size <= 16384 and self.tool:                  # the file starts with the "$ command" line
-                prefix = f"$ {self.tool[1].get('source', '')}\n"
-                text = text[len(prefix):] if text.startswith(prefix) else text
-            lines = [line.rsplit("\r", 1)[-1] for line in text.replace("\r\n", "\n").rstrip("\n").split("\n")]
-            self._tail = (key, [line for line in lines if line.strip()] if text.strip() else [])
-        return self._tail[1][-limit:]
+        text = self._preview.replace("\r\n", "\n")
+        lines = [line.rsplit("\r", 1)[-1] for line in text.split("\n")]
+        return [line for line in lines if line.strip()][-limit:] if limit > 0 else []
 
     def output_so_far(self) -> str:
-        """All the running command has written, for ctrl+o."""
-        path = self.tool_file
-        try:
-            text = Path(path).read_text(encoding="utf-8", errors="replace") if path else ""
-        except OSError:
-            return ""
-        return text.removeprefix(f"$ {self.tool[1].get('source', '')}\n") if self.tool else text
+        return self._preview
 
     def set_theme(self, name: str) -> None:
         if getattr(self, "theme", None) == name:
@@ -928,7 +910,7 @@ class Renderer:
                         self.spinner.start("thinking")
         elif kind == "tool_start":
             self.settle()
-            self.tool_file, self._tail = data.get("output"), (None, [])
+            self.tool_file, self._preview = data.get("output"), ""
             self.tool_start(data["name"], data["args"])
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]), data.get("command_failures"))
@@ -1090,7 +1072,7 @@ class Renderer:
     def tool_end(self, name: str, args: dict[str, Any], result: str, failures: list[int] | None = None) -> None:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
-        self.tool_file, self.heard = None, True
+        self.tool_file, self.heard, self._preview = None, True, ""
         if name == "mlld" and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]

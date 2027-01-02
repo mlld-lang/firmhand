@@ -340,7 +340,7 @@ There is no migration, fallback executor or replay. The [standalone launcher](..
 independent grant for projects. Without a project, standalone uses aggregate ordered effects; the hosted path
 always requests independently redacted output and status.
 
-A web owner can request `workspaceRun.observer` version 1. Route only frames matching the live request and its
+Web and TUI owners can request `workspaceRun.observer` version 1. Route only frames matching the live request and its
 ready invocation. Reconcile closing entries by ordinal **before** clipping; the completed tool panel replaces the
 preview. Progress goes only to current subscribers, not the replay buffer, log, transcript, tape or provider. It
 is a permitted prefix, not a stream of subprocess bytes. It can stop before a command or file operation. Losing
@@ -614,7 +614,8 @@ On browser reconnect, `application` is the authorized snapshot or null. Only the
 restore editable drafts. An unconfirmed write does not publish success or return input from the in-memory
 queue. Reopen the session to check durable evidence; do not automatically repeat the submission.
 
-Provider previews and transport receipts stay local. The streaming adapter uses the verified workspace
+Provider previews and transport receipts stay local. ACP closes a call with undisclosed status as a completed
+exchange labelled `status unavailable`, not a failed command. The streaming adapter uses the verified workspace
 binding and routes permitted previews only to current web subscribers.
 
 ### Headless output

@@ -121,6 +121,16 @@ class Conversation:
             self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status,
                         content=[{"type": "content", "content": {"type": "text", "text": text}}])
 
+    def finish_tool(self, event: dict[str, Any]) -> None:
+        text = event.get("output", "")
+        ok = event.get("ok")
+        if ok is None:
+            # ACP tracks the call lifecycle; a completed reply need not disclose the script's exit status.
+            text = text.rstrip("\n") + ("\n" if text else "") + "[status unavailable]"
+        self.tool_update(text, "failed" if ok is False else "completed")
+        self.tool = None
+
+
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
             if not self.active:
@@ -137,8 +147,7 @@ class Conversation:
                 self.output = (self.output + event.get("delta", ""))[:control.OUTPUT_MAX]
                 self.tool_update(self.output, "in_progress")
             elif kind == "tool_end":
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+                self.finish_tool(event)
             elif kind == "turn_end":
                 self.status = event["status"]
                 # only a session another process took first ends in an error with the message handed back
@@ -248,8 +257,7 @@ class Conversation:
                                                                             "data": base64.b64encode(data).decode()})
             elif kind == "tool":
                 self.start_tool(event)
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+                self.finish_tool(event)
 
     def close(self) -> None:
         self.cancel()

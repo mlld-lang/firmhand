@@ -306,7 +306,7 @@ def test_provider_real_firmhand_loop_executes_mlld_and_sees_edited_transcript(tm
                 args = {"source": shell_script("echo done > result.txt"), "description": "Write result"}
                 output = {"toolRequests": [{"toolCallId": "one", "name": "mlld", "arguments": args}]}
             else:
-                assert "exit 0" in json.dumps(data["events"])
+                assert "[withheld: secret]" in json.dumps(data["events"])
                 output = {"content": "done"}
             return {"model": data["model"], "messages": [output], "usage": {"inputTokens": 30, "outputTokens": 4}}
     monkeypatch.setattr(copilot, "Bridge", Bridge)

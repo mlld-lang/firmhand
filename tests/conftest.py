@@ -2,8 +2,6 @@ import argparse
 import hashlib
 import os
 import shutil
-import sys
-from pathlib import Path
 import warnings
 
 import pytest
@@ -23,7 +21,7 @@ def pytest_addoption(parser):
     parser.addoption("--suite", choices=("all", "core", "browser"), default="all",
                      help="Run all tests, non-browser tests, or real-browser tests")
     parser.addoption("--shard", type=shard, help="Run one deterministic shard, e.g. 1/3")
-    parser.addoption("--real-mlld", action="store_true", help="Run the tool fixtures with the installed mlld")
+    parser.addoption("--real-mlld", action="store_true", help="Fail if mlld is missing from PATH")
     parser.addoption("--require-browser", action="store_true", help="Fail instead of skipping missing browser tests")
 
 
@@ -104,23 +102,10 @@ def installed_mlld():
     return shutil.which("mlld")
 
 
-@pytest.fixture(scope="session")
-def mlld_bin_dir(tmp_path_factory):
-    folder = tmp_path_factory.mktemp("live-server")
-    server = folder / "mlld"
-    server.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("fake_mlld.py").read_text())
-    server.chmod(0o755)
-    return folder
-
-
 @pytest.fixture(autouse=True)
-def offline_mlld(request, monkeypatch, mlld_bin_dir, installed_mlld):
-    # Subprocess tests (e.g. the container runner and ACP) need the same executable as in-process agents.
-    # The workspace fake does not implement the agent language. Only scripts run on it.
+def offline_mlld(request, monkeypatch, installed_mlld):
+    # Subprocesses and workspace scripts need the same interpreter as the agent. Only providers are fake.
     if installed_mlld:
         monkeypatch.setenv("FIRMHAND_MLLD_BIN", installed_mlld)
-    if request.config.getoption("--real-mlld"):
-        if not installed_mlld:
-            pytest.fail("--real-mlld requires mlld on PATH")
-    else:
-        monkeypatch.setenv("PATH", str(mlld_bin_dir) + os.pathsep + os.environ["PATH"])
+    elif request.config.getoption("--real-mlld"):
+        pytest.fail("--real-mlld requires mlld on PATH")

@@ -1,4 +1,4 @@
-"""Offline tests for the runtime: fake Responses and live-server APIs; shell commands, files and the loop are real.
+"""Offline tests for the runtime: fake Responses API; shell commands, files and the loop are real.
 
 The loop, the editable context, the runner and the tools:
 API key header, /v1 base URL, the templated transcript path and per-model pricing, and the model-facing harness
@@ -74,7 +74,7 @@ def test_loop_runs_mlld_then_finishes_and_carries_reasoning(tmp_path, file_works
     assert kinds[0] == ("message", "user")
     assert ("reasoning", None) in kinds and ("function_call", None) in kinds and ("function_call_output", None) in kinds
     out = next(i for i in items if i.get("type") == "function_call_output")
-    assert "hello" in out["output"] and "[exit 0" in out["output"]
+    assert out["output"] == "[withheld: secret]"
     status = [t for t in developer_texts(items) if "[harness] turn 1" in t]
     assert status and "context 1,000 tokens" in status[0] and "$0.0" in status[0]
     req2 = srv.requests[1]
@@ -391,14 +391,20 @@ IMAGE_INTO_TRANSCRIPT = "\n".join([
 
 
 def test_mlld_timeout_kills_process_group(tmp_path):
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("sleep 30; echo late"), timeout_s=1)], [say("ok")]])
+    import time
+
+    source = shell_script("sleep 2; touch late")
+    srv = FakeResponses([[call("mlld", 1, source=source, timeout_s=1)], [say("ok")]])
+    started = time.monotonic()
     try:
         h = make_session(tmp_path, srv.url)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
-    assert "[killed after 1s timeout]" in outs[0]
+    assert outs == ["[withheld: secret]"]
+    time.sleep(max(0, started + 3 - time.monotonic()))
+    assert not (tmp_path / "work" / "late").exists()
 
 
 def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):

@@ -11,11 +11,6 @@ from firmhand.host import driver as run
 from .support import terminal_client
 
 
-@pytest.fixture(autouse=True)
-def offline_mlld():
-    """The legacy tool stub cannot interpret the agent; only the model servers are fake here."""
-
-
 @pytest.fixture(scope="session")
 def agent_mlld(request, installed_mlld):
     if not installed_mlld:

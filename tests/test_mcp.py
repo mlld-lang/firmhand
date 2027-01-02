@@ -179,12 +179,12 @@ def test_a_session_is_told_the_servers_names_and_how_mlld_reaches_them(tmp_path)
 
 
 def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
-    from fakes import FakeResponses, call, say, shell_script
+    from fakes import FakeResponses, call, say
     from firmhand import control
     work = tmp_path / "work"
     work.mkdir()
     command = session.own_command() + """ mcp call files echo '{"text": "from the model"}'"""
-    srv = FakeResponses([[call("mlld", 1, source=shell_script(command))], [say("Called it.")]])
+    srv = FakeResponses([[call("mlld", 1, source="run cmd { " + command + " }")], [say("Called it.")]])
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(work, True)
@@ -198,7 +198,7 @@ def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
     assert "<mcp_servers>" in first and "\n- files\n" in first
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["mlld"]          # no tool was added
     output = next(i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output")
-    assert output.startswith("from the model | roots: -32601 | token: secret-1\n[exit 0")
+    assert output.startswith("from the model | roots: -32601 | token: secret-1\n[status unavailable,")
 
 
 def test_persistent_server_timeout_and_closed_stdout_report_mcp_error(tmp_path, capsys):

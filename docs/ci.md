@@ -58,10 +58,9 @@ cancellation, missing scope output or missing job result cannot pass the gate. R
 
 ## Reproduce locally
 
-Put the [minimum supported mlld](../README.md#running) or a newer compatible build on `PATH`. The native
-agent tests use the installed interpreter with local fake providers. Other tests can substitute a stand-in for
-workspace scripts. `--real-mlld` requires the real executable instead of that stand-in. Browser tests also need
-Chrome or Chromium.
+Put the [minimum supported mlld](../README.md#running) or a newer compatible build on `PATH`. The agent and
+workspace tests use the installed interpreter with local fake providers. `--real-mlld` fails early if the
+interpreter is missing. Browser tests also need Chrome or Chromium.
 
 ```sh
 uv sync --locked --extra dev

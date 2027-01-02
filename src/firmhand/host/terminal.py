@@ -1714,7 +1714,10 @@ class Terminal(ui.PasteBuffer):
             self.turn = data["turn"]
             if self.window:
                 self.level = min(1.0, (data.get("last_context_tokens") or 0) / self.window)
+        elif kind == "preview":
+            self.renderer.preview(clean(data["text"]))
         elif kind in ("script", "outcome"):
+            self.renderer._preview = ""
             if kind == "script":
                 self.stats["tool_calls"] += 1
             self._tool_event(kind, data)

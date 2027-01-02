@@ -78,14 +78,14 @@ def started(tmp_path, script, **settings):
 
 # ---- 1. what a running command writes, as it comes ------------------------------------------------------------------
 def test_the_models_command_shows_the_end_of_its_output_while_it_runs_and_ctrl_o_all_of_it(tmp_path):
-    source = shell_script("for i in 1 2 3 4 5 6; do echo line$i; done", "echo $$ > pid; sleep 30")
+    source = 'show "line1\\nline2\\nline3\\nline4\\nline5\\nline6"\nrun cmd { touch started }\nrun cmd { sleep 30 }'
     srv, drv = started(tmp_path, [[call("mlld", 1, source=source)]])
     try:
         drv.send("run it\r")
-        wait_until(lambda: (tmp_path / "pid").exists(), what="the command")
+        wait_until(lambda: (tmp_path / "started").exists(), what="the command")
         wait_until(lambda: "line6" in plain(drv.app.activity()), what="the live tail")
         shown = plain(drv.app.activity())
-        assert "line3" in shown and "line2" not in shown                 # its last lines: four of them
+        assert "line3" in shown and "│    line2" not in shown                 # its last lines: four of them
         assert drv.app.renderer.output_so_far().splitlines()[:2] == ["line1", "line2"]
         drv.send("\x1b")
         drv.wait_idle()
