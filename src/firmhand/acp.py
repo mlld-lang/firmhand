@@ -255,8 +255,6 @@ class Conversation:
         self.cancel()
         self.ctl.closed = True
         self.ctl.suggestions.cancel()
-        if self.ctl.tail:
-            self.ctl.tail.set()
         if self.finished:
             self.finished.join(10)
         self.ctl.agent.close()

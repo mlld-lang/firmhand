@@ -387,13 +387,11 @@ set of environment variables to the script process. Editing the session's `mlld_
   In the terminal and headless CLI, the tool process uses the workspace box and core environment. This is not isolation
   from all files readable by your account. The driver requests no run tape.
 
-The hosted runner uses live `process` to stream output while a script runs. Native `@mlld/run` can return
-ordered effects including stderr and output before errors, but only at completion on the minimum build. Its
-redacted view can also withhold timeout status. See the
-[production switch requirements](../docs/native-application-roadmap.md#requirements-for-the-production-switch).
-Never replay a script for missing diagnostics: it may already have changed files.
+The shared governor uses `@process` from `@mlld/run`. Hosted clients can observe permitted entries while
+execution is in progress. A preview is not the final result. The redacted projection requests status separately;
+a protected ending stays unavailable. Never replay a script for missing diagnostics: it may have changed files.
 
-All hosted clients use `Project.execute` in `host/workspace.py`. In an mlld project, the normal write gate
+`host/workspace.py` binds the hosted governor to the verified owner. In an mlld project, the normal write gate
 and the workspace script share a file-backed policy session, even when resuming through a different client.
 The host closes its handle before a model-authored launch and reopens it to record the result labels.
 mlld writes native run records under the project’s `.llm/tapes/firmhand/`; these may contain commands and
@@ -737,19 +735,16 @@ model arguments.
 `governed.mld` pairs the owner’s check and outcome around the bound child with a fresh project ID. Only an
 allow starts the child. The owner closes the project tape during execution but retains the conversation writer
 lock. A successful project marker pairs the check with the already classified run; it does not copy the child’s
-output or the parent’s restrictions. Missing history or a missing receipt stops the batch. The hosted adapter
-(`GovernedProject`) and standalone project owner exercise the same private path. Both require the fix for
-[diagnostic influence](https://github.com/mlld-lang/mlld/issues/749). Production retains its hosted checks;
-`direct.sh` refuses projects, including those found in an ancestor, without a fresh grant from a trusted owner.
+output or the parent’s restrictions. Missing history or a missing receipt stops the batch.
+The hosted adapter and the standalone project owner use the same governor. `direct.sh` refuses projects,
+including those found in an ancestor, without a fresh grant from a trusted owner.
 
-The owner selects one view before launch. Standalone uses ordered effects, including output committed before
-failure or timeout. Concatenate the entries once, not the success document, which may add blank lines. Effects
-have aggregate restrictions. A failure can add a code, never an unclassified error message. The private project
-route defaults to the runtime’s redacted view, which can also return a permitted `bail` diagnostic. Only released
-entries contribute to a partial result. Their restrictions stay on the conversation record without printing
-internal labels or a marker per protected entry. A withheld view hides even success or failure; non-bail errors
-and timeouts may look identical in this mode. Use effects when the owner needs explicit timeout reporting,
-never a second launch. The parent’s `.untrusted` restriction is independent of the project’s next verdict.
+Hosted calls and standalone projects request the redacted projection and independently authorized status.
+Only released entries contribute to a partial result. Their restrictions stay on the conversation record without
+printing internal labels or a marker per protected entry. An unavailable ending has no inferred exit code.
+Standalone without a project uses ordered effects with aggregate restrictions, including output committed before
+failure or timeout. A failure can add a code, never an unclassified error message. This choice is fixed before
+launch, not a retry or a model option. The parent’s `.untrusted` restriction is independent of project policy.
 A prepared result or tape receipt alone is not evidence that a provider received those bytes.
 
 Both launchers use `discovery.mld` to select sources, build the environment, parse skill metadata and limit

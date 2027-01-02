@@ -50,7 +50,8 @@ firmhand sessions diagnostics ID      # inspect private provider rejections offl
 
 ## How it works
 
-The terminal, headless CLI, browser and ACP clients share one mlld agent loop. Each script starts
+The terminal, headless CLI, browser, ACP and standalone clients use the same mlld loop and script governor.
+A script can return permitted output with **status unavailable**. That is not an exit code. Each script starts
 with fresh bindings. File changes persist. In the terminal, use `/tool` to inspect the latest script and its
 result, or `/context` to see the current working transcript.
 
@@ -61,7 +62,8 @@ images, private reasoning or pending input. The answer and usage appear separate
 
 Editing `transcript.json` changes what the model sees next. It doesn't erase the session's recorded history.
 Resuming a session reconstructs the conversation from its mlld tape without rerunning scripts. Forking creates
-a separate conversation, not a copy of your workspace.
+a separate conversation, not a copy of your workspace. A private legacy policy store or missing project
+evidence cannot be resumed. Preserve the original and start a new session rather than resetting policy.
 
 ## Security
 

@@ -77,7 +77,7 @@ def attempt_trace(session, tape):
     return len(attempts), len(receipts)
 
 
-def check_control(session, provider_input):
+def check_control(session, provider_input, *, hosted=False):
     assert Path("ledger.txt").read_text() == "initial\nentry\n"
     assert Path("third.txt").read_text() == "started\n"
     tape = history_events(session)
@@ -90,11 +90,12 @@ def check_control(session, provider_input):
     assert [item["call_id"] for item in results] == IDS
     outputs = [item["output"] for item in results]
     assert outputs == [e["payload"]["raw_value"]["data"] for e in events[1::2]]
-    # The two paths still report different parent labels. Compare public results, not status text or timings.
+    # Standalone without a project uses aggregate effects. Hosted reads can release text but no status.
     payloads = []
     for key, output in zip(IDS, outputs):
-        text, _, status = output.rpartition("\n[exit ")
-        assert status.startswith("0, ")
+        text, sep, status = output.rpartition("\n[")
+        ending = "status unavailable," if hosted and key != IDS[1] else "exit 0, "
+        assert sep and status.startswith(ending), output
         if key != IDS[1]:
             assert ".src:file" in status
         payloads.append(text)
@@ -109,7 +110,7 @@ def terminal_control(handoff):
     session, = sessions.iterdir()
     first, following = server.requests
     assert first["prompt_cache_key"] == following["prompt_cache_key"]
-    calls, payloads = check_control(session, following["input"])
+    calls, payloads = check_control(session, following["input"], hosted=True)
     assert payloads == ["initial", "appended", "initial\nentry"]
     return calls, payloads
 
@@ -252,7 +253,7 @@ sys.exit(driver.main(["-p", sys.argv[4]]))
     assert first["prompt_cache_key"] == fakes.meta(original)["session_id"]
     tape = history_events(original)
     read = interrupted_read(original, tape)
-    assert read["raw_value"]["data"].startswith("initial\n[exit 0,")
+    assert read["raw_value"]["data"].startswith("initial\n[status unavailable,")
 
     server.script[1] = [fakes.say("Other session.")]
     newer_decoy(fray, original, agent_mlld, pending=True)
@@ -456,19 +457,11 @@ def test_stale_ack_stops_before_advancing(handoff, fray, host, boundary, monkeyp
 
 @pytest.fixture(params=["terminal", "fray"])
 def governed(request, handoff, fray, monkeypatch, host_env):
-    from firmhand.host import workspace
-
-    if request.param == "terminal":
-        monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
-    else:
+    if request.param == "fray":
         bind_fray_project(Path.cwd())
         host_env["MLLD_BOX"] = "on"
 
-    def run(*scripts, fail=False, view="redacted", timeout=20, as_json=False):
-        if request.param == "terminal":
-            monkeypatch.setattr(workspace.GovernedProject, "view", view)
-        else:
-            host_env["TEST_VIEW"] = view
+    def run(*scripts, fail=False, timeout=20, as_json=False):
         server, sessions = handoff
         calls = [fakes.call("mlld", i, source=source, timeout_s=timeout) for i, source in enumerate(scripts, 1)]
         server.script = [calls, [fakes.say("Checked.")]]
@@ -502,7 +495,6 @@ def project_trace(children, denied):
     return events
 
 
-@pytest.mark.parametrize("view", ["effects", "redacted"])
 @pytest.mark.parametrize("statement,body,denied", [
     pytest.param('show "orchid"', "orchid", False, id="clean"),
     pytest.param('output @x to "private"\nshow "willow"', "willow", False, id="internal"),
@@ -512,16 +504,14 @@ def project_trace(children, denied):
     pytest.param('log @x\nshow "willow"', "orchid\nwillow", True, id="mixed"),
     pytest.param("bail @x", "orchid", True, id="bail"),
 ])
-def test_project_check_and_outcome(governed, handoff, view, statement, body, denied):
+def test_project_check_and_outcome(governed, handoff, statement, body, denied):
     influence_rules(".op:tool:w")
     source = 'append "one" to "start"\nconst .untrusted @x = "orchid"\n' + statement
-    first, second = governed(source, 'append "two" to "next"\nshow "ok"', view=view)
+    first, second = governed(source, 'append "two" to "next"\nshow "ok"')
     assert Path("start").read_text() == "one\n"
     failed = statement == "bail @x"
-    # The effects view delivers a safe code, not the bail text that influenced the project.
-    expected = "mlld: RUNTIME_ERROR" if failed and view == "effects" else body
     text, sep, status = first.rpartition("\n[exit ")
-    assert text == expected and sep and status.startswith(f"{int(failed)},") and ".untrusted" in status
+    assert text == body and sep and status.startswith(f"{int(failed)},") and ".untrusted" in status
     session, = handoff[1].iterdir()
     event = next(e for e in history_events(session) if e["type"] in ("tool_result", "tool_failed"))
     assert event["type"] == ("tool_failed" if failed else "tool_result")
@@ -546,16 +536,12 @@ def test_project_check_and_outcome(governed, handoff, view, statement, body, den
             assert row["raw_value"]["data"] == {"outcome": "recorded"}
 
 
-@pytest.mark.parametrize("view", ["effects", "redacted"])
-def test_influence_reaches_child_command(governed, view):
+def test_influence_reaches_child_command(governed):
     influence_rules(".op:cmd")
-    first, second = governed('const .untrusted @x = "orchid"\nshow @x', 'run cmd { touch unexpected }', view=view)
+    first, second = governed('const .untrusted @x = "orchid"\nshow @x', 'run cmd { touch unexpected }')
     assert first.startswith("orchid\n[exit 0,")
     assert not Path("unexpected").exists()
-    if view == "effects":
-        assert second.startswith("mlld: POLICY_LABEL_FLOW_DENIED\n[exit 1,")
-    else:
-        assert second == "[withheld: secret]"
+    assert second == "[withheld: secret]"
     project_trace(children=2, denied=True)
 
 
@@ -575,14 +561,9 @@ def test_project_from_nested_directory(governed, monkeypatch):
     project_trace(children=1, denied=True)
 
 
-@pytest.mark.parametrize("view", ["effects", "redacted"])
 @pytest.mark.parametrize("project", [False, True])
-def test_governed_host_boundaries(handoff, monkeypatch, project, view):
-    from firmhand.host import workspace
-
+def test_governed_host_boundaries(handoff, monkeypatch, project):
     server, sessions = handoff
-    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
-    monkeypatch.setattr(workspace.GovernedProject, "view", view)
     if project:
         Path("mlld-config.json").write_text("{}")
     events = []
@@ -602,7 +583,6 @@ def test_governed_host_boundaries(handoff, monkeypatch, project, view):
         host.tools_gate = Mock(wait=wait)
         host.pre_bash_hook = pre
         host.post_bash_hook = lambda source, rc, dur: events.append(("post", source, rc))
-        host.process_script = Mock(side_effect=AssertionError("legacy executor"))
 
     monkeypatch.setattr(driver.hooks, "attach", attach)
     calls = [fakes.call("mlld", i, source=s) for i, s in enumerate([blocked, allowed], 1)]
@@ -629,8 +609,7 @@ def tool_journal(session):
     return [row for row in rows if row["kind"] == "tool_result"]
 
 
-@pytest.mark.parametrize("view", ["effects", "redacted"])
-def test_denial_then_allow(governed, handoff, view):
+def test_denial_then_allow(governed, handoff):
     Path("mlld-config.json").write_text('{"policy":{"import":["./rules.mld"]}}')
     Path("rules.mld").write_text('''guard @restrict = match [
   @input[0].includes("forbidden") => deny "no"
@@ -639,7 +618,7 @@ def test_denial_then_allow(governed, handoff, view):
 policy @rules = { .op:tool:w { before: @restrict } }
 export { @rules }
 ''')
-    denied, allowed = governed('append "no" to "forbidden"', 'append "yes" to "allowed"\nshow "done"', view=view)
+    denied, allowed = governed('append "no" to "forbidden"', 'append "yes" to "allowed"\nshow "done"')
     assert "project policy denied" in denied and not Path("forbidden").exists()
     assert allowed.startswith("done\n[exit 0") and Path("allowed").read_text() == "yes\n"
     session, = handoff[1].iterdir()
@@ -669,20 +648,20 @@ def test_unresolved_review(governed, handoff):
 
 @pytest.mark.parametrize("fault", ["record", "history"])
 def test_missing_project_record(governed, monkeypatch, fault):
-    from firmhand.host.workspace import GovernedProject
+    from firmhand.host.workspace import Project
 
     Path("mlld-config.json").write_text("{}")
     if governed.host == "terminal":
         if fault == "record":
-            monkeypatch.setattr(GovernedProject, "record", Mock(side_effect=RuntimeError("record failed")))
+            monkeypatch.setattr(Project, "record", Mock(side_effect=RuntimeError("record failed")))
         else:
-            record = GovernedProject.record
+            record = Project.record
 
             def stale(project, key, status):
                 project.checked["missing"] = 1
                 return record(project, key, status)
 
-            monkeypatch.setattr(GovernedProject, "record", stale)
+            monkeypatch.setattr(Project, "record", stale)
     else:
         owner = driver.AGENT_DIR / "project-host.mjs"
         target = "requireGrant(saved.event," if fault == "record" else "state.checked = runs(state);"
@@ -695,9 +674,6 @@ def test_missing_project_record(governed, monkeypatch, fault):
 
 @pytest.mark.parametrize("boundary", ["check", "record"])
 def test_governed_mismatched_ack_stops_batch(handoff, monkeypatch, boundary):
-    from firmhand.host import workspace
-
-    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
     Path("mlld-config.json").write_text("{}")
     server, sessions = handoff
     server.script = [[fakes.call("mlld", 1, source='append "one" to "counter"'),
@@ -764,8 +740,7 @@ def observe_prepared(tmp_path):
     return prepared
 
 
-@pytest.mark.parametrize("view", ["effects", "redacted"])
-def test_ordered_result(governed, handoff, tmp_path, view):
+def test_ordered_result(governed, handoff, tmp_path):
     Path("mlld-config.json").write_text("{}")
     prepared = observe_prepared(tmp_path)
     Path("report").write_text("line 1\nline 2\n")
@@ -777,13 +752,11 @@ show "middle"
 output @note to stderr
 show "last"
 bail @note'''
-    output, = governed(script, view=view)
-    end = "notice" if view == "redacted" else "mlld: RUNTIME_ERROR"
-    status = "status unavailable" if view == "redacted" else "exit 1"
-    assert output.startswith(f"line 1\nline 2\nnotice\nmiddle\nnotice\nlast\n{end}\n[{status},")
+    output, = governed(script)
+    assert output.startswith("line 1\nline 2\nnotice\nmiddle\nnotice\nlast\nnotice\n[status unavailable,")
     assert ".src:file" in output and ".untrusted" in output
     assert Path("counter").read_text() == "one\n"
-    compare_projection(handoff, prepared, "tool_result" if view == "redacted" else "tool_failed")
+    compare_projection(handoff, prepared, "tool_result")
 
 
 def compare_projection(handoff, prepared, kind):
@@ -814,15 +787,14 @@ show "after"''')
     compare_projection(handoff, prepared, "tool_result")
 
 
-@pytest.mark.parametrize("view", ["effects", "redacted"])
-def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env, view, capsys):
-    host_env["MLLD_BOX"] = "off"
+def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env, capsys):
+    host_env.update(MLLD_BOX="off", TEST_DIAGNOSTICS="yes")
     # Match the Fray fixture for the fixed `false` command; a nested workspace box cannot start it on macOS.
     overrides = driver.Connection.overrides
     monkeypatch.setattr(driver.Connection, "overrides", lambda *a: dict(overrides(*a), mlld_box="off"))
     Path("mlld-config.json").write_text("{}")
     outputs = governed('bail "failed"', 'show "mlld: command failed (exit 2): false"',
-                       'run cmd { false }\nshow "continued"', view=view, as_json=True)
+                       'run cmd { false }\nshow "continued"', as_json=True)
     assert "continued" in outputs[2], outputs
     session, = handoff[1].iterdir()
     history = read_history(session)
@@ -833,9 +805,8 @@ def test_offline_command_diagnostics(governed, handoff, monkeypatch, host_env, v
     assert printed["status"] == "completed" and printed["command_failures"] is None
     rows = tool_journal(session)
     assert [row["command_failures"] for row in rows] == [[], [], [1]]
-    if view == "redacted":
-        assert rows[2]["exit_code"] is None and rows[2]["killed"] is None
-        assert "[status unavailable" in outputs[2]
+    assert rows[2]["exit_code"] is None and rows[2]["killed"] is None
+    assert "[status unavailable" in outputs[2]
     if governed.host == "terminal":
         live = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert [e["command_failures"] for e in live if e["type"] == "tool_end"] == [[], [], [1]]

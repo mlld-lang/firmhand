@@ -1195,9 +1195,6 @@ def test_web_transfer_cancel_keeps_draft_and_confirmation_sends_once(tmp_path, i
 
 
 def test_web_e2e_governed_ledger(tmp_path, isolated_home, chrome_page, monkeypatch, installed_mlld):
-    from firmhand.host import workspace
-
-    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
     session.save_setting("mlld_bin", installed_mlld)
     ledger = tmp_path / "ledger.txt"
     ledger.write_text("initial\n")

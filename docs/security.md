@@ -31,12 +31,15 @@ Trusting a folder lets Firmhand include project instructions (`AGENTS.md` or `CL
 in a new session. Declining does **not** prevent scripts from reading or changing files. Files, web pages and
 tool results can contain misleading instructions that influence the model.
 
-In an mlld project, hosted clients normally check each proposed script against project policy history as a
+In an mlld project, the shared governor checks each proposed script against project policy history as a
 potential write, even for a read-only task. Only an allow verdict permits execution. Project policy also applies
 inside the script. A configured `pre_bash` hook can block the whole mlld script; it does not review each command
 inside it. Treat hooks as executable code running with your permissions.
 
 ## Credentials and history
+
+A browser preview contains only runtime-released entries. It is not a log tail or a replay stream. The runtime
+may release some output without disclosing success, failure or timeout. Never retry just to recover status.
 
 Firmhand redacts output marked `.secret` and withholds protected tool results from the model. **It does not scan
 for credentials.** A key pasted into a prompt or script, or printed without a label, can reach logs, history or

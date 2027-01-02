@@ -7,9 +7,8 @@ from unittest.mock import Mock
 import pytest
 
 import fakes
-from legacy_fixtures import PrivatePolicyFixture
+from legacy_fixtures import private_store
 from firmhand.host import driver as run
-from firmhand.host.workspace import Project
 from .handoff_project import snapshot
 from .support import history_events
 
@@ -32,7 +31,7 @@ export { @rules }
     assert first.startswith("orchid\n[exit 0")
     assert not Path("unexpected").exists()
     if operation == ".op:cmd":
-        assert ".influenced" in second and ".op:cmd" in second
+        assert second == "[withheld: secret]"
     else:
         assert "project policy denied" in second
     files = list(Path(".llm/tapes/firmhand").glob("*.tape.jsonl"))
@@ -52,12 +51,9 @@ export { @rules }
 """)
     server.script = [[fakes.call("mlld", 1, source='const .untrusted @x = "orchid"\nshow @x')],
                      [fakes.say("Done.")], [fakes.call("mlld", 2, source="show 2")], [fakes.say("Next.")]]
-    with monkeypatch.context() as patch:
-        patch.setattr(run.agent.SessionHost, "_mlld_host", PrivatePolicyFixture._mlld_host, raising=False)
-        patch.setattr(Project, "execute", PrivatePolicyFixture._run_mlld)
-        assert run.main() == 0
+    assert run.main() == 0
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
-    assert fakes.meta(directory)["mlld_store"]
+    private_store(directory)
     monkeypatch.setattr(sys, "argv", ["firmhand", "--resume", directory.name, "-p", "Continue."])
     before = snapshot(directory), snapshot(Path(".llm/tapes"))
     with pytest.raises(run.HistoryError):

@@ -277,6 +277,7 @@ def test_streaming_refresh_uses_native_billing(tmp_path, monkeypatch, installed_
   continue
 ]
 if !@fileExists("refreshed") [ bail "Missing cache receipts" ]
+append "ready" to "finished"
 show "ready"'''
     # A provider rejecting zero-output requests should not be asked again in the next batch.
     batches = 2 if mode == "unsupported" else 1
@@ -319,14 +320,14 @@ show "ready"'''
 
         monkeypatch.setattr(client, "journal", signal)
     if mode == "changed":
-        original = client.process_script
+        original = client.execute_script
 
         def changed(*args, **kwargs):
             with monkeypatch.context() as patch:
                 patch.setenv("FH_ANTHROPIC_KEY", "different-test-account")
                 return original(*args, **kwargs)
 
-        monkeypatch.setattr(client, "process_script", changed)
+        monkeypatch.setattr(client, "execute_script", changed)
     try:
         client.start()
         status, _ = client.submit("Run the command")
@@ -346,8 +347,10 @@ show "ready"'''
         entries = journal(h, "cache_keepalive")
         if mode == "hit":
             assert (tmp_path / "work/refreshed").exists()
-            assert any(block.get("type") == "tool_result" and "ready" in block["content"]
-                       for item in client.items for block in item["content"])
+            assert (work / "finished").read_text() == "ready\n"
+            results = [block["content"] for item in client.items if isinstance(item["content"], list)
+                       for block in item["content"] if block.get("type") == "tool_result"]
+            assert results == ["[withheld: secret]"]
             assert len(entries) == 2
             assert all(e["ok"] and e["hit"] and e["cached_tokens"] == 995 and not e["output_tokens"] for e in entries)
             assert client.meta["cache_keepalive_cost_usd"] == pytest.approx(0.00209)

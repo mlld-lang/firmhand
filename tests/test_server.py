@@ -1927,9 +1927,6 @@ def test_account_pin_survives_restart_and_checks_actual_credential_on_refresh(pr
 
 @pytest.mark.parametrize("case", ["pass", "mismatch", "protected", "unobserved"])
 def test_governed_progress(project, monkeypatch, case, installed_mlld):
-    from firmhand.host import workspace
-
-    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
     session.save_setting("mlld_bin", installed_mlld)
     cwd = project.hub.cwd
     (cwd / "mlld-config.json").write_text("{}")

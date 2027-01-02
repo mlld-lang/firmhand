@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from firmhand.host import driver, workspace
+from firmhand.host import driver
 from firmhand.runtime import agent
 
 
@@ -46,7 +46,6 @@ def project(request, handoff, fray, host_env, monkeypatch):
     influence_rules(getattr(request, "param", ".op:tool:w"))
     bind_fray_project(root)
     host_env["MLLD_BOX"] = "on"
-    monkeypatch.setattr(workspace, "Project", workspace.GovernedProject)
     (root / "nested").mkdir()
     monkeypatch.chdir(root / "nested")
     server, sessions = handoff
@@ -99,9 +98,8 @@ def writer_command(owner, sessions, task):
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from firmhand.host import driver, workspace
+from firmhand.host import driver
 driver.AGENT_DIR = Path(sys.argv[2])
-workspace.Project = workspace.GovernedProject
 sys.exit(driver.main(["-p", sys.argv[3]]))
 """
         return [sys.executable, "-I", "-c", writer, Path(driver.__file__).parents[2], driver.AGENT_DIR, task]

@@ -35,7 +35,7 @@ def test_cli_renders_cjk_markdown_and_survives_resize_across_terminal_widths(tmp
 
 def test_cli_rapid_interrupt_during_running_command_stays_clean(tmp_path, isolated_home):
     srv = FakeResponses([
-        [call("mlld", 1, source="run cmd { sleep 30 }")],
+        [call("mlld", 1, source='append "started" to "ready"\nrun cmd { sleep 30 }')],
         [say("Recovered cleanly.")],
     ])
     try:
@@ -43,7 +43,7 @@ def test_cli_rapid_interrupt_during_running_command_stays_clean(tmp_path, isolat
         d = session.create(tmp_path, interactive=True)
         drv = Driver(d, tmp_path, width=90)
         drv.send("run sleep\r")
-        wait_until(lambda: drv.app.agent._request is not None, timeout=10, what="sleep process to start")
+        wait_until(lambda: (tmp_path / "ready").exists(), timeout=10, what="sleep process to start")
         # Rapid Esc + Ctrl-C while bash is running
         drv.send("\x1b")
         time.sleep(0.05)

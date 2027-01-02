@@ -8,7 +8,7 @@ for name in python python3 firmhand; do
     if command -v "$name" >/dev/null; then exit 1; fi
 done
 # Standard handoffs run the shipped launcher with a fresh grant, not a patched copy.
-if [ "${TEST_COMMANDS:-}${TEST_VIEW:-}${QUESTION_BRIDGE:-}" = '' ]; then
+if [ "${TEST_COMMANDS:-}${QUESTION_BRIDGE:-}${TEST_DIAGNOSTICS:-}" = '' ]; then
     [ -f "$agent/grant" ] || { echo 'Missing authorized project root' >&2; exit 1; }
     export FIRMHAND_PROJECT_FD=3
     exec /bin/sh "$agent/direct.sh" "$@" 3< "$agent/grant"

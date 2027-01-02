@@ -8,7 +8,6 @@ back from the journal with history(), in the same shapes.
 from __future__ import annotations
 
 import base64
-import codecs
 import json
 import os
 import threading
@@ -20,7 +19,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from firmhand import attachments, export, hooks, inputs, session, ui
-from firmhand.host import workspace
 from firmhand.host.history import HistoryError
 from firmhand.host.stream import StreamingClient, stream_lifecycle
 from firmhand.runtime import auth, imagefiles, providers
@@ -34,7 +32,6 @@ except ImportError:  # Windows: no session lock to look at, and so no turn of an
     fcntl = None  # type: ignore[assignment]
 
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
-TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Firmhand process does
 IMAGES_MAX = attachments.IMAGES_MAX
 
@@ -246,7 +243,6 @@ class Controller:
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
-        self.tail: threading.Event | None = None          # set to stop reading the running command's output
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
         self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
         self.retry: dict[str, Any] | None = None
@@ -509,11 +505,7 @@ class Controller:
             self._turn_tools += 1
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
             self.remaining = OUTPUT_MAX
-            if data["name"] == "mlld" and data.get("output") and workspace.Project is not workspace.GovernedProject:
-                self.follow_output(data["output"], data["args"]["source"])
         elif kind == "tool_end":
-            if self.tail:
-                self.tail.set()
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "mlld":
                 output, ok, status = ui.bash_parts(output)
@@ -559,29 +551,6 @@ class Controller:
                 listener({"type": "tool_output", "delta": text})
             except Exception:
                 pass
-
-    def follow_output(self, path: str, source: str) -> None:
-        """Tail the runtime's output file, skipping the entire (possibly multiline) script header."""
-        stop = self.tail = threading.Event()
-
-        def read() -> None:
-            offset = len(f"$ {source}\n".encode())
-            sent = 0
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            while sent < OUTPUT_MAX and not stop.wait(TAIL_EVERY_S):
-                try:
-                    with open(path, "rb") as f:
-                        f.seek(offset)
-                        raw = f.read(OUTPUT_MAX * 4)
-                except OSError:
-                    continue
-                offset += len(raw)
-                text = decoder.decode(raw)
-                if text and not stop.is_set():
-                    sent += len(text)
-                    self.emit({"type": "tool_output", "delta": text})
-
-        threading.Thread(target=read, name="firmhand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
@@ -770,8 +739,6 @@ class Controller:
         if plan.get("discard"):
             self.generation += 1
         self._advance("apply")
-        if self.tail:
-            self.tail.set()
         self.mine()
         # Only unclaimed drafts go back to the composer. Shell output is never editable input.
         pending = self.agent.take_queued()

@@ -8,7 +8,7 @@ import pytest
 
 import fake_providers as api
 import fakes
-from legacy_fixtures import PrivatePolicyFixture
+from legacy_fixtures import private_store
 from firmhand import session
 from firmhand.host import driver, sessions, stream
 from firmhand.host.workspace import Project
@@ -470,7 +470,7 @@ def test_workspace_influence_survives_client_changes(shared_session, first, seco
     assert not Path("unexpected").exists()
     outputs = [i["output"] for i in server.requests[-1]["input"] if i.get("type") == "function_call_output"]
     assert outputs[0].startswith("orchid")
-    assert (".influenced" if operation == ".op:cmd" else "project policy denied") in outputs[1]
+    assert ("[withheld: secret]" if operation == ".op:cmd" else "project policy denied") in outputs[1]
     files = list(Path(".llm/tapes/firmhand").glob("*.tape.jsonl"))
     authors = [json.loads(f.read_text().splitlines()[0])["payload"]["host"].get("author") for f in files]
     assert authors.count("model") == (2 if operation == ".op:cmd" else 1)
@@ -508,18 +508,21 @@ def test_workspace_protocol_failure_stops_before_next_slot(shared_session, monke
 
     with contextlib.closing(stream.StreamingClient(folder)) as web:
         web.start()
-        original = web.process_script
+        from firmhand.host import workspace
+        execute = workspace.Exchange.execute
 
-        def process(live, cmd, timeout, write, **options):
-            calls.append((cmd, options["host_session"]["author"]))
+        def submit(self, payload, **kwargs):
+            if not kwargs.get("workspace"):
+                return execute(self, payload, **kwargs)
+            binding = kwargs["workspace"]["workspaceRun"]
+            calls.append((payload["args"]["source"], binding["author"]))
             if failure == "author":
-                return dict(status="error", error=dict(code="INVALID_REQUEST"))
-            return original(live, cmd, timeout, write, **options)
+                raise RuntimeError("unsupported model author")
+            return execute(self, payload, **kwargs)
 
-        monkeypatch.setattr(web, "process_script", process)
+        monkeypatch.setattr(workspace.Exchange, "execute", submit)
         monkeypatch.setattr(Project, "record", fail_record)
-        message = "host_session.author" if failure == "author" else "policy history"
-        with pytest.raises(driver.Stop, match=message):
+        with pytest.raises(driver.Stop, match="policy history"):
             web.submit("first")
     assert calls == [("show 1", "model")] and len(server.requests) == 1
 
@@ -530,12 +533,10 @@ def test_web_refuses_private_policy_store_without_import(shared_session, monkeyp
     server.script = [[fakes.call("mlld", 1, source='const .untrusted @x = "orchid"\nshow @x')],
                      [fakes.say("First")], [fakes.call("mlld", 2, source="run cmd { touch unexpected }")],
                      [fakes.say("Second")]]
-    with contextlib.closing(stream.StreamingClient(folder)) as web, monkeypatch.context() as patch:
+    with contextlib.closing(stream.StreamingClient(folder)) as web:
         web.start()
-        patch.setattr(web, "_mlld_host", PrivatePolicyFixture._mlld_host.__get__(web), raising=False)
-        patch.setattr(Project, "execute", PrivatePolicyFixture._run_mlld)
         assert web.submit("first")[0] == "replied"
-    assert fakes.meta(folder)["mlld_store"]
+    private_store(folder)
     before = snapshot(folder), snapshot(Path(".llm/tapes"))
     with contextlib.closing(stream.StreamingClient(folder)) as web, pytest.raises(stream.HistoryError):
         web.start()
@@ -553,16 +554,11 @@ def test_stream_cancellation_releases_project_session(shared_session, monkeypatc
                      [fakes.call("mlld", 3, source='show "resumed"')], [fakes.say("Done")]]
     with contextlib.closing(stream.StreamingClient(folder)) as web:
         web.start()
-        original = web.process_script
+        def stop(text):
+            if "ready" in text:
+                web.cancel()
 
-        def process(live, cmd, timeout, write, **options):
-            def stop(text):
-                write(text)
-                if "ready" in text:
-                    web.cancel()
-            return original(live, cmd, timeout, stop, **options)
-
-        monkeypatch.setattr(web, "process_script", process)
+        web.workspace_progress = stop
         with pytest.raises(stream.agent.Cancelled):
             web.submit("run")
         assert web.meta["tool_calls"] == 1
