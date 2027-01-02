@@ -139,7 +139,10 @@ if @choice [ show "hidden result" ]'''
     assert live["prefix"][-1]["kind"] == "tool_result" and live["prefix"][-1]["status"] == "not_started"
     assert live["limited"] == {"status": "ok"}
     results = [row for row in rows if row["kind"] == "tool_result"]
-    assert [row["status"] for row in results] == ["withheld", "failed", "not_started", "completed"]
+    # The native parent retains the earlier protected decision across turns in this request.
+    final_view = "withheld" if commands.host == "fray" else "completed"
+    expected = ["withheld", "failed", "not_started", final_view]
+    assert [row["status"] for row in results] == expected
     assert "attempt" not in results[2] and results[1]["attempt"] != results[3]["attempt"]
     assert observer(True) == [dict(kind="tool_attempt", attempt=results[1]["attempt"]),
                               dict(kind="tool_result", attempt=results[1]["attempt"], status="failed")]
@@ -157,7 +160,7 @@ if @choice [ show "hidden result" ]'''
     assert durable_order(control) == durable_order(session)
     for earlier, watched in zip(baseline_requests, server.requests):
         assert input_items(earlier) == input_items(watched)
-    offline = quiet_history(session, observer, server, ["withheld", "failed", "not_started", "completed"])
+    offline = quiet_history(session, observer, server, expected)
     assert [row["call"] for row in results] == [call["ref"] for call in offline]
     assert [row["ref"] for row in results if "attempt" in row] == [c["receipt"] for c in offline if "receipt" in c]
     _, (opened, _, end) = commands({}, watch=True, session=session, task="Fresh.", opposite=True)

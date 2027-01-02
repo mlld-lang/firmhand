@@ -185,6 +185,13 @@ def command_warning(codes: list[int] | None) -> str:
     return f" · {len(codes)} commands failed"
 
 
+def command_status(result: dict[str, Any]) -> str:
+    if result.get("killed"):
+        return "killed (timeout)"
+    code = result.get("exit_code")
+    return "status unavailable" if code is None else f"exit {code}"
+
+
 def bash_output(entry: dict[str, Any]) -> str:
     """The command's full output from its output file, without the "$ command" line the file starts with."""
     result = entry.get("result") or {}
@@ -249,7 +256,7 @@ details.tool > summary { cursor:pointer; padding:8px 12px; list-style:none; disp
   font-size:14px; }
 details.tool > summary::-webkit-details-marker { display:none; }
 details.tool[open] > summary { border-bottom:1px solid var(--line); }
-.dot { color:var(--ok); } .bad .dot { color:var(--err); }
+.dot { color:var(--ok); } .bad .dot { color:var(--err); } .neutral .dot { color:var(--dim); }
 .name { font-weight:600; } .arg { font-family:ui-monospace,Menlo,monospace; font-size:13px; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; } .side { color:var(--dim); font-size:12px; white-space:nowrap; }
 details.tool .body { padding:4px 12px 12px; }
@@ -328,7 +335,7 @@ def export_html(d: Path) -> str:
             r = e.get("result") or {}
             command = str(e["args"].get("source") or e["args"].get("_truncated") or "")    # _truncated: unreadable
             ok = r.get("exit_code") == 0 and not r.get("killed")
-            side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
+            side = command_status(r) + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
             side += command_warning(r.get("command_failures"))
             lines = bash_output(e).rstrip("\n").splitlines()
@@ -337,7 +344,8 @@ def export_html(d: Path) -> str:
                 lines = lines[:half] + [f"… {len(lines) - MAX_OUTPUT_LINES} lines …"] + lines[-half:]
             body = (f'<pre class="out"><code>$ {html.escape(command)}</code></pre>'
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
-            out.append('<div class="entry">' + _tool("" if ok else "bad", "Bash", command.splitlines()[0] if command else "",
+            style = "neutral" if r and r.get("exit_code") is None else "" if ok else "bad"
+            out.append('<div class="entry">' + _tool(style, "Bash", command.splitlines()[0] if command else "",
                                                      side, body) + "</div>")
         elif k == "apply_patch":
             r = e.get("result") or {}

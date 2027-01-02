@@ -444,12 +444,13 @@ def paste_lines(data: str) -> int:
 STOPPED = "[stopped]"     # the result of a command the person stopped with Esc, which never sent one
 
 
-def bash_parts(result: str, failures: list[int] | None = None) -> tuple[str, bool, str]:
+def bash_parts(result: str, failures: list[int] | None = None) -> tuple[str, bool | None, str]:
     """A bash result as (output, succeeded, status such as "2.0s" or "exit 1 · 2.0s")."""
     body, _, tail = result.rpartition("\n")
     if not tail.startswith("["):
         body, tail = result, ""
-    ok = tail.startswith("[exit 0")
+    unknown = tail.startswith("[status unavailable") or result == "[withheld: secret]"
+    ok = None if unknown else tail.startswith("[exit 0")
     parts = tail.strip("[]").split(", ") if tail else ["not run"]
     return body, ok, " · ".join(parts[1:] if ok else parts) + export.command_warning(failures)
 
@@ -1096,12 +1097,12 @@ class Renderer:
             if running:
                 running[0].update(result=result, command_failures=failures or [])
             body, ok, status = bash_parts(result, failures)
-            self.last_output = (Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err"))),
-                                result)
+            style = "err" if ok is False else "dim"
+            self.last_output = (Deferred(lambda: self.header(name, args, Text(status, style=style))), result)
             g.block.changed()
         elif name == "mlld":
             body, ok, status = bash_parts(result, failures)
-            head = Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err")))
+            head = Deferred(lambda: self.header(name, args, Text(status, style="err" if ok is False else "dim")))
             if self.live:
                 self.gap("tool")
                 self.c.print(head)
@@ -1130,7 +1131,7 @@ class Renderer:
         commands = [c["command"] for c in g.calls]
         running = bool(g.calls) and g.calls[-1]["result"] is None
         line = summary_text(commands, active=running)
-        failed = [c for c in g.calls if c["result"] not in (None, STOPPED) and not bash_parts(c["result"])[1]]
+        failed = [c for c in g.calls if c["result"] not in (None, STOPPED) and bash_parts(c["result"])[1] is False]
         if not running:
             line.stylize("dim")
         if failed:
@@ -1178,7 +1179,7 @@ class Renderer:
                 body, ok = (self.output_so_far() if c is g.calls[-1] else ""), True
             else:
                 body, ok, status = bash_parts(c["result"], c.get("command_failures"))
-                t.append_text(self.header("mlld", c["args"], Text(status, style="dim" if ok else "err")))
+                t.append_text(self.header("mlld", c["args"], Text(status, style="err" if ok is False else "dim")))
             for line in str(c["args"].get("source", "")).strip().splitlines()[1:]:
                 t.append("\n")
                 t.append(PIPE + "  ", style="rule")

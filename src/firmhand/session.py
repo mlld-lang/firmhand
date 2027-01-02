@@ -899,7 +899,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             body = text.rstrip("\n").splitlines()
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
-            status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
+            status = export.command_status(ev)
             warning = export.command_warning(ev.get("command_failures"))
             out += [*body, f"[{status}, {ev.get('duration_s')}s{warning}]", fence, ""]
             open_console = False

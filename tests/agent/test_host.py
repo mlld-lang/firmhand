@@ -152,7 +152,7 @@ def exchange_events(api, service, frames):
     live = Mock(cwd=".")
     request = Mock(id=7)
 
-    def pump(timeout, receive, check):
+    def pump(timeout, receive, check, observer=None):
         for frame in frames:
             receive(frame)
         return {"result": {}}

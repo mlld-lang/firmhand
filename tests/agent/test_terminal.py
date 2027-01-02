@@ -516,7 +516,7 @@ def test_resume_cancellation_interrupts_history_wait(launch, tmp_path, monkeypat
     wait = run.mlldlive.Request.wait
     cancelled = []
 
-    def interrupt(request, timeout_s, event=None, on_wait=None):
+    def interrupt(request, timeout_s, event=None, on_wait=None, **kwargs):
         if request.method == method and on_wait:
             keys.send_text(key)
             deadline = time.monotonic() + 3
@@ -528,7 +528,7 @@ def test_resume_cancellation_interrupts_history_wait(launch, tmp_path, monkeypat
                     raise
                 time.sleep(0.01)
             pytest.fail("resume did not stop")
-        return wait(request, timeout_s, event, on_wait)
+        return wait(request, timeout_s, event, on_wait, **kwargs)
 
     with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
         monkeypatch.setattr(run.mlldlive.Request, "wait", interrupt)

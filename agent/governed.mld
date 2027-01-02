@@ -42,8 +42,9 @@ exe @govern(args, timeout, project, harness = null, hidden = false, view = "effe
     => { status: @run.status, withheld: true, security: { secret: true, labels: [".secret"] },
          command_failures: [], denials: [], exit_code: null, killed: null }
   ]
+  let @unknown = @run.status == "withheld"
   => { ...@run, denials: @run.denials ?? [], command_failures: @run.command_failures ?? [],
-       exit_code: @run.status == "ok" ? 0 : 1, killed: @run.status == "timeout" }
+       exit_code: @unknown ? null : (@run.status == "ok" ? 0 : 1), killed: @unknown ? null : @run.status == "timeout" }
 ]
 
 export { @govern }

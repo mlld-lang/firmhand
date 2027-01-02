@@ -337,6 +337,20 @@ status under redaction. Until then the production hosted runner remains in use a
 [standalone launcher](../agent/direct.sh) requires the private owner grant for projects.
 There is no runtime selector or retry through another executor.
 
+A web owner can request `workspaceRun.observer` version 1. Route only frames matching the live request and its
+ready invocation. Reconcile closing entries by ordinal **before** clipping; the completed tool panel replaces the
+preview. Progress goes only to current subscribers, not the replay buffer, log, transcript, tape or provider. It
+is a permitted prefix, not a stream of subprocess bytes. It can stop before a command or file operation. Losing
+the viewer is not a reason to stop, restart or acknowledge the child.
+
+The redacted governor requests `status: true` with the projection. `success`, `failure` and `timeout` are typed
+runtime decisions. An unavailable ending has no exit code or killed flag. A completed receipt means the owner
+recorded a reply, not proof of child success. A continuing command's exit warning belongs to that reply, not to
+the child status. A whole-view refusal yields only the withholding marker. The interpreter can withhold later
+views within the same parent request after a protected or unclassified child. In particular the standalone
+request spans calls and turns, while hosted execution binds a fresh request per call. Respect each decision;
+never resubmit to obtain a less restrictive view.
+
 For each tool call, in batch order:
 
 1. Persist the batch and the call's intent before dispatch. Associate the session, turn, batch slot and call with

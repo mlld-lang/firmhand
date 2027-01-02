@@ -65,9 +65,11 @@ def child(request, launch, tmp_path, agent_mlld, monkeypatch):
         env["MLLD_BOX"] = "off"
     argv = [agent_mlld, "serve", "live", "--stdio"]
     with contextlib.closing(LiveMlld(argv, str(driver.AGENT_DIR if native else work), env, os.devnull)) as live:
-        def start(source, timeout=5, *, route=None, **fields):
+        def start(source, timeout=5, *, route=None, observe=False, **fields):
             params = dict(filepath=str(parent), payload=dict(source=source, timeout=timeout, **fields),
                           hostModules={"@firmhand/session": {"save": ["packet"]}}, tape=False, **options)
+            if observe:
+                params["workspaceRun"] = dict(binding, observer={"version": 1})
             if route is not None:
                 key = dict(binding["host_session"], session=route.owner.session)
                 params["workspaceRun"] = dict(binding, host_session=key)
@@ -196,3 +198,43 @@ if @counter.bump() != 1 [ bail "Parent service unavailable" ]
             assert not run["ok"] and "counter" in run["error"]["message"]
         finally:
             owner.finish(req)
+
+
+def test_progress_ordinals_and_viewer_loss():
+    received = []
+    watch = workspace.ChildProgress(received.append)
+    ready = dict(type="ready", invocation="owner", version=1)
+    entry = dict(ordinal=0, redacted=False, content="line\n")
+    watch(ready)
+    watch(dict(type="entry", invocation="neighbor", entry=dict(entry, content="other")))
+    watch(dict(type="entry", invocation="owner", entry=entry))
+    assert received == ["line\n"]
+    watch(dict(type="closing", invocation="owner", withheld=False,
+               entries=[entry, dict(entry, ordinal=1), dict(entry, ordinal=2, content="masked", redacted=True)]))
+    watch(dict(type="entry", invocation="owner", entry=dict(entry, ordinal=3)))
+    assert received == ["line\n", "line\n"]
+
+    def disconnected(text):
+        raise BrokenPipeError
+
+    watch = workspace.ChildProgress(disconnected)
+    watch(ready)
+    watch(dict(type="entry", invocation="owner", entry=entry))
+    assert watch.display is None
+
+
+def test_cancel_observed_child(child):
+    start, _, _ = child
+    seen = []
+    req = start('''show "first"
+const @pace = "8s"
+const @wait = for parallel(2, @pace) @i in [1, 2] => @i
+append "late" to "effects"''', observe=True, timeout=12)
+
+    def cancel(text):
+        seen.append(text)
+        req.cancel()
+
+    with pytest.raises(TimeoutError, match="cancelled"):
+        req.wait(6, observer=workspace.ChildProgress(cancel))
+    assert seen == ["first\n"] and not Path("effects").exists()

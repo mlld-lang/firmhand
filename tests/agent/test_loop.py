@@ -124,9 +124,9 @@ def test_native_opening_precedes_dispatch(launch, monkeypatch, fault):
     wait = run.mlldlive.Request.wait
     opens = []
 
-    def intercept(self, timeout_s, event=None, on_wait=None):
+    def intercept(self, timeout_s, event=None, on_wait=None, **kwargs):
         if self.method != "execute" or not event:
-            return wait(self, timeout_s, event, on_wait)
+            return wait(self, timeout_s, event, on_wait, **kwargs)
 
         def receive(frame):
             if frame.get("type") != "host:call" or frame.get("function") != "open_batch":
@@ -143,7 +143,7 @@ def test_native_opening_precedes_dispatch(launch, monkeypatch, fault):
                 late = dict(turn=batch["turn"], event="response.output_text.delta", delta="stale")
                 event(dict(type="state:write", write=dict(path="display", value=late)))
 
-        return wait(self, timeout_s, receive, on_wait)
+        return wait(self, timeout_s, receive, on_wait, **kwargs)
 
     monkeypatch.setattr(run.mlldlive.Request, "wait", intercept)
     request = run.mlldlive.LiveMlld.request
