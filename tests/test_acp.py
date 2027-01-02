@@ -331,8 +331,10 @@ def test_cancel_model_wait_and_stream_then_continue(peers, tmp_path, monkeypatch
         srv.close()
 
 
-def test_eof_during_a_command_stops_it(peers, tmp_path):
-    srv = FakeResponses([[call("mlld", 1, source=shell_script("sleep 20; touch should-not-exist"))]])
+@pytest.mark.parametrize("running", [False, True])
+def test_eof_during_a_command_stops_it(peers, tmp_path, running):
+    source = blocking_command() if running else shell_script("sleep 20; touch should-not-exist")
+    srv = FakeResponses([[call("mlld", 1, source=source)]])
     configure(srv)
     try:
         peer = peers()
@@ -340,7 +342,10 @@ def test_eof_during_a_command_stops_it(peers, tmp_path):
         sid = peer.new(tmp_path)
         peer.prompt(sid, "wait")
         peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        if running:
+            wait_until(lambda: command_running(tmp_path), timeout=10, what="the command")
         peer.close()
+        assert not command_running(tmp_path)
         assert not (tmp_path / "should-not-exist").exists()
     finally:
         srv.close()

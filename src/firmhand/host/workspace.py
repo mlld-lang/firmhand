@@ -184,6 +184,8 @@ class Project(mlldlive.HostSession):
             if display and not hidden:
                 options["workspaceRun"]["observer"] = {"version": 1}
                 observer = ChildProgress(display)
+            # Preparing the grant can outlast the client. Polling a sent request is too late to prevent launch.
+            host._check_cancel()
             frame = rpc.execute(payload, workspace=options, timeout=timeout + 60, observer=observer)
         result = json.loads(frame["result"]["output"])
         if project and (not status or result["status"] != status):

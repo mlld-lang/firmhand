@@ -103,6 +103,39 @@ def test_cancel_fallback_releases_all_waiters(tmp_path, monkeypatch):
         live.close()
 
 
+def test_cancel_during_workspace_preparation_never_sends_execute(tmp_path, installed_mlld, monkeypatch):
+    from firmhand.host import workspace
+
+    h = make_session(tmp_path, "", mlld_bin=installed_mlld)
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    agent.start()
+    tools = workspace.WorkspaceTools()
+    tools.host, tools.project_evidence, tools.tool_hidden = agent, None, False
+    prepare, send = workspace.child_options, mlldlive.LiveMlld.request
+    launches = []
+
+    def interrupted(*args, **kwargs):
+        options = prepare(*args, **kwargs)
+        agent.cancel()
+        return options
+
+    def observe(server, method, **params):
+        if "workspaceRun" in params:
+            launches.append(method)
+        return send(server, method, **params)
+
+    monkeypatch.setattr(workspace, "child_options", interrupted)
+    monkeypatch.setattr(mlldlive.LiveMlld, "request", observe)
+    try:
+        with pytest.raises(mod.Cancelled):
+            agent.execute_script({"source": 'append "late" to "late.txt"'}, 1, tools.dispatch)
+        assert launches == []
+        assert not (tmp_path / "work" / "late.txt").exists()
+    finally:
+        agent.close()
+
+
 def test_cancel_agent_reuses_live_process(tmp_path, installed_mlld):
     if not installed_mlld:
         pytest.skip("mlld not installed")

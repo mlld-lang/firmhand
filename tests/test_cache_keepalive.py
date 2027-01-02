@@ -131,8 +131,22 @@ def test_a_miss_or_partial_rewrite_stops_refreshing(tmp_path, monkeypatch, read)
 def test_stop_when_another_read_would_cost_more_than_the_savings(tmp_path, monkeypatch):
     # 900 cached tokens save $0.0018 on a write. One refresh costs $0.001045; a second would lose money.
     prices = {**PRICES, "cache_write": 3e-6}
-    srv, h = run(tmp_path, monkeypatch, [[tool_use("mlld", 1, source="run cmd { sleep 1.1 }")], [text("done")]],
-                 pricing_per_token=prices)
+    # Start the second interval after the fake has answered, not a fixed time after workspace startup.
+    source = shell_script("while [ ! -f refreshed ]; do sleep 0.05; done; sleep 0.7; touch finished")
+    srv = FakeAnthropic([[tool_use("mlld", 1, source=source, timeout_s=10)], [text("done")]])
+    answer = srv.answer_keepalive
+
+    def refreshed(handler, body):
+        answer(handler, body)
+        (tmp_path / "work" / "refreshed").touch()
+
+    srv.answer_keepalive = refreshed
+    try:
+        h = claude(tmp_path, srv.url, monkeypatch, pricing_per_token=prices)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert (tmp_path / "work" / "finished").exists()
     assert len(srv.keepalives) == 1
     assert meta(h)["cache_keepalive_cost_usd"] == pytest.approx(0.001045)
 
