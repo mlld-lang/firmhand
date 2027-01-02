@@ -225,12 +225,14 @@ def test_direct_keyed_project(standalone, tmp_path):
     options = dict(grant=root, auth="api_key", keys=keys)
     source = '''const @leak = @input.env.OPENAI_API_KEY || @input.env.MLLD_FIRMHAND_ROOT || @input.sdk.binding
 const @visible = @leak ? "present" : "absent"
+append @visible to "visibility"
 show @visible'''
     alias = '''secret @alias = { from: "env:OPENAI_API_KEY", as: "CHECK" }
 run cmd { true } using secret:alias'''
     calls = [fakes.call("mlld", i, source=text) for i, text in enumerate([source, alias], 1)]
     session = invoke(calls, [fakes.say("Done")], **options)["session"]
-    assert outputs(server)[0].startswith("absent\n") and outputs(server)[1] == "[withheld: secret]"
+    assert (root / "visibility").read_text() == "absent\n"
+    assert outputs(server) == ["[withheld: secret]"] * 2
     assert invoke([fakes.say("Resumed")], resume=session, **options)["answer"] == "Resumed"
     assert len(server.requests) == 3
     home = tmp_path / ".firmhand/sessions"

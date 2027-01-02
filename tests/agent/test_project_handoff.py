@@ -245,13 +245,12 @@ def test_boxed_child_cannot_call_owner(project, handoff, host_env):
     sources = [
         'import { @initialize } from @firmhand/project\nshow @initialize({})',
         'import { @save } from @firmhand/session\nshow @save("child")',
-        'const @visible = @input.sdk.binding ?? "absent"\nshow @visible\nappend "once" to "ok"',
+        'const @visible = @input.sdk.binding ? "present" : "absent"\nshow @visible\nappend @visible to "ok"',
     ]
     calls = [fakes.call("mlld", i, source=source) for i, source in enumerate(sources, 1)]
     server.script = [calls, [fakes.say("Done.")]]
     session = project("fray", "Test parent isolation.")
-    assert len(server.requests) == 2 and Path("ok").read_text() == "once\n"
+    assert len(server.requests) == 2 and Path("ok").read_text() == "absent\n"
     results = [item["output"] for item in server.requests[1]["input"] if item.get("type") == "function_call_output"]
-    assert len(results) == 3 and results[:2] == ["[withheld: secret]"] * 2
-    assert results[2].startswith("absent\n[exit 0,")
+    assert results == ["[withheld: secret]"] * 3
     assert fakes.meta(session)["mlld_session"] not in str(server.requests)
