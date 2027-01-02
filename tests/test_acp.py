@@ -11,7 +11,8 @@ import time
 
 import pytest
 
-from fakes import FakeResponses, call, say, shell_script
+from fakes import FakeResponses, blocking_command, call, command_running, say, shell_script
+from repl_driver import wait_until
 from firmhand import session
 
 
@@ -157,7 +158,7 @@ def test_prompt_mlld_stream_and_reload(peers, tmp_path):
 
 
 def test_cancel_running_command_and_continue(peers, tmp_path):
-    source = shell_script("echo started", "echo $$ > command.pid; sleep 20; touch should-not-exist")
+    source = blocking_command()
     srv = FakeResponses([[call("mlld", 1, source=source)], [say("Again")]])
     configure(srv)
     try:
@@ -166,17 +167,12 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         sid = peer.new(tmp_path)
         rid = peer.prompt(sid, "wait")
         peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
-        deadline = time.monotonic() + 10
-        while not (tmp_path / "command.pid").exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        pid = int((tmp_path / "command.pid").read_text())
-        os.kill(pid, 0)
+        wait_until(lambda: command_running(tmp_path), timeout=10, what="the command")
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        wait_until(lambda: not command_running(tmp_path), timeout=3, what="the command group to exit")
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
     finally:
