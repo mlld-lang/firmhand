@@ -286,7 +286,7 @@ def test_interrupt_boundaries(commands, handoff, agent_mlld, gate, requests, sta
 def test_failure_stops_before_another_request(commands, handoff, monkeypatch):
     server, sessions = handoff
     config = sessions.parent / "config.json"
-    config.write_text(json.dumps(dict(json.loads(config.read_text()), stream_max_retries=2)))
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), rejection_max_retries=2)))
 
     def reject(handler, events):
         fakes.send_json(handler, 400, {"error": {"message": "invalid"}})

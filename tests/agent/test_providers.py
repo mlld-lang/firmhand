@@ -368,7 +368,7 @@ def test_message_rejection_merged_tool(launch, tmp_path, monkeypatch, claude):
     monkeypatch.setattr(run.Driver, "tool_mlld", Mock(return_value="ok"))
     with contextlib.closing(server) as api:
         # One rejection, one report. Retried rejections are covered in test_recovery.
-        configure_api(tmp_path, monkeypatch, provider, api.url, model="fixture", stream_max_retries=0)
+        configure_api(tmp_path, monkeypatch, provider, api.url, model="fixture", rejection_max_retries=0)
         assert run.main() == 1
         assert len(api.requests) == 2
     directory, = (tmp_path / ".firmhand/sessions").iterdir()
@@ -382,7 +382,7 @@ def test_chat_rejection_line_chat(launch, tmp_path, monkeypatch, capsys):
     error = {"message": "Invalid role.", "param": "messages[0].role", "request_id": "req_linechat"}
     with contextlib.closing(fake.FakeChat([("error", 400, {"error": error})])) as api:
         # One rejection, one report. Retried rejections are covered in test_recovery.
-        configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="fixture", stream_max_retries=0)
+        configure_api(tmp_path, monkeypatch, run.providers.CHAT, api.url, model="fixture", rejection_max_retries=0)
         chat(monkeypatch, "Hello.\n")
         assert len(api.requests) == 1
     directory, = (tmp_path / ".firmhand/sessions").iterdir()
@@ -573,7 +573,7 @@ def setup_sdk(tmp_path, monkeypatch, **options):
 @pytest.mark.parametrize("unsafe", [False, True])
 def test_copilot_private_rejection(launch, tmp_path, monkeypatch, capsys, unsafe):
     # One rejection, one report. Retried rejections are covered in test_recovery.
-    bridge = setup_sdk(tmp_path, monkeypatch, stream_max_retries=0)
+    bridge = setup_sdk(tmp_path, monkeypatch, rejection_max_retries=0)
     calls = []
     path = "events[2].data.arguments"
 
@@ -617,7 +617,7 @@ def test_copilot_host_protocol(launch, tmp_path, monkeypatch):
     from firmhand.runtime import copilot
 
     # A transient failure triggers the timer, but a bare SDK 400 must not request history rollback.
-    bridge = setup_sdk(tmp_path, monkeypatch, stream_max_retries=2)
+    bridge = setup_sdk(tmp_path, monkeypatch, rejection_max_retries=2)
     failures = iter([503, 400, 400, 400])
 
     def sdk(operation, body=None):

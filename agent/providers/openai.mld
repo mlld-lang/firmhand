@@ -282,10 +282,14 @@ exe @body(cfg, items) = [
 
 exe @complete(cfg, items) = [
   let @base = { "Content-Type": "application/json" }
+  >> One attempt can go out under a key of its own. Nothing stored changes: the next request uses the session's.
+  let @clock = @now.parseTime()
+  let @other = @hash.sha256(`${@cfg.session}:${@clock.seconds}:${@clock.nanos}`).slice(0, 32)
+  let @session = @cfg.freshKey && @cfg.prompt_cache_key ? @other : @cfg.session
   >> The header takes a UUID, while prompt_cache_key takes the same ID without separators.
-  let @id = @cfg.session.replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5")
+  let @id = @session.replace(/^(........)(....)(....)(....)(............)$/, "$1-$2-$3-$4-$5")
   let @headers = @cfg.prompt_cache_key ? { ...@base, session_id: @id } : @base
-  let @options = { method: "POST", headers: @headers, body: @body(@cfg, @items) }
+  let @options = { method: "POST", headers: @headers, body: @body({ ...@cfg, session: @session }, @items) }
   let @url = "https://api.openai.com/v1/responses"
   let @start = @now.parseTime()
   let @owner = @reporter({ ...@cfg, sentHeaders: @headers }, @items, @options.body)

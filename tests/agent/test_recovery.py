@@ -231,7 +231,7 @@ def test_rejection_does_not_copy_unquoted_input(launch, tmp_path, monkeypatch):
     server.script = [[]]
     reject_request(server, monkeypatch, 1, 400, {"message": "Problem with marigolds in submitted data"})
     # One rejection, one report. Retried rejections are covered by test_transient_provider_failure_*.
-    retry_config(tmp_path, stream_max_retries=0)
+    retry_config(tmp_path, rejection_max_retries=0)
     assert run.main(["-p", "Some marigolds."]) == 1
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     report, = run.diagnostics.read(directory)
@@ -542,7 +542,7 @@ def test_image_rejection_stops_without_images(launch, monkeypatch):
 
 
 EVENT_FIELDS = {"turn", "attempt", "stage", "http", "code", "next", "layer", "retry", "limit", "wait_s",
-                "attempts", "waited_s", "reason", "log"}
+                "attempts", "waited_s", "key", "recovered_with", "log"}
 LOG_FIELDS = (EVENT_FIELDS - {"log"}) | {"id", "timestamp", "outcome", "report", "request"}
 
 
@@ -601,7 +601,9 @@ def test_transient_provider_failure_recovers(launch, tmp_path, monkeypatch, caps
     assert all(row["turn"] == 2 and set(row) <= LOG_FIELDS for row in rows)
     assert all(row["stage"] == stage and row["layer"] == "stream" and row["wait_s"] > 0 for row in rows[:2])
     assert [row["retry"] for row in rows[:2]] == [1, 2]
-    assert [row["limit"] for row in rows[:2]] == [12, 12]
+    # A code-less 400 has its own, longer limit.
+    assert [row["limit"] for row in rows[:2]] == ([22, 22] if kind == "http400" else [12, 12])
+    assert rows[2]["recovered_with"] == "normal_key"
     assert rows[2]["outcome"] == "recovered" and rows[2]["attempts"] == 2
     assert rows[2]["waited_s"] == pytest.approx(rows[0]["wait_s"] + rows[1]["wait_s"], abs=0.01)
     # The provider's words stay in the private diagnostics store. The log only says where that report is.
@@ -636,9 +638,8 @@ def test_transient_provider_failure_recovers(launch, tmp_path, monkeypatch, caps
 ])
 def test_transient_provider_failure_exhausts(launch, tmp_path, monkeypatch, kind, message):
     server, _ = launch
-    retry_config(tmp_path, stream_max_retries=3)
-    # An identical 400 that comes straight back is given up after its third attempt, before the limit.
-    requests = 3 if kind == "http400" else 4
+    retry_config(tmp_path, stream_max_retries=3, rejection_max_retries=3)
+    requests = 4
     execute = Mock(side_effect=AssertionError("ran a tool from a failed response"))
     monkeypatch.setattr(run.Driver, "tool_mlld", execute)
     events = observed(monkeypatch)
@@ -646,7 +647,11 @@ def test_transient_provider_failure_exhausts(launch, tmp_path, monkeypatch, kind
     server.script = [[fakes.call("mlld", 1, source="show 1")]] * 6
     assert run.main() == 1
     execute.assert_not_called()
-    assert len(server.requests) == requests and all(r == server.requests[0] for r in server.requests)
+    # Every attempt is the same request. After three identical 400s, one goes out under another cache key.
+    sent = [{**request, "prompt_cache_key": None} for request in server.requests]
+    assert len(sent) == requests and all(request == sent[0] for request in sent)
+    keys = [request["prompt_cache_key"] for request in server.requests]
+    assert len(set(keys[:3])) == 1 and (keys[3] != keys[0]) == (kind == "http400")
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     summary = fakes.meta(directory)["finish_summary"]
     assert message in summary and f"Stopped after {requests} attempts over" in summary
@@ -656,8 +661,8 @@ def test_transient_provider_failure_exhausts(launch, tmp_path, monkeypatch, kind
     assert [row["attempt"] for row in rows] == list(range(1, requests + 1))
     assert [(row["layer"], row["retry"], row["limit"]) for row in rows[:-1]] == [
         ("stream", n, 3) for n in range(1, requests)]
-    assert rows[-1].get("reason") == ("identical_rejection" if kind == "http400" else None)
-    assert ("ended early" in summary) == (kind == "http400")
+    assert [row.get("key") for row in rows] == ([None, None, "fresh", None] if kind == "http400" else [None] * 4)
+    assert "ended early" not in summary
     # The waits back off: each is about twice the one before.
     assert all(1.5 < later["wait_s"] / earlier["wait_s"] < 2.5 for earlier, later in zip(rows, rows[1:-1]))
     last = rows[-1]
@@ -729,58 +734,136 @@ def bare_400(server, monkeypatch, numbers, bodies=("Bad Request",), delay=0):
     monkeypatch.setattr(fakes, "send_sse", send)
 
 
-def test_identical_immediate_400_stops_after_three_and_keeps_the_request(launch, tmp_path, monkeypatch, capsys):
+def session_header(server, number):
+    return server.headers[number]["session_id"].replace("-", "")
+
+
+def test_identical_immediate_400_gets_one_fresh_key_attempt_and_keeps_the_request(launch, tmp_path, monkeypatch,
+                                                                                  capsys):
     server, store = launch
+    retry_config(tmp_path, rejection_max_retries=5)
     events = observed(monkeypatch)
     bare_400(server, monkeypatch, range(1, 20))
     server.script = [[fakes.say("must not arrive")]] * 14
     monkeypatch.setattr(sys, "argv", ["firmhand", "-p", "Compute a number.", "--json"])
     assert run.main() == 1
-    # Three identical rejections that came straight back end the schedule of twelve retries.
-    assert len(server.requests) == 3 and all(request == server.requests[0] for request in server.requests)
+    # Identical rejections no longer end the episode: every retry of the limit is spent.
+    assert len(server.requests) == 6
+    keys = [request["prompt_cache_key"] for request in server.requests]
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    stored = fakes.meta(directory)["session_id"]
+    # The attempt after the third identical 400 goes out once under a fresh key; the rest use the session's.
+    assert keys == [stored, stored, stored, keys[3], stored, stored] and keys[3] != stored
+    assert re.fullmatch(r"[0-9a-f]{32}", keys[3])
+    assert [session_header(server, n) for n in range(6)] == keys
+    sent = [{**request, "prompt_cache_key": None} for request in server.requests]
+    assert all(request == sent[0] for request in sent)
     summary = fakes.meta(directory)["finish_summary"]
-    assert "Retrying ended early: the provider rejected the identical request three times." in summary
-    assert "Stopped after 3 attempts over" in summary and str(directory / "log" / "provider-failures.jsonl") in summary
+    assert "ended early" not in summary and "Stopped after 6 attempts over" in summary
+    assert str(directory / "log" / "provider-failures.jsonl") in summary
     folder, names = kept_requests(tmp_path, directory)
-    digest = hashlib.sha256((folder / names[0]).read_bytes()).hexdigest()
-    # Identical retries share one file, named by its content.
-    assert names == [f"{digest[:16]}.json", f"{digest[:16]}.meta.json"]
-    assert f"saved for inspection: {folder / names[0]}" in summary
+    bodies = [name for name in names if re.fullmatch(r"[0-9a-f]{16}\.json", name)]
+    # Identical retries share one file, named by its content. The fresh-key body differs, so it is a second file.
+    assert len(bodies) == 2 and len(names) == 4
+    digests = {hashlib.sha256((folder / name).read_bytes()).hexdigest(): name for name in bodies}
+    assert all(name == f"{digest[:16]}.json" for digest, name in digests.items())
     assert all((folder / name).stat().st_mode & 0o777 == 0o600 for name in names)
-    assert json.loads((folder / names[0]).read_text()) == server.requests[0]
-    note = json.loads((folder / names[1]).read_text())
-    assert note["sha256"] == digest and note["count"] == 3 and note["turn"] == 1
-    assert set(note["headers"]) <= {"Content-Type", "session_id"} and "session_id" in note["headers"]
+    kept = {name: json.loads((folder / name).read_text()) for name in bodies}
+    assert sorted(kept.values(), key=json.dumps) == sorted([server.requests[0], server.requests[3]], key=json.dumps)
+    normal = next(digest for digest, name in digests.items() if kept[name] == server.requests[0])
+    note = json.loads((folder / f"{normal[:16]}.meta.json").read_text())
+    assert note["sha256"] == normal and note["count"] == 5 and note["turn"] == 1
+    assert set(note["headers"]) == {"Content-Type", "session_id"}
+    assert f"saved for inspection: {folder / digests[normal]}" in summary
     token = store.load.return_value["accounts"]["original"]["access_token"]
-    kept = "".join((folder / name).read_text() for name in names)
-    assert token not in kept and "req_distinct" not in kept and "uthorization" not in kept
-    ref = {"sha256": digest, "store": f"trace/{directory.name}/rejected/{names[0]}"}
+    text = "".join((folder / name).read_text() for name in names)
+    assert token not in text and "req_distinct" not in text and "uthorization" not in text
     rows = failure_log(directory)
-    assert [row["next"] for row in rows] == ["retry", "retry", "stop"]
-    assert all(row["request"] == ref and set(row) <= LOG_FIELDS for row in rows)
-    assert rows[-1]["reason"] == "identical_rejection" and "reason" not in rows[0]
+    assert [row["next"] for row in rows] == ["retry"] * 5 + ["stop"]
+    assert [row.get("key") for row in rows] == [None, None, "fresh", None, None, None]
+    assert [row["limit"] for row in rows[:5]] == [5] * 5 and set(rows[-1]) <= LOG_FIELDS
+    refs = [row["request"] for row in rows]
+    assert all(ref == {"sha256": digest, "store": f"trace/{directory.name}/rejected/{digests[digest]}"}
+               for ref in refs for digest in [ref["sha256"]])
+    assert [ref["sha256"] == normal for ref in refs] == [True, True, True, False, True, True]
     reports = run.diagnostics.read(directory)
-    assert len(reports) == 3
-    assert all((row["request_sha256"], row["request_store"]) == (digest, ref["store"]) for row in reports)
-    # Only the hash and the store path leave the private store. The events carry neither.
-    assert events[-1]["reason"] == "identical_rejection" and events[-1]["next"] == "stop"
+    assert [row["request_sha256"] for row in reports] == [ref["sha256"] for ref in refs]
+    # Only the hash and the store path leave the private store. The events carry neither, nor any key.
+    assert [event.get("key") for event in events] == [None, None, "fresh", None, None, None]
     assert all(set(event) <= EVENT_FIELDS for event in events)
     out, err = capsys.readouterr()
-    assert digest not in out + json.dumps(events) and "req_distinct" not in out + err
+    assert not any(digest in out + json.dumps(events) for digest in digests) and "req_distinct" not in out + err
+    for name, text in (("out", out), ("err", err), ("events", json.dumps(events)), ("rows", json.dumps(rows))):
+        assert keys[3] not in text, name
+    assert "with a fresh cache key" in (directory / "log" / "harness.log").read_text()
     # The wire body names its fields; no session file, event or output line is a copy of it.
     wire = ('"parallel_tool_calls"', '"prompt_cache_key"', '"instructions"')
     assert not any(key in out + json.dumps(events) for key in wire)
     for path in directory.rglob("*"):
         if path.is_file():
             text = path.read_text(errors="replace")
-            assert "req_distinct" not in text and not any(key in text for key in wire), path
+            assert "req_distinct" not in text and keys[3] not in text and not any(key in text for key in wire), path
+
+
+def test_fresh_key_recovery_is_recorded_and_not_kept(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    events = observed(monkeypatch)
+    original = fakes.send_sse
+
+    def send(handler, events):
+        # The condition is tied to the session's key here: any other key is accepted.
+        first, last = server.requests[0], server.requests[-1]
+        if len(server.requests) <= 4 and last["prompt_cache_key"] == first["prompt_cache_key"]:
+            return fakes.send_json(handler, 400, "Bad Request")
+        return original(handler, events)
+
+    monkeypatch.setattr(fakes, "send_sse", send)
+    server.script = [[]] * 3 + [[fakes.say("Accepted.")], [fakes.say("Later.")]]
+    assert run.main() == 0
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    stored = fakes.meta(directory)["session_id"]
+    keys = [request["prompt_cache_key"] for request in server.requests]
+    assert keys[:3] == [stored] * 3 and keys[3] != stored and len(keys) == 4
+    rows = failure_log(directory)
+    assert [(row["next"], row.get("key")) for row in rows] == [
+        ("retry", None), ("retry", None), ("retry", "fresh"), ("recovered", None)]
+    assert rows[-1]["recovered_with"] == events[-1]["recovered_with"] == "fresh_key"
+    folder, names = kept_requests(tmp_path, directory)
+    accepted, = (name for name in names if name.startswith("accepted-after-"))
+    # The request that was actually accepted is the one kept for comparison.
+    assert json.loads((folder / accepted).read_text()) == server.requests[3]
+    # Nothing stored changed: the next turn is sent under the session's own key again.
+    assert run.main(["--resume", directory.name, "-p", "Carry on."]) == 0
+    assert fakes.meta(directory)["session_id"] == stored
+    assert server.requests[4]["prompt_cache_key"] == session_header(server, 4) == stored
+    assert keys[3] not in "".join(p.read_text(errors="replace") for p in directory.rglob("*") if p.is_file())
+
+
+def test_no_key_to_rotate_when_the_cache_key_is_disabled(launch, tmp_path, monkeypatch):
+    server, _ = launch
+    retry_config(tmp_path, rejection_max_retries=4)
+    inputs = run.Driver.settings_inputs
+
+    def without_key(self):
+        settings = inputs(self)
+        settings["options"]["prompt_cache_key"] = False
+        return settings
+
+    monkeypatch.setattr(run.Driver, "settings_inputs", without_key)
+    bare_400(server, monkeypatch, range(1, 20))
+    server.script = [[]] * 6
+    assert run.main() == 1
+    assert len(server.requests) == 5 and all(request == server.requests[0] for request in server.requests)
+    assert not any("prompt_cache_key" in request for request in server.requests)
+    assert not any("session_id" in headers for headers in server.headers)
+    directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
+    assert not any("key" in row for row in failure_log(directory))
 
 
 @pytest.mark.parametrize("case", ["changing", "recovers"])
-def test_400_that_is_not_an_identical_run_keeps_the_schedule(launch, tmp_path, monkeypatch, case):
+def test_400_that_is_not_an_identical_run_keeps_its_key(launch, tmp_path, monkeypatch, case):
     server, _ = launch
-    retry_config(tmp_path, stream_max_retries=4)
+    retry_config(tmp_path, rejection_max_retries=4)
     if case == "changing":
         bare_400(server, monkeypatch, range(1, 20), bodies=("Bad Request", "Bad Request", "Busy"))
     else:
@@ -790,13 +873,15 @@ def test_400_that_is_not_an_identical_run_keeps_the_schedule(launch, tmp_path, m
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     folder, names = kept_requests(tmp_path, directory)
     rows = failure_log(directory)
+    assert len({request["prompt_cache_key"] for request in server.requests}) == 1
+    assert not any("key" in row for row in rows)
     if case == "changing":
-        # The run of identical replies is broken before it reaches three, so every retry is spent.
-        assert len(server.requests) == 5 and "reason" not in rows[-1]
-        assert "ended early" not in fakes.meta(directory)["finish_summary"]
+        # The run of identical replies never reaches three, so no attempt is sent under another key.
+        assert len(server.requests) == 5 and [row["next"] for row in rows] == ["retry"] * 4 + ["stop"]
         assert len(names) == 2
     else:
         assert len(server.requests) == 2 and [row["next"] for row in rows] == ["retry", "recovered"]
+        assert rows[1]["recovered_with"] == "normal_key"
         rejected, = (name for name in names if re.fullmatch(r"[0-9a-f]{16}\.json", name))
         # The first accepted request after the rejection is kept once, for comparison.
         assert names == sorted([rejected, rejected.replace(".json", ".meta.json"), f"accepted-after-{rejected}"])
@@ -808,8 +893,9 @@ def test_400_that_is_not_an_identical_run_keeps_the_schedule(launch, tmp_path, m
 
 def test_accepted_request_is_kept_after_a_stopped_episode(launch, tmp_path, monkeypatch):
     server, _ = launch
-    bare_400(server, monkeypatch, (1, 2, 3))
-    server.script = [[]] * 3 + [[fakes.say("Accepted.")], [fakes.say("Again.")]]
+    retry_config(tmp_path, rejection_max_retries=1)
+    bare_400(server, monkeypatch, (1, 2))
+    server.script = [[]] * 2 + [[fakes.say("Accepted.")], [fakes.say("Again.")]]
     assert run.main() == 1
     directory, = (tmp_path / ".firmhand" / "sessions").iterdir()
     assert run.main(["--resume", directory.name, "-p", "Carry on."]) == 0
@@ -817,7 +903,7 @@ def test_accepted_request_is_kept_after_a_stopped_episode(launch, tmp_path, monk
     folder, names = kept_requests(tmp_path, directory)
     accepted, = (name for name in names if name.startswith("accepted-after-"))
     # Only the first accepted request is kept, not the ones after it.
-    assert len(names) == 3 and json.loads((folder / accepted).read_text()) == server.requests[3]
+    assert len(names) == 3 and json.loads((folder / accepted).read_text()) == server.requests[2]
 
 
 def test_slow_or_coded_rejection_is_not_an_identical_run(provider_call):
@@ -887,6 +973,20 @@ def test_failure_log_refuses_a_shared_file(tmp_path):
     path.unlink()
     path.symlink_to(tmp_path / "elsewhere")
     assert failurelog.append(tmp_path, record) is None and not (tmp_path / "elsewhere").exists()
+
+
+def test_failure_event_keys_are_a_fixed_vocabulary():
+    retry = {"turn": 1, "attempt": 3, "stage": "http", "http": 400, "next": "retry", "layer": "stream", "retry": 3,
+             "limit": 22, "wait_s": 0.8, "key": "fresh"}
+    recovered = {"turn": 1, "next": "recovered", "attempts": 3, "waited_s": 1.4, "recovered_with": "fresh_key"}
+    assert failurelog.event(retry, 1, set(), run.Stop) == retry
+    assert failurelog.event(recovered, 1, set(), run.Stop) == recovered
+    for bad in ({**retry, "key": "0123456789abcdef0123456789abcdef"}, {**recovered, "recovered_with": "other"},
+                {key: value for key, value in recovered.items() if key != "recovered_with"}):
+        with pytest.raises(run.Stop):
+            failurelog.event(bad, 1, set(), run.Stop)
+    stop = {"turn": 1, "attempt": 1, "stage": "http", "next": "stop", "attempts": 1, "waited_s": 0}
+    assert failurelog.event({**stop, "reason": "identical_rejection"}, 1, set(), run.Stop) == stop
 
 
 @pytest.mark.parametrize("change", [
@@ -960,17 +1060,25 @@ def test_native_retry_policy(provider_call):
              {"kind": "http", "http": 400}, {"kind": "http", "http": 422}]
     for stop in stops:
         assert retry("retryPlan", cfg=cfg, failure=stop, previous={}, clock=clock) is None, stop
-    # A bare 400 and an uncoded stream failure follow the same schedule as a cut stream.
-    for bare in [{"status": "failed", "category": "http", "http": 400}, {"status": "failed", "category": "provider"}]:
+    # An uncoded stream failure follows the schedule of a cut stream. A bare 400 has cleared only after several
+    # minutes, so it backs off the same way for longer: 22 retries, about fifteen minutes.
+    assert cfg["rejection_max_retries"] == 22
+    for bare, limit in [({"status": "failed", "category": "provider"}, 12),
+                        ({"status": "failed", "category": "http", "http": 400}, 22)]:
         state, again = {}, []
-        for n in range(12):
+        for n in range(limit):
             plan = retry("retryPlan", cfg=cfg, failure=bare, previous=state, clock=clock)
             assert (plan["action"]["layer"], plan["action"]["attempt"], plan["action"]["max_retries"]) == (
-                "stream", n + 1, 12)
+                "stream", n + 1, limit)
             again.append(plan["event"]["wait_s"])
             state = plan["state"]
-        assert again == pytest.approx(waits)
+        assert again == pytest.approx([min(60, 0.2 * 2 ** n) for n in range(limit)]) and max(again) == 60
+        assert limit == 12 or 14 * 60 < sum(again) < 16 * 60
         assert retry("retryPlan", cfg=cfg, failure=bare, previous=state, clock=clock) is None
+    assert retry("retryPlan", cfg={**cfg, "rejection_max_retries": 0},
+                 failure={"status": "failed", "category": "http", "http": 400}, previous={}, clock=clock) is None
+    assert retry("retryPlan", cfg={**cfg, "retry_budget_s": 1}, failure={"status": "failed", "http": 400},
+                 previous={"waited": 0.9}, clock=clock) is None
     for message, category in [("invalid certificate", "certificate"), ("policy denied", "policy"),
                               ("other private text", "transport")]:
         error = retry("transportFailure", error={"message": message})
@@ -1200,7 +1308,7 @@ def test_refresh_reuses_concurrent_login_rotation(launch, monkeypatch):
 ])
 def test_explicit_reasoning_rejection_only(launch, tmp_path, monkeypatch, diagnostic, repair):
     server, _ = launch
-    retry_config(tmp_path, stream_max_retries=2)
+    retry_config(tmp_path, rejection_max_retries=2)
     server.script = [[fakes.say("First answer.")], [], [fakes.say("Recovered.")], [fakes.say("Later.")]]
     original = fakes.send_sse
 

@@ -488,7 +488,8 @@ class Driver(WorkspaceTools):
                   "parallel_tool_calls", "prompt_cache_key", "reasoning_effort",
                   "reasoning_summary", "keep_reasoning_items", "service_tier",
                   "pricing_per_token", "request_max_retries",
-                  "stream_max_retries", "retry_budget_s", "stream_idle_timeout_ms", "max_turns", "max_cost_usd")
+                  "stream_max_retries", "rejection_max_retries", "retry_budget_s", "stream_idle_timeout_ms",
+                  "max_turns", "max_cost_usd")
         model = str(self.host.cfg["model"])
         catalog = session.models_cache().get("models")
         cached = {}
@@ -922,9 +923,7 @@ class Driver(WorkspaceTools):
         if status == "error" and self.failure_stop:
             stopped = failurelog.stopped(self.failure_stop)
             where = self.host.h / failurelog.NAME if self.failure_stop["log"] else "could not be written"
-            early = ("Retrying ended early: the provider rejected the identical request three times. "
-                     if self.failure_stop.get("reason") else "")
-            summary = f"{summary} {early}Stopped after {stopped}. Failure log: {where}"
+            summary = f"{summary} Stopped after {stopped}. Failure log: {where}"
             kept = self.failure_stop["request"]
             if kept:
                 saved = self.host.h.parent.parent / kept["store"]

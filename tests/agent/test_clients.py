@@ -173,7 +173,7 @@ def test_interrupted_stream(commands, handoff):
 
 def test_failed_stream(commands, handoff, monkeypatch):
     config = handoff[1].parent / "config.json"
-    config.write_text(json.dumps(dict(json.loads(config.read_text()), stream_max_retries=2)))
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), rejection_max_retries=2)))
 
     def reject(handler, events):
         fakes.send_json(handler, 400, {"error": {"message": "private diagnostic"}})

@@ -45,7 +45,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
                     "shown to them; their next message continues the session.\n")
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "mlld_bin", "mlld_host_session", "shell_environment_policy", "retry_budget_s",
-                 "request_max_retries", "stream_max_retries",
+                 "request_max_retries", "stream_max_retries", "rejection_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "progress_updates",
                  "next_question", "send_reasoning", "keep_reasoning_items", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier",

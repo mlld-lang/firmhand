@@ -1077,10 +1077,10 @@ function failureText(ev) {
   const where = ev.log ? ` · ${ev.log.path} (${ev.log.id})` : "";
   if (ev.next === "stop") {
     const tries = ev.attempts > 1 ? `${ev.attempts} attempts over ${Math.round(ev.waited_s)}s of waiting` : "1 attempt";
-    const why = ev.reason === "identical_rejection" ? ", the identical request rejected three times" : "";
-    return `Provider ${what}${status}: stopped after ${tries}${why}${where}`;
+    return `Provider ${what}${status}: stopped after ${tries}${where}`;
   }
-  return `Provider ${what}${status}: attempt ${ev.attempt}${where}`;
+  const fresh = ev.key === "fresh" ? ", retrying with a fresh cache key" : "";
+  return `Provider ${what}${status}: attempt ${ev.attempt}${fresh}${where}`;
 }
 
 function providerFailure(ev) {

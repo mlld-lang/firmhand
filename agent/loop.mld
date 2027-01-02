@@ -168,7 +168,8 @@ exe @attempt(start, cfg, harness, services, prior, balance, turn, items) = [
   let @owed = @start.host.keep_accepted == true && !@prior.settled
   let @options = {
     ...@cfg, no_options: @prior.no_options, display: @display, report: @report, reportTurn: @turn,
-    "saveRequest"?: @keep, "keepAccepted"?: @keep && (@prior.retries.kept || @owed) ? true : null
+    "saveRequest"?: @keep, "keepAccepted"?: @keep && (@prior.retries.kept || @owed) ? true : null,
+    "freshKey"?: @prior.retries.fresh == true ? true : null
   }
   let @reply = match [
     @cfg.provider == "copilot" => @copilot(@options, @items, @services)
@@ -224,31 +225,35 @@ exe @request(start, cfg, harness, services, prior, balance) = [
   let @before = @prior.retries.failures ?? 0
   if !@problem [
     if @tell && @before > 0 && @attempted.batch [
-      @tell({ turn: @turn, next: "recovered", attempts: @before, waited_s: @prior.retries.waited ?? 0 })
+      let @with = @prior.retries.fresh == true ? "fresh_key" : "normal_key"
+      @tell({ turn: @turn, next: "recovered", attempts: @before, waited_s: @prior.retries.waited ?? 0,
+              recovered_with: @with })
     ]
     => @attempted
   ]
   let @expired = @problem.http == 401 || @problem.status == "login_rejected"
   if @expired && @canRenew [ => { stop: @renew(@prior) } ]
   let @rotate = @expired && @problem.refreshable && !@prior.refreshed && !@prior.retries.refreshed
-  >> Three identical, immediate rejections end the schedule: the rest of it would only repeat them.
+  >> The same request has been accepted later unchanged, so three identical, immediate rejections say nothing
+  >> about its content. Send the next attempt once under a fresh cache key, to learn whether the key matters.
   let @same = @repeated(@problem, @prior.retries)
-  let @ended = @same.count >= 3
+  let @keyed = @cfg.prompt_cache_key && !@cfg.provider && @start.connection == null
+  let @swap = @same.count == 3 && !@prior.retries.rotated && @keyed ? true : false
   let @plan = match [
     @rotate => { state: { ...@prior.retries, request: null, refreshed: true }, action: { layer: "refresh" } }
-    @ended => null
     * => @retryPlan(@cfg, @problem, @prior.retries ?? {}, @now.parseTime())
   ]
   if @plan [
-    if @tell [ @tell(@failureEvent(@turn, @problem, @plan, false, @prior.retries)) ]
+    if @tell [ @tell(@failureEvent(@turn, @problem, @plan, false, @prior.retries, @swap ? "fresh" : null)) ]
     let @kept = @prior.retries.kept || @problem.print != null
-    let @counted = { ...@plan, state: { ...@plan.state, failures: @before + 1, same: @same, kept: @kept } }
+    let @marks = { failures: @before + 1, same: @same, kept: @kept, fresh: @swap,
+                   rotated: @prior.retries.rotated || @swap }
+    let @counted = { ...@plan, state: { ...@plan.state, ...@marks } }
     => @schedule(@start, @prior, @turn, @attempted, @counted, @services)
   ]
   let @fix = @recoverRequest(@start, @prior, @items, @turn, @attempted, @problem, @services, @harness)
-  let @why = @ended && !@fix ? "identical_rejection" : null
-  if @tell [ @tell(@failureEvent(@turn, @problem, null, @fix ? true : false, @prior.retries, @why)) ]
-  if @fix [ => { retry: { ...@fix, retries: { ...@prior.retries, failures: @before + 1 } } } ]
+  if @tell [ @tell(@failureEvent(@turn, @problem, null, @fix ? true : false, @prior.retries)) ]
+  if @fix [ => { retry: { ...@fix, retries: { ...@prior.retries, failures: @before + 1, fresh: false } } } ]
   => { stop: @attempted.rejected }
 ]
 

@@ -572,7 +572,8 @@ sessions the owner also keeps the rejected request itself, in `$FIRMHAND_HOME/tr
 
 - `<first 16 hex of sha256>.json` is the JSON request body the adapter sent, as serialized by the adapter. Its
   report entry (`request_sha256`, `request_store`) and its `log/provider-failures.jsonl` lines (`request`)
-  carry only the hash and this path. Identical retries share one file.
+  carry only the hash and this path. Identical retries share one file; the one attempt sent under a fresh
+  cache key differs by that key and is a second file.
 - `<same prefix>.meta.json` has the hash, the turn, the first and last time, how many times that body was
   rejected and the `Content-Type` and `session_id` request headers. No other header is kept: credentials are
   added outside the adapter and never reach the store, and a body that contains the credential is not kept.
@@ -619,10 +620,13 @@ code, are also stream retries: nothing from such a response is dispatched, so th
 A finished response with an unusable tool call is not retried. In the terminal, line chat, headless and
 standalone runs, an HTTP 400 with no recognized code and no applicable repair is a stream retry too: identical
 requests have succeeded moments later. A 400 or stream error with a recognized code, such as `invalid_prompt`,
-still stops at once. Web and ACP keep their own handling of HTTP 400. When three attempts in a row get the
-same code-less 400 reply, each within two seconds of sending, retrying ends there: the provider is refusing
-that request, and the stop message says so and where the rejected request was saved. A 400 whose reply
-changes, or that takes longer to arrive, keeps the full schedule.
+still stops at once. Web and ACP keep their own handling of HTTP 400. A code-less 400 has lasted several
+minutes on one session and then cleared, with the same request accepted unchanged, so it has its own limit,
+`rejection_max_retries` (default 22, about fifteen minutes of waiting on the same backoff). When three attempts
+in a row get the same code-less 400 reply, each within two seconds of sending, the next ChatGPT attempt goes
+out once under a fresh `prompt_cache_key` and `session_id` header, to learn whether the condition is tied to
+the session's key. Nothing stored changes, later attempts and turns use the session's own key again, and the
+step is skipped when `prompt_cache_key` is off. The stop message says where the rejected request was saved.
 Subscription exhaustion, quota and context errors are terminal even with retry advice. Without server advice,
 waits start at 0.2 seconds and double with ±10% jitter up to 60 seconds, about five minutes for the default 12
 stream retries. Server advice is honored even above that cap. `retry_budget_s` optionally caps cumulative waits
@@ -635,12 +639,14 @@ Every failed provider attempt in a terminal, line chat, headless, web or ACP ses
 `log/provider-failures.jsonl` in the session directory, created for the owner only (mode 0600). A line has an
 `id`, a `timestamp`, the `turn`, the `attempt` within this request, the `stage` (`http`, `stream` or
 `transport`), the `http` status and allowlisted `code` if any, and `next`: `retry` (with `layer`, `retry`,
-`limit` and `wait_s`), `repair`, or `stop` (with `attempts`, `waited_s` and `outcome: "stopped"`). A stop
-after three identical rejections also has `reason: "identical_rejection"`. A request that succeeds after
-failures adds a closing line with `next: "recovered"`, `outcome: "recovered"`, `attempts`
-and `waited_s`. The log never holds credentials, request bodies, prompt text, provider messages or request
-IDs. When the private diagnostics store above saved a report for the attempt, the line's `report` names that
-store and turn instead, and when a rejected request was kept, `request` gives its hash and place there.
+`limit` and `wait_s`), `repair`, or `stop` (with `attempts`, `waited_s` and `outcome: "stopped"`). A retry
+line with `key: "fresh"` means the next attempt is the one sent under a fresh cache key. A request that
+succeeds after failures adds a closing line with `next: "recovered"`, `outcome: "recovered"`, `attempts`,
+`waited_s` and `recovered_with`: `fresh_key` when the accepted attempt was that one, otherwise `normal_key`.
+The key itself is never logged. The log never holds credentials, request bodies, prompt text, provider
+messages or request IDs. When the private diagnostics store above saved a report for the attempt, the line's
+`report` names that store and turn instead, and when a rejected request was kept, `request` gives its hash and
+place there.
 
 The same fields, without `report` and `request`, go to the interfaces as one `provider_failure` event per
 line, with a `log` reference (`path` within the session and the line's `id`). The terminal prints a notice,

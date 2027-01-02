@@ -293,7 +293,7 @@ def save_scripts(project: str, items: Any) -> list[dict]:
 
 ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort", "gateway",
             "request_extra", "bash_timeout_s", "retry_budget_s", "shell_environment_policy", "request_max_retries",
-            "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms",
+            "stream_max_retries", "rejection_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms",
             "context_window", "max_output_tokens", "image_max_bytes", "model_options", "service_tier"}
 
 
@@ -349,7 +349,7 @@ def validate_advanced(values: dict) -> None:
             require(isinstance(value, dict), f"{key} must be a JSON object.")
         elif key in ("bash_timeout_s", "retry_budget_s"):
             require(type(value) in (int, float) and 1 <= value <= 86400, f"{key} must be 1–86400 seconds.")
-        elif key in ("request_max_retries", "stream_max_retries"):
+        elif key in ("request_max_retries", "stream_max_retries", "rejection_max_retries"):
             require(type(value) is int and 0 <= value <= 100, f"{key} must be 0–100 retries.")
         elif key == "stream_idle_timeout_ms":
             require(type(value) is int and 1 <= value <= 86400000, f"{key} must be 1–86400000 milliseconds.")

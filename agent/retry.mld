@@ -86,6 +86,13 @@ exe @transportFailure(error) = [
 >> and identical requests have succeeded moments later, so the same request is sent again on the stream
 >> schedule. A recognized code, a repairable rejection or a finished response with an unusable call is not
 >> retried here, and capacity without advice still stops: the provider asked for no more traffic.
+>> A bare 400 has cleared by itself after several minutes, on a request the provider accepted unchanged later.
+>> It gets its own, longer limit so that one session's condition does not set the patience for every stream.
+exe @codeless(failure) = [
+  if @failure.kind || @failure.layer || @failure.status != "failed" || @failure.http != 400 [ => false ]
+  => @failure.code == null && !@failure.permanent && !@failure.repair
+]
+
 exe @nativeLayer(failure) = [
   if @failure.status == "interrupted" && @failure.cut == true [ => "stream" ]
   if @failure.status != "failed" || @failure.code != null || @failure.permanent || @failure.repair [ => null ]
@@ -93,8 +100,8 @@ exe @nativeLayer(failure) = [
   => @stream || @failure.http == 400 ? "stream" : null
 ]
 
->> A bare 400 that comes straight back with the same reply, attempt after attempt, is the provider refusing
->> this request, not a passing fault. Count only an unbroken run: any other failure starts it again.
+>> A bare 400 that comes straight back with the same reply, attempt after attempt, has been a condition on the
+>> session rather than a verdict on the request. Count only an unbroken run: any other failure starts it again.
 exe @repeated(failure, previous) = [
   if !@failure.print || @failure.quick != true [ => null ]
   let @run = @previous.same
@@ -138,7 +145,7 @@ exe @retryPlan(cfg, failure, previous, clock) = [
   let @limit = match @layer [
     "connection" => null
     "request" => @requestLimit
-    * => @cfg.stream_max_retries
+    * => @codeless(@failure) ? (@cfg.rejection_max_retries ?? @cfg.stream_max_retries) : @cfg.stream_max_retries
   ]
   let @exhausted = @layer == "stream" && (@prior.stream.count ?? 0) >= @limit
   let @fallback = @exhausted && @failure.websocket && @failure.kind != "auth"
@@ -196,7 +203,7 @@ exe @delayPlan(failure, previous, clock, limit, budget, deadline) = [
 ]
 
 >> What a person or a UI may learn about one failed attempt: fixed names and numbers, never provider text.
-exe @failureEvent(turn, failure, plan, repaired, previous, reason = null) = [
+exe @failureEvent(turn, failure, plan, repaired, previous, key = null) = [
   let @status = @failure.http
   let @http = @status.isNumber() && @status >= 400 && @status <= 599 && @status % 1 == 0 ? @status : null
   let @offline = @failure.status == "network" || ["network", "auth"].includes(@failure.kind)
@@ -213,10 +220,10 @@ exe @failureEvent(turn, failure, plan, repaired, previous, reason = null) = [
   if @plan [
     let @act = @plan.action
     let @counts = { "retry"?: @act.attempt, "limit"?: @act.max_retries }
-    => { ...@base, ...@counts, next: "retry", layer: @act.layer, wait_s: @act.wait_s ?? 0 }
+    => { ...@base, ...@counts, next: "retry", layer: @act.layer, wait_s: @act.wait_s ?? 0, "key"?: @key }
   ]
   if @repaired [ => { ...@base, next: "repair" } ]
-  => { ...@base, next: "stop", attempts: @attempt, waited_s: @previous.waited ?? 0, "reason"?: @reason }
+  => { ...@base, next: "stop", attempts: @attempt, waited_s: @previous.waited ?? 0 }
 ]
 
 export { @diagnostics, @diagnose, @providerCode, @retryAfter, @transportFailure, @retryPlan, @delayPlan,

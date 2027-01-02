@@ -145,6 +145,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                           "null = use retry counts and keep waiting for a lost network",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 12)",
+        "rejection_max_retries": "retries of an HTTP 400 that names no error code (0-100, default 22)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "

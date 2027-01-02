@@ -610,6 +610,7 @@
     "retry_budget_s": null,
     "request_max_retries": 4,
     "stream_max_retries": 12,
+    "rejection_max_retries": 22,
     "unbounded_connection_retries": true,
     "stream_idle_timeout_ms": 300000
   }
