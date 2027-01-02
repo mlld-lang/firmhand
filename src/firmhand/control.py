@@ -954,12 +954,12 @@ class Controller:
             if "interrupt" not in self.phase["on"]:
                 return
             self._advance("interrupt")
+            # Signal the worker before a slow listener or history write can let a pending tool start.
+            # The controller lock still keeps settlement behind the interrupt receipt.
+            self.agent.cancel()
             self.emit({"type": "stopping"})
-            try:
-                if self.agent.inputs:
-                    self.agent.inputs.command("interrupt")
-            finally:
-                self.agent.cancel()
+            if self.agent.inputs:
+                self.agent.inputs.command("interrupt")
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap

@@ -96,8 +96,18 @@ def test_a_turn_stopped_in_the_browser_cannot_replace_one_started_in_another_win
         c.agent.interrupted = another_window_sends_as_the_turn_stops
         c.send("wait a while")
         wait_until(lambda: any(e["type"] == "tool_output" for e in seen), what="the command to start")
+        record = c.agent.inputs.command
+        cancellation = []
+
+        def check_interrupt(op, **kwargs):
+            if op == "interrupt":
+                cancellation.append(c.agent._cancel.is_set())
+            return record(op, **kwargs)
+
+        c.agent.inputs.command = check_interrupt
         c.interrupt()
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn to stop")
+        assert cancellation == [True]
         assert taken == [None]                     # the stopped turn was still this window's to tidy
         assert other.submit("from the other window") == ("replied", "the other window's answer")
     finally:
