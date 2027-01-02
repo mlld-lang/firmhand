@@ -35,29 +35,44 @@ exe @lifecycle(ref, data) = [
 ]
 
 >> Join notifications to the tape in writer order, not by call ID, event timestamp or observer completion.
+exe @inherit(row, active) = [
+  => @active && !@row.instance ? { ...@row, ...@active } : @row
+]
+
+>> A long session has thousands of rows. Growing a list or an index one row at a time copies it each time,
+>> so build both in one pass: a list of single-key objects spreads into the index, later rows winning.
 exe @ordered(session, events, rows) = [
-  let @index = @rows.reduce({ ...@acc, [@item.ref.event]: @item }, {})
+  let @pairs = for @row in @rows => { [@row.ref.event]: @row }
+  let @index = @rows.length ? { ...@pairs } : {}
   let @candidates = for @event in @events [
     let @ref = @eventRef(@session, @event)
     => @event.type == "firmhand.lifecycle" ? @lifecycle(@ref, @event.payload.data) : @index[@ref.event]
   ]
   >> Legacy and recovered turns without a matching owner run must not inherit a previous interaction.
   let @selected = @candidates.filter(@item != null)
-  let @result = loop(endless) [
-    let @prior = @input ?? { rows: [] }
-    let @at = @prior.rows.length
-    if @at == @selected.length => done @prior.rows
-    let @row = @selected[@at]
-    let @run = @row.ref.event.split("/")[0]
+  let @runs = @selected.map(@item.ref.event.split("/")[0])
+  >> The interaction a row inherits changes only at a submission, an ending or a new run. Cut there, and
+  >> every row up to the next cut shares what that row left behind.
+  let @cuts = for @row in @selected [
+    let @at = @mx.for.index
+    let @before = @at - 1
     let @start = @row.kind == "input_accepted" && @row.op == "submit"
     let @end = @row.kind == "final" || @row.kind.startsWith("session_")
-    let @active = @run == @prior.run ? @prior.active : null
-    let @ids = { instance: @row.instance, interaction: @row.interaction }
-    let @next = @start ? @ids : (@end ? null : @active)
-    let @entry = @active && !@row.instance ? { ...@row, ...@active } : @row
-    continue { rows: [...@prior.rows, @entry], run: @run, active: @next }
+    if !@start && !@end && @at > 0 && @runs[@at] == @runs[@before] [ => null ]
+    => { at: @at, active: @start ? { instance: @row.instance, interaction: @row.interaction } : null }
   ]
-  => @result
+  let @edges = @cuts.filter(@item != null)
+  let @spans = for @cut in @edges [
+    let @next = @mx.for.index + 1
+    let @until = @edges[@next].at ?? @selected.length
+    let @before = @cut.at - 1
+    let @last = @mx.for.index - 1
+    let @same = @cut.at > 0 && @runs[@cut.at] == @runs[@before]
+    let @rest = @selected.slice(@cut.at + 1, @until)
+    let @tail = @cut.active ? @rest.map(@inherit(@item, @cut.active)) : @rest
+    => [@inherit(@selected[@cut.at], @same ? @edges[@last].active : null), ...@tail]
+  ]
+  => @spans.flat()
 ]
 
 exe @projection(grant, events, turns, slots) = [

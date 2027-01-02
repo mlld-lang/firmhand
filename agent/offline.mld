@@ -4,23 +4,32 @@ import { @paired, @slot, @toolItem } from "./batch-evidence.mld"
 
 tape @history = { name: "history" }
 
->> Only assistant openings count. A closing context, repair or later edit cannot charge the turn again.
-exe @findTurns(events) = [
-  let @openings = for @event in @events if @event.type == "assistant_turn" [
-    let @at = @mx.for.index + 1
-    let @mark = @events[@at]
-    if !@paired(@event, @mark) || !["firmhand.batch", "firmhand.context"].includes(@mark.type) [
-      bail "Unpaired assistant"
-    ]
-    let @data = @mark.payload.data
-    let @ids = @data.ids ?? []
-    if !@data.turn.isNumber() || @ids != (@event.payload.tool_use_ids ?? []) || @ids.unique() != @ids ||
-       @ids.some(!@item.isString() || !@item) || (@mark.type == "firmhand.batch") != (@ids.length > 0) [
-      bail "Invalid opening"
-    ]
-    => { at: @at, turn: @data.turn, ids: @ids }
+exe @openingAt(events, event, at) = [
+  let @mark = @events[@at]
+  let @marks = ["firmhand.batch", "firmhand.context"]
+  if !@paired(@event, @mark) || !@marks.includes(@mark.type) [
+    bail "Unpaired assistant"
   ]
-  let @batches = @events.filter(@item.type == "firmhand.batch")
+  let @data = @mark.payload.data
+  let @ids = @data.ids ?? []
+  if !@data.turn.isNumber() || @ids != (@event.payload.tool_use_ids ?? []) || @ids.unique() != @ids ||
+     @ids.some(!@item.isString() || !@item) || (@mark.type == "firmhand.batch") != (@ids.length > 0) [
+    bail "Invalid opening"
+  ]
+  => { at: @at, turn: @data.turn, ids: @ids }
+]
+
+>> Only assistant openings count. A closing context, repair or later edit cannot charge the turn again.
+>> A filtered `for` over a long tape costs more with every row it keeps, so each pass here visits every
+>> event once and drops the empty answers afterwards.
+>> A bounded read starts at a boundary record, never between an opening and its mark.
+exe @findTurns(events, from = 0) = [
+  let @part = @from > 0 ? @events.slice(@from) : @events
+  let @found = for @event in @part [
+    => @event.type == "assistant_turn" ? @openingAt(@events, @event, @mx.for.index + 1 + @from) : null
+  ]
+  let @openings = @found.filter(@item != null)
+  let @batches = @part.filter(@item.type == "firmhand.batch")
   if @batches.length != @openings.filter(@item.ids.length).length [ bail "Unpaired batch" ]
   let @numbers = @openings.map(@item.turn)
   if @numbers.unique() != @numbers [ bail "Duplicate turn" ]
@@ -40,7 +49,7 @@ exe @usageView(session, mark) = [
 exe @decode(text) = [ => @text | @parse.strict ]
 
 >> A prepared result is not a delivery receipt. Only an explicit shown record can attest to delivery.
-exe @exchange(events, call, step, hidden) = [
+exe @exchange(shows, call, step, hidden) = [
   if @hidden [ => { source: null, result: null, delivery: null } ]
   let @intent = @step.intent.payload
   let @result = @step.result.payload
@@ -48,13 +57,18 @@ exe @exchange(events, call, step, hidden) = [
   >> A pruned call body is not a spill: never fall back to a request or an editable copy for it.
   let @requested = !@step.intent || (@intent.args_spilled ?? []).includes("source")
   let @args = @requested && @call.name == "mlld" ? @decode(@call.arguments) : @intent.args
-  let @shown = for @event in @events if @event.type == "tool_result_shown" &&
-      @event.session_id == @step.intent.session_id && @event.payload.tool_call_id == @step.intent.id [
-    => @event.payload.shown
-  ]
+  let @matching = @shows.filter(@item.session_id == @step.intent.session_id &&
+                                @item.payload.tool_call_id == @step.intent.id)
+  let @shown = @matching.map(@item.payload.shown)
   let @source = @args.source.isString() && !@intent.args_withheld ? @args.source : null
   let @text = @step.result && !@result.summary_of && @step.item.output.isString() ? @step.item.output : null
   => { source: @source, result: @text, delivery: @shown.length ? @shown : null }
+]
+
+>> One pass names every conversation record. Looking a reply up per turn must not read the whole log again.
+exe @replies(log) = [
+  let @keys = @log.map(`${@item.session_id}/${@item.id}`)
+  => { rows: @log, keys: @keys, shows: @log.filter(@item.type == "tool_result_shown") }
 ]
 
 exe @batch(grant, log, query, events, turn, end, hidden) = [
@@ -62,7 +76,8 @@ exe @batch(grant, log, query, events, turn, end, hidden) = [
   let @mark = @events[@turn.at]
   let @ref = @eventRef(@session, @mark)
   let @opening = @events.at(@turn.at - 1)
-  let @reply = @log.find(@item.session_id == @opening.session_id && @item.id == @opening.id)
+  let @found = @log.keys.indexOf(`${@opening.session_id}/${@opening.id}`)
+  let @reply = @found < 0 ? null : @log.rows[@found]
   let @output = @reply ? @decode(@reply.payload.message) : []
   let @calls = @output.filter(@item.type == "function_call")
   if @reply && (@calls.map(@item.call_id) != @turn.ids || @output.length != @mark.payload.data.output_count) [
@@ -84,9 +99,9 @@ exe @batch(grant, log, query, events, turn, end, hidden) = [
     let @next = { ...@prior, next: @step.next, index: @index + 1 }
     if !@selected => continue @next
     let @bodies = @query.op == "exchange" || @query.op == "exchanges"
-    let @detail = @bodies ? @exchange(@log, @call, @step, @view.withheld) : {}
+    let @detail = @bodies ? @exchange(@log.shows, @call, @step, @view.withheld) : {}
     let @row = match [
-      @query.op == "events" => @projectSlot(@grant, @view, @step, @key.number)
+      @query.op == "events" || @query.op == "interaction" => @projectSlot(@grant, @view, @step, @key.number)
       * => { ...@view, ...@detail }
     ]
     continue { ...@next, calls: [...@prior.calls, @row] }
@@ -98,7 +113,8 @@ exe @batch(grant, log, query, events, turn, end, hidden) = [
 >> Current tool outputs belong to a checkpoint, not to historical attempts. An edit may remove, duplicate or
 >> replace any of them. Never join these rows back onto an exchange by provider ID.
 exe @working(session, events, hidden) = [
-  let @marks = for @event in @events if @event.type == "firmhand.context" => @mx.for.index
+  let @places = for @event in @events => @event.type == "firmhand.context" ? @mx.for.index : null
+  let @marks = @places.filter(@item != null)
   if !@marks.length [ => { status: "unavailable" } ]
   if @marks.some(!@events[@item].payload.data) [ => { status: "unavailable" } ]
   let @end = @marks.at(-1)
@@ -109,7 +125,8 @@ exe @working(session, events, hidden) = [
     @event.type == "tool_result" || @event.type == "tool_failed" => ([@toolItem(@event)])
     * => ([])
   ]
-  let @outputs = for @row in @parts.flat() if @row.type == "function_call_output" [
+  let @results = @parts.flat().filter(@item.type == "function_call_output")
+  let @outputs = for @row in @results [
     let @visible = @row.call_id.isString() && !@hidden.includes(@row.call_id) && @row.output.isString()
     => { call_id: @row.call_id.isString() ? @row.call_id : null, output: @visible ? @row.output : null }
   ]
@@ -126,44 +143,59 @@ exe @read(grant, query) = [
   let @scope = { host: "firmhand", session: @grant.history ?? @session }
   let @events = @history.select({ ...@scope, producer: "host" })
   if !@events.length [ => { status: "unavailable" } ]
-  let @turns = @findTurns(@events)
+  >> One interaction's outcome needs only the rows from its first boundary record on. Everything before it
+  >> is still read from the same verified cut, but only for what reaches forward: restrictions and attempts.
+  let @bounded = @query.op == "interaction"
+  let @places = for @event in @events [
+    let @data = @event.payload.data
+    let @own = @event.type == "firmhand.lifecycle" && @data.instance == @query.instance &&
+               @data.interaction == @query.interaction
+    => @bounded && @own ? @mx.for.index : null
+  ]
+  let @first = @places.filter(@item != null)
+  if @bounded && !@first.length [ => { status: "ok", events: [] } ]
+  let @from = @bounded ? @first[0] : 0
+  let @turns = @findTurns(@events, @from)
   if @query.op == "usage" [
-    let @rows = for @turn in @turns if @query.turn == null || @turn.turn == @query.turn [
-      => @usageView(@session, @events[@turn.at])
-    ]
+    let @asked = @turns.filter(@query.turn == null || @item.turn == @query.turn)
+    let @rows = for @turn in @asked => @usageView(@session, @events[@turn.at])
     => { status: "ok", usage: @rows }
   ]
   >> An ID may be reused on another turn. A later restriction applies to the working view and subsequent
   >> results, but cannot invalidate an earlier, independently bound receipt.
-  let @private = for @event in @events if @event.payload.result_withheld == "secret" [
-    => { at: @mx.for.index, ids: [@event.payload.tool_use_id] }
+  let @private = for @event in @events [
+    => @event.payload.result_withheld == "secret" ? { at: @mx.for.index, ids: [@event.payload.tool_use_id] } : null
   ]
-  let @protected = for @event in @events if @event.type == "firmhand.batch" || @event.type == "firmhand.context" [
-    => { at: @mx.for.index, ids: @event.payload.data.withheld ?? [] }
+  let @protected = for @event in @events [
+    let @mark = @event.type == "firmhand.batch" || @event.type == "firmhand.context"
+    => @mark ? { at: @mx.for.index, ids: @event.payload.data.withheld ?? [] } : null
   ]
-  let @all = [...@private, ...@protected]
+  let @all = [...@private.filter(@item != null), ...@protected.filter(@item != null)]
   let @restrictions = @all.filter(@item.ids.length)
   if @query.op == "context" [ => @working(@session, @events, @restrictions.map(@item.ids).flat()) ]
   let @attempts = @events.filter(@item.type == "firmhand.attempt").map(@item.payload.data.id)
   if @attempts.unique() != @attempts [ bail "Duplicate attempt" ]
   >> A pruned body makes the complete native conversation unavailable. The verified host stream still
   >> identifies the surviving calls and receipts. A progress query never needs the provider messages.
-  let @log = @grant.role == "owner" ? @conversation(@scope) : []
-  let @groups = for @turn in @turns if @turn.ids.length [
+  let @log = @replies(@grant.role == "owner" ? @conversation(@scope) : [])
+  let @groups = for @turn in @turns [
     let @next = @mx.for.index + 1
     let @end = @turns[@next].at ?? @events.length
-    let @hidden = @restrictions.filter(@item.at <= @turn.at).map(@item.ids).flat()
-    => @batch(@grant, @log, @query, @events, @turn, @end, @hidden)
+    let @hidden = @restrictions.length ? @restrictions.filter(@item.at <= @turn.at).map(@item.ids).flat() : []
+    => @turn.ids.length ? @batch(@grant, @log, @query, @events, @turn, @end, @hidden) : []
   ]
   let @calls = @groups.flat()
-  if @query.op == "events" [
+  if @query.op == "events" || @bounded [
     let @visible = @grant.role == "owner" ? @turns : []
     let @openings = for @turn in @visible [
       let @ref = @eventRef(@session, @events.at(@turn.at - 1))
       let @usage = @usageView(@session, @events[@turn.at])
       => [{ kind: "turn_accepted", ref: @ref, turn: @turn.turn }, { kind: "usage", ...@usage }]
     ]
-    => @projection(@grant, @events, @openings.flat(), @calls)
+    if !@bounded [ => @projection(@grant, @events, @openings.flat(), @calls) ]
+    >> A snapshot describes the whole session. A bounded read has none to give.
+    let @view = @projection(@grant, @events.slice(@from), @openings.flat(), @calls)
+    => { status: "ok", events: @view.events }
   ]
   if @query.op == "calls" [ => { status: "ok", calls: @calls } ]
   if @query.op == "exchanges" [ => { status: "ok", exchanges: @calls } ]
@@ -188,4 +220,13 @@ exe @applicationView(session) = [
   => @result.ok ? @result.value : { status: "unavailable" }
 ]
 
-export { @readHistory, @applicationView }
+>> The outcome of one submission, for its owner. The rows are the ones the whole view would give from that
+>> interaction's first boundary record on; earlier interactions are not rebuilt to confirm this one.
+exe @interactionView(session, instance, interaction) = [
+  let @grant = @recipient(@session)
+  if @grant.role != "owner" [ => { status: "denied" } ]
+  let @result = try @read(@grant, { op: "interaction", instance: @instance, interaction: @interaction })
+  => @result.ok ? @result.value : { status: "unavailable" }
+]
+
+export { @readHistory, @applicationView, @interactionView }

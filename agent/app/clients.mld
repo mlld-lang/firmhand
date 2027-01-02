@@ -1,4 +1,4 @@
-import { @applicationView } from "../offline.mld"
+import { @applicationView, @interactionView } from "../offline.mld"
 import { @recipient, @transientProgress } from "../event-view.mld"
 
 >> Render only permitted facts. A progress reader need not know which turn or slot it is watching.
@@ -65,9 +65,10 @@ exe @clientFinal(session, client, receipt) = [
   if @receipt.session != @session || !@receipt.instance || !@receipt.interaction || !@receipt.input_id [
     => { status: "denied" }
   ]
-  let @view = @clientEvents(@session, { instance: @receipt.instance })
+  >> A long session's whole view takes minutes to build. This needs one interaction's rows, so read only those.
+  let @view = @interactionView(@session, @receipt.instance, @receipt.interaction)
   if @view.status != "ok" [ => @view ]
-  let @rows = @view.events.filter(@item.interaction == @receipt.interaction)
+  let @rows = @view.events.filter(@item.instance == @receipt.instance && @item.interaction == @receipt.interaction)
   let @finals = @rows.filter(@item.kind == "final")
   if @rows[0].kind != "input_accepted" || @rows[0].input_id != @receipt.input_id ||
      @finals.length != 1 || @finals[0].submission != @receipt.input_id [ => { status: "unavailable" } ]
